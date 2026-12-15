@@ -97,7 +97,7 @@
     resolvePreviewKeyboardAction,
     type ClipboardKeyboardMode,
   } from "./keyboardShortcuts";
-  import { appendSelectedIds, selectionOrder, toggleSelectedId } from "./multiSelect";
+  import { appendSelectedIds, selectionOrders, toggleSelectedId } from "./multiSelect";
   import { showClipboardContextMenu } from "./clipboardContextMenu";
   import { mergeAppPinnedEntries } from "./appPins";
   import InlineContextMenu from "./InlineContextMenu.svelte";
@@ -275,8 +275,10 @@
   let appearanceMedia: MediaQueryList | undefined;
   let handleSystemThemeChange: (() => void) | undefined;
 
+  $: entryIndex = ensureHeightIndex(history.entries);
+  $: selectedOrders = selectionOrders(selectedIds);
   $: selectedItems = selectedIds
-    .map((id) => history.entries.find((item) => item.id === id))
+    .map((id) => history.entries[entryIndex.indexOf(id)])
     .filter((item): item is ClipboardItem => Boolean(item));
   $: combinedPasteAvailable =
     selectedItems.length === selectedIds.length &&
@@ -295,7 +297,7 @@
     !previewLoading &&
     !previewError;
 
-  $: selectedIndex = history.entries.findIndex((item) => item.id === selectedId);
+  $: selectedIndex = entryIndex.indexOf(selectedId);
   $: selectedItem = selectedIndex >= 0 ? history.entries[selectedIndex] : null;
   let quickPasteIds: number[] = [];
   $: shortcutNumbers = new Map(quickPasteIds.map((id, index) => [id, index + 1]));
@@ -933,11 +935,12 @@
             return height === undefined ? [] : [[item.id, height] as const];
           }),
         );
+        const index = ensureHeightIndex(entries);
         selectedId =
-          preservePosition && entries.some((item) => item.id === previousSelection)
+          preservePosition && index.indexOf(previousSelection) >= 0
             ? previousSelection
             : (entries[0]?.id ?? null);
-        selectedIds = selectedIds.filter((id) => entries.some((item) => item.id === id));
+        selectedIds = selectedIds.filter((id) => index.indexOf(id) >= 0);
         if (preservePosition) {
           await restorePosition(anchor, scrollTop, generation);
         } else {
@@ -1127,10 +1130,9 @@
         nextCursor: page.olderCursor,
         totalCount: page.totalCount,
       };
-      selectedId = page.entries.some((item) => item.id === selectedId)
-        ? selectedId
-        : (page.anchor?.id ?? null);
-      selectedIds = selectedIds.filter((id) => page.entries.some((item) => item.id === id));
+      const index = ensureHeightIndex(page.entries);
+      selectedId = index.indexOf(selectedId) >= 0 ? selectedId : (page.anchor?.id ?? null);
+      selectedIds = selectedIds.filter((id) => index.indexOf(id) >= 0);
       error = "";
       await restorePosition(anchor, scrollTop, generation);
     } catch (reason) {
@@ -1297,7 +1299,7 @@
 
   function clearMultiSelection() {
     const fallback =
-      history.entries.find((item) => selectedIds.includes(item.id)) ?? history.entries[0] ?? null;
+      history.entries.find((item) => selectedOrders.has(item.id)) ?? history.entries[0] ?? null;
     selectedIds = [];
     selectedId = fallback?.id ?? null;
   }
@@ -1469,10 +1471,7 @@
         (delta > 0 && currentIndex === history.entries.length - 1))
     ) {
       await loadTimelinePage(delta < 0);
-      currentIndex = Math.max(
-        0,
-        history.entries.findIndex((item) => item.id === currentId),
-      );
+      currentIndex = Math.max(0, ensureHeightIndex().indexOf(currentId));
     } else if (
       !nearby &&
       delta > 0 &&
@@ -1632,7 +1631,7 @@
       void pasteItem(selectedItem, action.plainText ? "plain_text" : "source");
     } else if (action.type === "pasteRank" && selectedIds.length === 0) {
       const id = quickPasteIds[action.index];
-      const item = history.entries.find((item) => item.id === id);
+      const item = history.entries[ensureHeightIndex().indexOf(id)];
       if (item) void pasteItem(item);
     } else if (action.type === "copy" && selectedItem) {
       void copyItem(selectedItem);
@@ -2288,9 +2287,9 @@
                 shortcutIndex={shortcutNumbers.get(entry.item.id) ?? null}
                 shortcutModifier={rowShortcutModifier}
                 selected={selectedId === entry.item.id}
-                multiSelected={selectedIds.includes(entry.item.id)}
+                multiSelected={selectedOrders.has(entry.item.id)}
                 multiSelectActive={selectedIds.length > 0}
-                selectionOrder={selectionOrder(selectedIds, entry.item.id)}
+                selectionOrder={selectedOrders.get(entry.item.id) ?? null}
                 {language}
                 timestamp={itemTimestamp(entry.item)}
                 timelineTarget={nearby?.anchor.id === entry.item.id}
