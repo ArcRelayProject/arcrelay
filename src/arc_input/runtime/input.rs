@@ -115,7 +115,7 @@ impl ArcInputRuntime {
         }
     }
     pub fn input_sharing_enabled(&self) -> bool {
-        self.store.snapshot().input_sharing_enabled
+        self.store.input_sharing_enabled()
     }
 
     pub fn set_input_sharing_enabled(self: &Arc<Self>, enabled: bool) -> Result<(), RuntimeError> {
@@ -647,7 +647,8 @@ impl ArcInputRuntime {
         let scroll_signal = scroll_ready.clone();
         let processing_weak = Arc::downgrade(self);
         self.runtime_handle.spawn(async move {
-            let pointer_tick = coalesced_wakeup::next(pointer_ready.clone(), None);
+            let mut pointer_deadline = None;
+            let pointer_tick = coalesced_wakeup::next(pointer_ready.clone(), pointer_deadline);
             let scroll_tick = coalesced_wakeup::next(scroll_ready.clone(), None);
             tokio::pin!(pointer_tick, scroll_tick);
             loop {
@@ -659,8 +660,10 @@ impl ArcInputRuntime {
                     }
                     _ = &mut pointer_tick => {
                         let sample = lock(&pointer_for_processing).take_timed();
-                        let deadline = sample.as_ref().map(|_| tokio::time::Instant::now() + POINTER_DISPATCH_INTERVAL);
-                        pointer_tick.set(coalesced_wakeup::next(pointer_ready.clone(), deadline));
+                        pointer_deadline = sample.as_ref().map(|_| {
+                            coalesced_wakeup::pointer_deadline(pointer_deadline, tokio::time::Instant::now())
+                        });
+                        pointer_tick.set(coalesced_wakeup::next(pointer_ready.clone(), pointer_deadline));
                         let Some(sample) = sample else { continue; };
                         sample
                     }

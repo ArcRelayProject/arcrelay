@@ -172,13 +172,28 @@ impl Drop for InputSendQueueReceiver {
     }
 }
 
-fn is_pointer_motion_batch(batch: &proto::InputEventBatch) -> bool {
+pub(super) fn is_pointer_motion_batch(batch: &proto::InputEventBatch) -> bool {
     matches!(
         batch.events.as_slice(),
         [proto::InputEvent {
             event: Some(proto::input_event::Event::PointerMotion(_)),
         }]
     )
+}
+
+/// Only a contiguous absolute position on the same route can make an
+/// already decoded position redundant. Both frames still require validation.
+pub(super) fn supersedes_motion(
+    current: &proto::InputEventBatch,
+    next: &proto::InputEventBatch,
+) -> bool {
+    is_pointer_motion_batch(next)
+        && replaceable_pointer_motion(current, next)
+        && current
+            .header
+            .as_ref()
+            .and_then(|header| header.sequence.checked_add(1))
+            == next.header.as_ref().map(|header| header.sequence)
 }
 
 fn replaceable_pointer_motion(
@@ -914,6 +929,68 @@ mod reserved_session_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "continuous pointer pacing over paired loopback QUIC"]
+    async fn performance_continuous_motion() {
+        let root = tempfile::tempdir().unwrap();
+        let (left, right, outbound, mut events, listener) =
+            connect_reserved_pair(root.path()).await;
+        let cell = Arc::new(tokio::sync::OnceCell::new_with(Some(left.clone())));
+        let sender = PeerConnectionHub::bind(cell).unwrap();
+        sender.attach(outbound.clone()).await.unwrap();
+        let peer = ServiceInstanceId::parse(right.device_id().to_string()).unwrap();
+        let signal = Arc::new(Notify::new());
+        // Compare identical traffic on one link, changing only the clock
+        // used for the next deadline. The baseline restarts after each wake.
+        let mut sequence = 0;
+        for compensate in [false, true] {
+            let mut deadline = None;
+            let mut received = Vec::new();
+            for _ in 0..=500 {
+                sequence += 1;
+                let batch = super::input_send_queue_tests::motion(sequence, sequence as i64);
+                // Model a continuously nonempty motion slot, without a producer timer.
+                signal.notify_one();
+                let corrected =
+                    crate::arc_input::runtime::probe_dispatch(signal.clone(), deadline, false)
+                        .await;
+                deadline = Some(if compensate {
+                    corrected
+                } else {
+                    tokio::time::Instant::now() + Duration::from_millis(4)
+                });
+                sender.send_input(&peer, batch, true).unwrap();
+                let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let NetworkEvent::Input {
+                    batch, received_at, ..
+                } = event
+                else {
+                    panic!("expected input")
+                };
+                assert_eq!(batch.header.unwrap().sequence, sequence);
+                received.push(received_at);
+            }
+            let mut gaps = received
+                .windows(2)
+                .map(|w| w[1].duration_since(w[0]).as_micros())
+                .collect::<Vec<_>>();
+            gaps.sort_unstable();
+            eprintln!(
+                "compensate={compensate} arrival gaps (us): p50={} p95={} p99={} max={} mean={}",
+                gaps[249],
+                gaps[474],
+                gaps[494],
+                gaps[499],
+                gaps.iter().sum::<u128>() / 500
+            );
+        }
+        outbound.close("test complete");
+        listener.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "paired QUIC latency probe"]
     async fn performance_motion() {
         let root = tempfile::tempdir().unwrap();
@@ -926,7 +1003,7 @@ mod reserved_session_tests {
         for scroll in [false, true] {
             let mut micros = vec![];
             let signal = Arc::new(tokio::sync::Notify::new());
-            let mut previous = None;
+            let mut deadline = None;
             for sequence in 0..101 {
                 tokio::time::sleep(Duration::from_millis(16)).await;
                 let event = if scroll {
@@ -943,8 +1020,10 @@ mod reserved_session_tests {
                 let batch = super::input_send_queue_tests::batch(sequence, event);
                 let start = Instant::now();
                 signal.notify_one();
-                crate::arc_input::runtime::probe_dispatch(signal.clone(), previous, scroll).await;
-                previous = Some(tokio::time::Instant::now());
+                deadline = Some(
+                    crate::arc_input::runtime::probe_dispatch(signal.clone(), deadline, scroll)
+                        .await,
+                );
                 sender.send_input(&peer, batch, !scroll).unwrap();
                 let received = tokio::time::timeout(Duration::from_secs(2), events.recv())
                     .await
@@ -1053,7 +1132,7 @@ mod input_send_queue_tests {
         }
     }
 
-    fn motion(sequence: u64, x: i64) -> proto::InputEventBatch {
+    pub(super) fn motion(sequence: u64, x: i64) -> proto::InputEventBatch {
         batch(
             sequence,
             proto::input_event::Event::PointerMotion(proto::PointerMotion {
@@ -1061,6 +1140,33 @@ mod input_send_queue_tests {
                 desk_y_um: -x,
             }),
         )
+    }
+
+    #[test]
+    fn only_adjacent_single_positions_on_the_same_route_supersede_motion() {
+        let first = motion(1, 10);
+        let second = motion(2, 20);
+        assert!(supersedes_motion(&first, &second));
+        assert!(!supersedes_motion(&first, &motion(3, 30)));
+        assert!(!supersedes_motion(&first, &first));
+        assert!(!supersedes_motion(&motion(u64::MAX, 0), &motion(0, 1)));
+        let mut changed = second.clone();
+        changed.held_state_checksum += 1;
+        assert!(!supersedes_motion(&first, &changed));
+        let mut changed = second.clone();
+        changed.header.as_mut().unwrap().control_epoch += 1;
+        assert!(!supersedes_motion(&first, &changed));
+        let mut changed = second.clone();
+        changed.header.as_mut().unwrap().topology_revision += 1;
+        assert!(!supersedes_motion(&first, &changed));
+        let button = proto::input_event::Event::PointerButton(Default::default());
+        assert!(!supersedes_motion(&first, &batch(2, button.clone())));
+        assert!(!supersedes_motion(&batch(1, button.clone()), &second));
+        let mut mixed = second;
+        mixed.events.push(proto::InputEvent {
+            event: Some(button),
+        });
+        assert!(!supersedes_motion(&first, &mixed));
     }
 
     #[test]

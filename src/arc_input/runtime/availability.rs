@@ -93,7 +93,7 @@ impl ArcInputRuntime {
     pub(super) fn input_component(&self) -> BTreeSet<ServiceInstanceId> {
         // Portals are refreshed on connection/capability/inventory changes.
         // Do not query native permission APIs for every captured mouse sample.
-        let configuration = self.store.snapshot();
+        let configuration = self.store.shared_snapshot();
         configuration
             .layout
             .as_ref()

@@ -11,10 +11,34 @@ pub(super) async fn next(notify: Arc<Notify>, deadline: Option<Instant>) {
     }
 }
 
+/// Keep a sustained pointer burst on its nominal cadence. Adding the full
+/// interval to every late timer wake accumulates millisecond-scale drift.
+/// After a stall or idle period, restart instead of sending catch-up frames.
+pub(super) fn pointer_deadline(previous: Option<Instant>, now: Instant) -> Instant {
+    let interval = super::POINTER_DISPATCH_INTERVAL;
+    previous
+        .filter(|deadline| now.saturating_duration_since(*deadline) <= interval / 2)
+        .unwrap_or(now)
+        + interval
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn pointer_pacing_corrects_timer_rounding_but_never_replays_missed_ticks() {
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        let first = pointer_deadline(None, start);
+        assert_eq!(first, ms(4));
+        let second = pointer_deadline(Some(first), ms(5));
+        assert_eq!(second, ms(8));
+        assert_eq!(pointer_deadline(Some(second), ms(10)), ms(12));
+        assert_eq!(pointer_deadline(Some(second), ms(11)), ms(15));
+        assert_eq!(pointer_deadline(Some(second), ms(1000)), ms(1004));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn idle_is_immediate_and_only_bursts_wait_for_the_remaining_interval() {

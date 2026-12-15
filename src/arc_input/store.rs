@@ -66,7 +66,7 @@ impl Default for WorkspaceConfiguration {
 #[derive(Debug, Clone)]
 pub struct WorkspaceStore {
     path: Arc<PathBuf>,
-    state: Arc<Mutex<WorkspaceConfiguration>>,
+    state: Arc<Mutex<Arc<WorkspaceConfiguration>>>,
     save_gate: Arc<Mutex<()>>,
 }
 
@@ -87,13 +87,23 @@ impl WorkspaceStore {
         };
         Ok(Self {
             path: Arc::new(path),
-            state: Arc::new(Mutex::new(state)),
+            state: Arc::new(Mutex::new(Arc::new(state))),
             save_gate: Arc::new(Mutex::new(())),
         })
     }
 
-    pub fn snapshot(&self) -> WorkspaceConfiguration {
+    // Clone only the handle under the lock. Layout traversal and deep copies
+    // for editors must not block the input thread's sharing-state check.
+    pub fn shared_snapshot(&self) -> Arc<WorkspaceConfiguration> {
         lock(&self.state).clone()
+    }
+
+    pub fn snapshot(&self) -> WorkspaceConfiguration {
+        self.shared_snapshot().as_ref().clone()
+    }
+
+    pub fn input_sharing_enabled(&self) -> bool {
+        lock(&self.state).input_sharing_enabled
     }
 
     pub fn horizontal_scroll_behavior(&self) -> HorizontalScrollBehavior {
@@ -120,7 +130,9 @@ impl WorkspaceStore {
         // the state mutex over fsync on the input hot path.
         let _save = lock(&self.save_gate);
         crate::infrastructure::durable_file::replace(&self.path, &bytes)?;
-        *lock(&self.state) = next;
+        let next = Arc::new(next);
+        let previous = std::mem::replace(&mut *lock(&self.state), next);
+        drop(previous);
         Ok(())
     }
 }
@@ -199,6 +211,28 @@ mod tests {
         assert!(store.save(next).is_err());
         assert!(store.snapshot().topology_author.is_empty());
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn input_reads_share_a_snapshot_until_a_successful_save() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = WorkspaceStore::load(directory.path().join("workspace.json")).unwrap();
+        let original = store.shared_snapshot();
+        let mut edit = store.snapshot();
+        edit.input_sharing_enabled = true;
+        edit.version += 1;
+        assert!(store.save(edit.clone()).is_err());
+        assert!(!store.input_sharing_enabled());
+        assert!(Arc::ptr_eq(&original, &store.shared_snapshot()));
+
+        edit.version = STORE_VERSION;
+        store.save(edit).unwrap();
+        assert!(store.input_sharing_enabled());
+        assert!(!original.input_sharing_enabled);
+        assert!(Arc::ptr_eq(
+            &store.shared_snapshot(),
+            &store.clone().shared_snapshot()
+        ));
     }
 
     #[test]
