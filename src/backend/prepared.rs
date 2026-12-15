@@ -1,4 +1,13 @@
 use super::*;
+use arcrelay_core::domain::clipboard::ClipboardPolicy;
+
+fn startup_policy_change(mut policy: ClipboardPolicy, enabled: bool) -> Option<ClipboardPolicy> {
+    if policy.history_enabled == enabled {
+        return None;
+    }
+    policy.history_enabled = enabled;
+    Some(policy)
+}
 
 pub struct PreparedBackend {
     pub state: DesktopState,
@@ -96,17 +105,22 @@ impl PreparedBackend {
         .map_err(std::io::Error::other)?;
         let mcp_server = crate::mcp::prepare(&config_dir, notification_store.clone())
             .map_err(std::io::Error::other)?;
-        let mut clipboard_policy = service
+        let clipboard_policy = service
             .clipboard
             .policy()
             .await
             .map_err(std::io::Error::other)?;
-        clipboard_policy.history_enabled = saved_settings.clipboard_enabled;
-        service
-            .clipboard
-            .update_policy(clipboard_policy)
-            .await
-            .map_err(std::io::Error::other)?;
+        // The store already schedules retention maintenance on open. A
+        // redundant policy write would also advance the replica revision.
+        if let Some(policy) =
+            startup_policy_change(clipboard_policy, saved_settings.clipboard_enabled)
+        {
+            service
+                .clipboard
+                .update_policy(policy)
+                .await
+                .map_err(std::io::Error::other)?;
+        }
         service
             .clipboard
             .update_sync_preferences(ClipboardSyncPreferences {
@@ -199,5 +213,30 @@ impl PreparedBackend {
             input_sessions,
             workspace_input_router,
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_policy_only_writes_a_changed_setting_without_a_runtime() {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        for enabled in [true, false] {
+            let policy = ClipboardPolicy {
+                history_enabled: enabled,
+                retention_days: 17,
+                save_sensitive: true,
+            };
+            assert_eq!(startup_policy_change(policy.clone(), enabled), None);
+            assert_eq!(
+                startup_policy_change(policy.clone(), !enabled),
+                Some(ClipboardPolicy {
+                    history_enabled: !enabled,
+                    ..policy
+                })
+            );
+        }
     }
 }

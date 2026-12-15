@@ -845,11 +845,17 @@ mod reserved_session_tests {
         }
     }
 
-    #[tokio::test]
-    async fn reserved_receiver_buffers_reconnect_until_input_listener_starts() {
-        let root = tempfile::tempdir().unwrap();
-        let left = runtime(&root.path().join("left"), "Left").await;
-        let right = runtime(&root.path().join("right"), "Right").await;
+    async fn connect_reserved_pair(
+        root: &Path,
+    ) -> (
+        Arc<NetworkRuntime>,
+        Arc<NetworkRuntime>,
+        Arc<Session>,
+        broadcast::Receiver<NetworkEvent>,
+        tokio::task::JoinHandle<Result<(), NetworkError>>,
+    ) {
+        let left = runtime(&root.join("left"), "Left").await;
+        let right = runtime(&root.join("right"), "Right").await;
         let mut right_pairing = right.subscribe();
 
         let left_pairing = left
@@ -904,6 +910,65 @@ mod reserved_session_tests {
         ));
         assert_eq!(hub.connected_peers().len(), 1);
 
+        (left, right, outbound, events, listener)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "paired QUIC latency probe"]
+    async fn performance_motion() {
+        let root = tempfile::tempdir().unwrap();
+        let (left, right, outbound, mut events, listener) =
+            connect_reserved_pair(root.path()).await;
+        let cell = Arc::new(tokio::sync::OnceCell::new_with(Some(left.clone())));
+        let sender = PeerConnectionHub::bind(cell).unwrap();
+        sender.attach(outbound.clone()).await.unwrap();
+        let peer = ServiceInstanceId::parse(right.device_id().to_string()).unwrap();
+        for scroll in [false, true] {
+            let mut micros = vec![];
+            let signal = Arc::new(tokio::sync::Notify::new());
+            let mut previous = None;
+            for sequence in 0..101 {
+                tokio::time::sleep(Duration::from_millis(16)).await;
+                let event = if scroll {
+                    proto::input_event::Event::Scroll(proto::Scroll {
+                        y_milli: 1000,
+                        ..Default::default()
+                    })
+                } else {
+                    proto::input_event::Event::PointerMotion(proto::PointerMotion {
+                        desk_x_um: 100,
+                        desk_y_um: 50,
+                    })
+                };
+                let batch = super::input_send_queue_tests::batch(sequence, event);
+                let start = Instant::now();
+                signal.notify_one();
+                crate::arc_input::runtime::probe_dispatch(signal.clone(), previous, scroll).await;
+                previous = Some(tokio::time::Instant::now());
+                sender.send_input(&peer, batch, !scroll).unwrap();
+                let received = tokio::time::timeout(Duration::from_secs(2), events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let elapsed = start.elapsed().as_micros();
+                let NetworkEvent::Input { batch, .. } = received else {
+                    panic!("expected input")
+                };
+                assert_eq!(batch.header.unwrap().sequence, sequence);
+                if sequence != 0 {
+                    micros.push(elapsed);
+                }
+            }
+            micros.sort_unstable();
+            eprintln!("scroll {scroll} p50 {} p95 {} us", micros[49], micros[94]);
+        }
+        outbound.close("test complete");
+        listener.abort();
+    }
+    #[tokio::test]
+    async fn reserved_receiver_buffers_reconnect_until_input_listener_starts() {
+        let root = tempfile::tempdir().unwrap();
+        let (_left, _right, outbound, _events, listener) = connect_reserved_pair(root.path()).await;
         outbound.close("test complete");
         listener.abort();
     }
@@ -972,7 +1037,7 @@ mod reserved_session_tests {
 mod input_send_queue_tests {
     use super::*;
 
-    fn batch(sequence: u64, event: proto::input_event::Event) -> proto::InputEventBatch {
+    pub(super) fn batch(sequence: u64, event: proto::input_event::Event) -> proto::InputEventBatch {
         proto::InputEventBatch {
             header: Some(proto::RuntimeHeader {
                 workspace_id: "workspace".into(),

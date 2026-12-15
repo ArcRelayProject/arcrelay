@@ -647,8 +647,8 @@ impl ArcInputRuntime {
         let scroll_signal = scroll_ready.clone();
         let processing_weak = Arc::downgrade(self);
         self.runtime_handle.spawn(async move {
-            let pointer_tick = coalesced_wakeup::next(pointer_ready.clone(), POINTER_DISPATCH_INTERVAL);
-            let scroll_tick = coalesced_wakeup::next(scroll_ready.clone(), SCROLL_DISPATCH_INTERVAL);
+            let pointer_tick = coalesced_wakeup::next(pointer_ready.clone(), None);
+            let scroll_tick = coalesced_wakeup::next(scroll_ready.clone(), None);
             tokio::pin!(pointer_tick, scroll_tick);
             loop {
                 let event = tokio::select! {
@@ -658,17 +658,17 @@ impl ArcInputRuntime {
                         event
                     }
                     _ = &mut pointer_tick => {
-                        pointer_tick.set(coalesced_wakeup::next(pointer_ready.clone(), POINTER_DISPATCH_INTERVAL));
-                        let Some(sample) = lock(&pointer_for_processing).take_timed() else {
-                            continue;
-                        };
+                        let sample = lock(&pointer_for_processing).take_timed();
+                        let deadline = sample.as_ref().map(|_| tokio::time::Instant::now() + POINTER_DISPATCH_INTERVAL);
+                        pointer_tick.set(coalesced_wakeup::next(pointer_ready.clone(), deadline));
+                        let Some(sample) = sample else { continue; };
                         sample
                     }
                     _ = &mut scroll_tick => {
-                        scroll_tick.set(coalesced_wakeup::next(scroll_ready.clone(), SCROLL_DISPATCH_INTERVAL));
-                        let Some(sample) = lock(&scroll_for_processing).take_timed() else {
-                            continue;
-                        };
+                        let sample = lock(&scroll_for_processing).take_timed();
+                        let deadline = sample.as_ref().map(|_| tokio::time::Instant::now() + SCROLL_DISPATCH_INTERVAL);
+                        scroll_tick.set(coalesced_wakeup::next(scroll_ready.clone(), deadline));
+                        let Some(sample) = sample else { continue; };
                         sample
                     }
                 };

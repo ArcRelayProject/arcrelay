@@ -855,3 +855,17 @@ pub enum RuntimeError {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(super) async fn probe_dispatch(
+    signal: Arc<tokio::sync::Notify>,
+    previous: Option<tokio::time::Instant>,
+    scroll: bool,
+) {
+    let cadence = if scroll {
+        SCROLL_DISPATCH_INTERVAL
+    } else {
+        POINTER_DISPATCH_INTERVAL
+    };
+    coalesced_wakeup::next(signal, previous.map(|at| at + cadence)).await;
+}

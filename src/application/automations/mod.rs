@@ -149,6 +149,7 @@ impl DesktopAutomations {
         tokio::spawn(async move {
             let mut config = owner.engine.subscribe_configuration();
             let mut interval = tokio::time::interval(Duration::from_millis(500));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut interested = false;
             let mut targets = Vec::<ApplicationIdentity>::new();
             let mut initialized = false;
@@ -157,9 +158,23 @@ impl DesktopAutomations {
             let mut candidate = None::<String>;
             let mut candidate_count = 0;
             loop {
-                tokio::select! { _=interval.tick()=>{}, result=config.changed()=>{ if result.is_err(){break;} let _ = app.emit("automation-configuration", ()); initialized=false; } }
+                tokio::select! {
+                    _ = interval.tick(), if !initialized || interested => {}
+                    result = config.changed() => {
+                        if result.is_err() { break; }
+                        let _ = app.emit("automation-configuration", ());
+                        initialized = false;
+                        interval.reset();
+                    }
+                }
                 if !initialized {
-                    let definitions = owner.engine.list().await.unwrap_or_default();
+                    let definitions = match owner.engine.list().await {
+                        Ok(definitions) => definitions,
+                        Err(error) => {
+                            tracing::warn!(%error, "application automation configuration unavailable");
+                            continue;
+                        }
+                    };
                     targets.clear();
                     for definition in definitions.iter().filter(|d| d.enabled) {
                         if let AutomationTrigger::Application { apps, .. } = &definition.trigger {
@@ -183,6 +198,17 @@ impl DesktopAutomations {
                     }
                 }
                 if !interested {
+                    previous.clear();
+                    focused = None;
+                    candidate = None;
+                    candidate_count = 0;
+                    owner
+                        .runner
+                        .state
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .running_app_ids
+                        .clear();
                     initialized = true;
                     continue;
                 }
