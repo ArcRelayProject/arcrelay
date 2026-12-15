@@ -46,3 +46,18 @@ runs:
         $cmakeDirectory | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
         "CMAKE=$env:CMAKE" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
         & $env:CMAKE --version
+    - name: Use Windows PowerShell modules for Cargo build scripts
+      shell: pwsh
+      run: |
+        # ocr-rs runs powershell.exe to unpack MNN. The PowerShell 7 Archive
+        # module uses a ZipFile overload missing from .NET Framework.
+        $modules = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\Modules'
+        $env:PSModulePath = "$modules;$env:PSModulePath"
+        $archive = powershell.exe -NoProfile -Command '(Get-Command Expand-Archive -ErrorAction Stop).Module.Path'
+        Write-Host "Expand-Archive from $archive"
+        if ($LASTEXITCODE -ne 0 -or $archive -notlike "$modules\*") {
+          throw 'Incompatible Windows PowerShell Archive module'
+        }
+        # Limit the override to Cargo children regardless of the calling shell.
+        $modulePath = ConvertTo-Json -Compress -InputObject $env:PSModulePath
+        Add-Content -LiteralPath .cargo/config.toml -Value "`n[env]`nPSModulePath = { value = $modulePath, force = true }"
