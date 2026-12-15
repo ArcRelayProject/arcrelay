@@ -208,8 +208,9 @@ dependencies = [
 [[package]]
 name = "arcrelay-core"
 version = "0.1.0"
-source = "git+https://github.com/ArcRelayProject/arcrelay-core.git?rev=e954deb12bc8473de5b79b44d3f4f869c7b4f179#e954deb12bc8473de5b79b44d3f4f869c7b4f179"
+source = "git+https://github.com/ArcRelayProject/arcrelay-core.git?rev=764a9013ad2e891f962df3b6a1b9ccec9922141f#764a9013ad2e891f962df3b6a1b9ccec9922141f"
 dependencies = [
+ "aho-corasick",
  "ammonia",
  "arcrelay-content",
  "arcrelay-input",
@@ -498,7 +499,7 @@ dependencies = [
 [[package]]
 name = "arcrelay-protocol"
 version = "0.1.0"
-source = "git+https://github.com/ArcRelayProject/arcrelay-protocol.git?rev=47483ba4076210b50fac45913dab290ca1598589#47483ba4076210b50fac45913dab290ca1598589"
+source = "git+https://github.com/ArcRelayProject/arcrelay-protocol.git?rev=a36b61f326b28f475875d1fef8e4334850e8259f#a36b61f326b28f475875d1fef8e4334850e8259f"
 dependencies = [
  "arcrelay-core",
  "arcrelay-network",
@@ -525,7 +526,7 @@ dependencies = [
 [[package]]
 name = "arcrelay-transfer"
 version = "0.1.0"
-source = "git+https://github.com/ArcRelayProject/arcrelay-transfer.git?rev=a0310f482277d6815e1f9dc1cd0b652c48eb4b0a#a0310f482277d6815e1f9dc1cd0b652c48eb4b0a"
+source = "git+https://github.com/ArcRelayProject/arcrelay-transfer.git?rev=e3cd851d3c1e6cebfc55fa0f966370c4f353f5a3#e3cd851d3c1e6cebfc55fa0f966370c4f353f5a3"
 dependencies = [
  "arcrelay-content",
  "arcrelay-network",
