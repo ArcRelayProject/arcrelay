@@ -36,7 +36,7 @@ pub struct Index {
     pub changes: Vec<Change>,
     pub enumerated: HashSet<String>,
     #[serde(skip)]
-    pub(super) paths: HashMap<String, String>,
+    pub(super) paths: BTreeMap<String, String>,
     #[serde(skip)]
     pub(super) children: HashMap<String, BTreeSet<(String, String)>>,
     #[serde(skip)]
@@ -138,19 +138,9 @@ impl Index {
         Ok((items, next))
     }
 
-    pub fn changes_page(
-        &self,
-        anchor: u64,
-        limit: usize,
-    ) -> Result<(Vec<Change>, u64, bool), Error> {
-        self.since(anchor)?;
-        let changes: Vec<_> = self
-            .changes
-            .iter()
-            .filter(|change| change.sequence > anchor)
-            .take(limit)
-            .cloned()
-            .collect();
+    pub fn changes_page(&self, anchor: u64, limit: usize) -> Result<(&[Change], u64, bool), Error> {
+        let remaining = self.since(anchor)?;
+        let changes = &remaining[..remaining.len().min(limit)];
         let next = changes.last().map_or(anchor, |change| change.sequence);
         Ok((changes, next, next < self.sequence))
     }
@@ -242,20 +232,7 @@ impl Index {
                 self.record(previous.clone(), true);
             }
             if previous.folder && previous.path != item.path {
-                let prefix = format!("{}/", previous.path);
-                let descendants: Vec<_> = self
-                    .items
-                    .values()
-                    .filter(|child| child.path.starts_with(&prefix))
-                    .cloned()
-                    .collect();
-                for mut child in descendants {
-                    self.paths.remove(&child.path);
-                    child.path = format!("{}{}", item.path, &child.path[previous.path.len()..]);
-                    self.paths.insert(child.path.clone(), child.id.clone());
-                    self.items.insert(child.id.clone(), child.clone());
-                    self.record(child, false);
-                }
+                self.move_descendants(&previous.path, &item.path);
             }
         }
         if let Some(previous_id) = self.paths.get(&item.path).cloned() {
@@ -264,40 +241,75 @@ impl Index {
             }
         }
         if self.items.get(&item.id) != Some(&item) {
-            if let Some(previous) = self.items.get(&item.id) {
-                self.paths.remove(&previous.path);
-                self.children
-                    .entry(previous.parent_id.clone())
-                    .or_default()
-                    .remove(&(previous.name.clone(), previous.id.clone()));
-                self.working_set
-                    .remove(&(previous.name.clone(), previous.id.clone()));
-                self.children_by_date
-                    .entry(previous.parent_id.clone())
-                    .or_default()
-                    .remove(&(Reverse(previous.modified_at_ms), previous.id.clone()));
-                self.working_set_by_date
-                    .remove(&(Reverse(previous.modified_at_ms), previous.id.clone()));
-            }
-            self.paths.insert(item.path.clone(), item.id.clone());
-            if item.id != "root" {
-                let key = (item.name.clone(), item.id.clone());
-                self.children
-                    .entry(item.parent_id.clone())
-                    .or_default()
-                    .insert(key.clone());
-                self.working_set.insert(key);
-                let date_key = (Reverse(item.modified_at_ms), item.id.clone());
-                self.children_by_date
-                    .entry(item.parent_id.clone())
-                    .or_default()
-                    .insert(date_key.clone());
-                self.working_set_by_date.insert(date_key);
-            }
-            self.items.insert(item.id.clone(), item.clone());
+            self.replace_item(&item);
             self.record(item.clone(), false);
         }
         item
+    }
+
+    fn replace_item(&mut self, item: &Item) {
+        if let Some(previous) = self.items.insert(item.id.clone(), item.clone()) {
+            self.unindex(&previous);
+        }
+        self.paths.insert(item.path.clone(), item.id.clone());
+        self.index_order(item);
+    }
+
+    fn index_order(&mut self, item: &Item) {
+        if item.id != "root" {
+            let key = (item.name.clone(), item.id.clone());
+            self.children
+                .entry(item.parent_id.clone())
+                .or_default()
+                .insert(key.clone());
+            self.working_set.insert(key);
+            let date_key = (Reverse(item.modified_at_ms), item.id.clone());
+            self.children_by_date
+                .entry(item.parent_id.clone())
+                .or_default()
+                .insert(date_key.clone());
+            self.working_set_by_date.insert(date_key);
+        }
+    }
+
+    fn unindex(&mut self, item: &Item) {
+        self.paths.remove(&item.path);
+        let key = (item.name.clone(), item.id.clone());
+        if let Some(children) = self.children.get_mut(&item.parent_id) {
+            children.remove(&key);
+        }
+        self.working_set.remove(&key);
+        let date_key = (Reverse(item.modified_at_ms), item.id.clone());
+        if let Some(children) = self.children_by_date.get_mut(&item.parent_id) {
+            children.remove(&date_key);
+        }
+        self.working_set_by_date.remove(&date_key);
+    }
+
+    // A slash-delimited prefix includes only this subtree. Keep the original
+    // ID order of journal entries even though the path index is lexical.
+    fn subtree_ids(&self, path: &str, include: Option<&str>) -> Vec<String> {
+        let prefix = format!("{path}/");
+        let mut ids: Vec<_> = self
+            .paths
+            .range(prefix.clone()..)
+            .take_while(|(path, _)| path.starts_with(&prefix))
+            .map(|(_, id)| id.clone())
+            .chain(include.map(str::to_owned))
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    fn move_descendants(&mut self, old: &str, new: &str) {
+        for id in self.subtree_ids(old, None) {
+            let child = self.items.get_mut(&id).expect("indexed path");
+            self.paths.remove(&child.path);
+            child.path.replace_range(..old.len(), new);
+            self.paths.insert(child.path.clone(), id);
+            let changed = child.clone();
+            self.record(changed, false);
+        }
     }
 
     fn record(&mut self, item: Item, deleted: bool) {
@@ -314,31 +326,12 @@ impl Index {
 
     pub fn remove(&mut self, id: &str) {
         self.ensure_indexes();
-        let Some(item) = self.items.get(id).cloned() else {
+        let Some(item) = self.items.get(id) else {
             return;
         };
-        let prefix = format!("{}/", item.path);
-        let ids: Vec<_> = self
-            .items
-            .values()
-            .filter(|child| child.id == id || child.path.starts_with(&prefix))
-            .map(|child| child.id.clone())
-            .collect();
-        for id in ids {
+        for id in self.subtree_ids(&item.path, Some(id)) {
             if let Some(item) = self.items.remove(&id) {
-                self.paths.remove(&item.path);
-                self.children
-                    .entry(item.parent_id.clone())
-                    .or_default()
-                    .remove(&(item.name.clone(), item.id.clone()));
-                self.working_set
-                    .remove(&(item.name.clone(), item.id.clone()));
-                self.children_by_date
-                    .entry(item.parent_id.clone())
-                    .or_default()
-                    .remove(&(Reverse(item.modified_at_ms), item.id.clone()));
-                self.working_set_by_date
-                    .remove(&(Reverse(item.modified_at_ms), item.id.clone()));
+                self.unindex(&item);
                 self.record(item, true);
             }
             self.enumerated.remove(&id);
@@ -358,28 +351,13 @@ impl Index {
         item.path = new.clone();
         item.parent_id = parent.id.clone();
         item.name = name.into();
-        self.items.insert(id.into(), item.clone());
-        self.paths.remove(&old);
-        self.paths.insert(new.clone(), id.into());
+        self.replace_item(&item);
         self.record(item, false);
-        let descendants: Vec<_> = self
-            .items
-            .values()
-            .filter(|child| child.path.starts_with(&format!("{old}/")))
-            .cloned()
-            .collect();
-        for mut child in descendants {
-            self.paths.remove(&child.path);
-            child.path = format!("{new}{}", &child.path[old.len()..]);
-            self.paths.insert(child.path.clone(), child.id.clone());
-            self.items.insert(child.id.clone(), child.clone());
-            self.record(child, false);
-        }
-        self.rebuild_indexes();
+        self.move_descendants(&old, &new);
         Ok(())
     }
 
-    pub fn since(&self, anchor: u64) -> Result<Vec<Change>, Error> {
+    fn since(&self, anchor: u64) -> Result<&[Change], Error> {
         if anchor > self.sequence
             || self
                 .changes
@@ -391,12 +369,15 @@ impl Index {
                 message: "file index must be refreshed".into(),
             });
         }
-        Ok(self
+        Ok(self.changes_after(anchor))
+    }
+
+    // Appends and SQLite reloads both preserve ascending sequence order.
+    pub(super) fn changes_after(&self, sequence: u64) -> &[Change] {
+        let start = self
             .changes
-            .iter()
-            .filter(|change| change.sequence > anchor)
-            .cloned()
-            .collect())
+            .partition_point(|change| change.sequence <= sequence);
+        &self.changes[start..]
     }
 }
 
@@ -485,6 +466,88 @@ mod tests {
         let (last, _) = index.page("root", next.as_deref(), 2, false).unwrap();
         assert_eq!(last[0].id, "old");
     }
+    #[test]
+    fn subtree_changes_preserve_siblings_and_both_listing_orders() {
+        let mut index = Index::root("Share", true);
+        let mut folder = file("f", "文件", "root");
+        folder.folder = true;
+        index.upsert(folder.clone());
+        let mut dest = file("dest", "dest", "root");
+        dest.folder = true;
+        index.upsert(dest.clone());
+        index.upsert(file("z", "文件/a", "f"));
+        index.upsert(file("a", "文件/z", "f"));
+        index.upsert(file("other", "文件夹", "root"));
+        index.moved("f", &dest, "new").unwrap();
+        for by_date in [false, true] {
+            let (old, _) = index.page("root", None, 10, by_date).unwrap();
+            assert_eq!(old.len(), 2);
+            assert!(!old.iter().any(|i| i.id == "f"));
+            let (new, _) = index.page("dest", None, 10, by_date).unwrap();
+            assert_eq!(new.len(), 1);
+            assert_eq!(new[0].name, "new");
+        }
+        assert_eq!(index.id_for_path("文件/a"), None);
+        assert_eq!(index.id_for_path("dest/new/a").as_deref(), Some("z"));
+        folder.path = "again".into();
+        folder.name = "again".into();
+        index.upsert(folder);
+        assert_eq!(index.id_for_path("again/z").as_deref(), Some("a"));
+        assert_eq!(index.id_for_path("文件夹").as_deref(), Some("other"));
+        index.upsert(file("sibling", "again-more", "root"));
+        let anchor = index.sequence;
+        index.remove("f");
+        let (page, next, more) = index.changes_page(anchor, 2).unwrap();
+        assert!(more && page.iter().all(|change| change.deleted));
+        assert_eq!(page[0].item.id, "a");
+        assert_eq!(page[1].item.id, "f");
+        let (last, end, more) = index.changes_page(next, 2).unwrap();
+        assert!(!more);
+        assert_eq!(last.len(), 1);
+        assert_eq!(last[0].item.id, "z");
+        assert!(index.changes_page(end, 2).unwrap().0.is_empty());
+        assert_eq!(index.id_for_path("again-more").as_deref(), Some("sibling"));
+        assert!(index.page("f", None, 10, false).unwrap().0.is_empty());
+    }
+
+    #[test]
+    #[ignore = "large system folder performance fixture"]
+    fn large_directory_timings() {
+        use std::time::Instant;
+        let mut index = Index::root("Share", true);
+        for n in 0..10_000 {
+            let name = format!("entry-{n:05}.txt");
+            index.upsert(file(&name, &name, "root"));
+        }
+        let mut paging = Vec::new();
+        let mut removal = Vec::new();
+        for round in 0..=11 {
+            let start = Instant::now();
+            let mut anchor = 0;
+            while anchor < index.sequence {
+                let (changes, next, more) = index.changes_page(anchor, 200).unwrap();
+                assert_eq!(changes.len(), 200);
+                assert_eq!(more, next < index.sequence);
+                anchor = next;
+            }
+            let page_time = start.elapsed();
+            let mut copy = index.clone();
+            let start = Instant::now();
+            for n in 0..500 {
+                copy.remove(&format!("entry-{n:05}.txt"));
+            }
+            let removal_time = start.elapsed();
+            assert_eq!(copy.items.len(), 9501);
+            if round > 0 {
+                paging.push(page_time);
+                removal.push(removal_time);
+            }
+        }
+        paging.sort();
+        removal.sort();
+        println!("journal p50={:?}, remove p50={:?}", paging[5], removal[5]);
+    }
+
     #[test]
     fn trimmed_journal_requires_a_full_rescan_instead_of_losing_changes() {
         let mut index = Index::root("Share", true);
