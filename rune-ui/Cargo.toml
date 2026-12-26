@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = [
-    "desktop-shell", "accessibility", "cpu-boot", "embedded-fonts", "icons",
+    "desktop-shell", "accessibility", "layer-effects", "cpu-boot", "embedded-fonts", "icons",
     "png", "jpeg", "webp", "svg", "svg-raster", "metal-backend", "metal-wgsl-compiler",
     "text-edit", "virtual-list", "wgsl-compiler", "x11", "dbus", "macos-standard-menus",
 ] }

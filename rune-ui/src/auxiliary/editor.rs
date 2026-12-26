@@ -7,7 +7,9 @@ use rune_kit::{CodeEditor, CodeView, Kit};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{ButtonStyle, Palette, State, app_icon, button, label, picker};
+use super::{
+    ButtonStyle, Palette, State, app_icon, button, c, icon, label, picker, toolbar_button,
+};
 use crate::{Host, Preview};
 
 #[derive(Deserialize)]
@@ -65,7 +67,7 @@ pub(super) struct Editor {
     dark: bool,
     markdown: bool,
     crlf: bool,
-    scroll: [rune::ScrollPos; 2],
+    scroll: [rune::ScrollPos; 3],
     mode: Mode,
     no_wrap: bool,
     ignore_whitespace: bool,
@@ -588,8 +590,8 @@ pub(super) fn view(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
     let header = row()
         .w_full()
         .shrink_by(0.0)
-        .px(26.0)
-        .py(19.0)
+        .px(24.0)
+        .h(78.0)
         .gap(13.0)
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
@@ -625,11 +627,11 @@ pub(super) fn view(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
             row()
                 .gap(7.0)
                 .center_y()
-                .child(el().size(6.0, 6.0).radius(3.0).fill(if committed {
-                    p.success
+                .child(if committed {
+                    icon("CheckCircle", 16.0, p.success)
                 } else {
-                    p.accent
-                }))
+                    el().size(6.0, 6.0).radius(3.0).fill(p.accent)
+                })
                 .child(label(
                     if committed {
                         "已保存"
@@ -749,15 +751,28 @@ pub(super) fn view(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
         .w_full()
         .shrink_by(0.0)
         .px(24.0)
-        .py(14.0)
-        .gap(8.0)
+        .h(78.0)
+        .gap(10.0)
         .center_y()
         .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
         .child(
-            label(status, 12.0, 500.0, p.secondary)
+            row()
                 .grow(1.0)
                 .min_w(0.0)
-                .wrap(),
+                .center_y()
+                .gap(8.0)
+                .child(icon(
+                    if busy {
+                        "SpinnerGap"
+                    } else if committed {
+                        "CheckCircle"
+                    } else {
+                        "FloppyDisk"
+                    },
+                    18.0,
+                    p.secondary,
+                ))
+                .child(label(status, 12.0, 400.0, p.secondary).wrap()),
         );
     if committed {
         footer = footer.child(button("关闭", ButtonStyle::Secondary, !busy, p, |s| {
@@ -790,20 +805,23 @@ pub(super) fn view(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
             ));
         } else {
             footer = footer
-                .child(button(
-                    "仅保存",
-                    ButtonStyle::Secondary,
-                    !e.frozen() && e.has_draft(),
-                    p,
-                    |s| s.editor.save(false, &s.host),
-                ))
-                .child(button(
+                .child(
+                    button(
+                        "仅保存",
+                        ButtonStyle::Secondary,
+                        !e.frozen() && e.has_draft(),
+                        p,
+                        |s| s.editor.save(false, &s.host),
+                    )
+                    .h(38.0)
+                    .px(17.0),
+                )
+                .child(save_button(
                     if busy {
                         "处理中…"
                     } else {
                         "保存并复制"
                     },
-                    ButtonStyle::Primary,
                     !e.frozen() && e.has_draft(),
                     p,
                     |s| s.editor.save(true, &s.host),
@@ -840,6 +858,29 @@ pub(super) fn view(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
         ));
     }
     shell
+}
+
+fn save_button(
+    caption: &str,
+    enabled: bool,
+    p: Palette,
+    action: impl Fn(&mut State) + 'static,
+) -> El {
+    let control = row()
+        .h(38.0)
+        .px(17.0)
+        .gap(7.0)
+        .center()
+        .radius(9.0)
+        .fill(p.accent)
+        .label(caption)
+        .child(icon("Copy", 17.0, rune::Color::WHITE))
+        .child(label(caption, 13.0, 550.0, rune::Color::WHITE));
+    if enabled {
+        control.hover(c("#4f53e8")).on_press(action).focusable(true)
+    } else {
+        control.disabled(true).opacity(0.45)
+    }
 }
 
 pub(super) fn modal(p: Palette, title: &str, caption: &str, actions: El) -> El {
@@ -892,11 +933,36 @@ fn field(edit: &TextEdit, title: &str, p: Palette) -> El {
         .placeholder(title, p.muted)
 }
 
+fn toggle(caption: &str, checked: bool, p: Palette, action: impl Fn(&mut State) + 'static) -> El {
+    let check = el()
+        .size(13.0, 13.0)
+        .radius(3.0)
+        .center()
+        .border(1.0, if checked { p.accent } else { p.strong_border });
+    row()
+        .h(30.0)
+        .center_y()
+        .gap(5.0)
+        .role("checkbox")
+        .checked(checked)
+        .label(caption)
+        .focusable(true)
+        .on_press(action)
+        .child(if checked {
+            check
+                .fill(p.accent)
+                .child(icon("Check", 10.0, rune::Color::WHITE))
+        } else {
+            check.fill(p.surface)
+        })
+        .child(label(caption, 12.0, 400.0, p.secondary))
+}
+
 fn text_editor(s: &State, p: Palette, window_width: f32) -> El {
     let e = &s.editor;
     let frozen = e.frozen();
     let edit = e.mode != Mode::Preview;
-    let mut tabs = row().gap(3.0).padding(3.0).radius(9.0).fill(p.soft);
+    let mut tabs = row().gap(3.0).padding(3.0).radius(10.0).fill(p.sunken);
     for (mode, name) in [
         (Mode::Edit, "编辑"),
         (Mode::Preview, "预览"),
@@ -905,23 +971,37 @@ fn text_editor(s: &State, p: Palette, window_width: f32) -> El {
     ] {
         let active = e.mode == mode;
         tabs = tabs.child(
-            button(
-                name,
-                if active {
-                    ButtonStyle::Secondary
+            row()
+                .h(32.0)
+                .px(if window_width <= 800.0 { 11.0 } else { 16.0 })
+                .center()
+                .radius(7.0)
+                .role("tab")
+                .checked(active)
+                .label(name)
+                .focusable(true)
+                .fill(if active {
+                    p.surface
                 } else {
-                    ButtonStyle::Quiet
-                },
-                true,
-                p,
-                move |s| s.editor.set_mode(mode, &s.host),
-            )
-            .h(31.0),
+                    rune::Color::TRANSPARENT
+                })
+                .hover(if active { p.surface } else { p.hover })
+                .on_press(move |s: &mut State| s.editor.set_mode(mode, &s.host))
+                .child(label(
+                    name,
+                    13.0,
+                    if active { 600.0 } else { 400.0 },
+                    if active {
+                        c(if p.dark { "#a7aaff" } else { "#4f53e8" })
+                    } else {
+                        p.secondary
+                    },
+                )),
         );
     }
     let toolbar = row()
         .w_full()
-        .h(60.0)
+        .h(52.0)
         .shrink_by(0.0)
         .px(24.0)
         .gap(8.0)
@@ -956,29 +1036,37 @@ fn text_editor(s: &State, p: Palette, window_width: f32) -> El {
         });
     let mut sub = row()
         .w_full()
-        .min_h(43.0)
+        .min_h(45.0)
         .shrink_by(0.0)
-        .px(24.0)
-        .gap(5.0)
+        .px(22.0)
+        .gap(7.0)
         .center_y()
-        .fill(p.soft)
         .border_sides([0.0, 0.0, 1.0, 0.0], p.border);
     if edit && !frozen {
         sub = sub
-            .child(button("↶", ButtonStyle::Quiet, true, p, |s| s.editor.text.undo()).label("撤销"))
             .child(
-                button("↷", ButtonStyle::Quiet, true, p, |s| s.editor.text.redo()).label("重做"),
-            );
+                toolbar_button("", "ArrowCounterClockwise", 18.0, true, p, |s| {
+                    s.editor.text.undo()
+                })
+                .label("撤销"),
+            )
+            .child(
+                toolbar_button("", "ArrowClockwise", 18.0, true, p, |s| {
+                    s.editor.text.redo()
+                })
+                .label("重做"),
+            )
+            .child(el().size(1.0, 20.0).fill(p.border));
         if e.markdown {
             for (name, caption, marker, suffix) in [
-                ("B", "粗体", "**", "**"),
-                ("I", "斜体", "*", "*"),
-                ("↗", "链接", "[", "](https://)"),
-                ("≡", "列表", "- ", ""),
-                ("〈/〉", "代码", "`", "`"),
+                ("TextB", "粗体", "**", "**"),
+                ("TextItalic", "斜体", "*", "*"),
+                ("LinkSimple", "链接", "[", "](https://)"),
+                ("ListBullets", "列表", "- ", ""),
+                ("Code", "代码", "`", "`"),
             ] {
                 sub = sub.child(
-                    button(name, ButtonStyle::Quiet, true, p, move |s| {
+                    toolbar_button("", name, 18.0, true, p, move |s| {
                         s.editor.format_selection(marker, suffix)
                     })
                     .label(caption),
@@ -988,37 +1076,22 @@ fn text_editor(s: &State, p: Palette, window_width: f32) -> El {
     }
     if edit {
         sub = sub
-            .child(button(
+            .child(toolbar_button(
                 if frozen { "查找" } else { "查找与替换" },
-                ButtonStyle::Quiet,
+                "MagnifyingGlass",
+                16.0,
                 true,
                 p,
                 |s| s.editor.show_find = !s.editor.show_find,
             ))
-            .child(button(
-                if e.no_wrap {
-                    "□ 自动换行"
-                } else {
-                    "☑ 自动换行"
-                },
-                ButtonStyle::Quiet,
-                true,
-                p,
-                |s| s.editor.no_wrap = !s.editor.no_wrap,
-            ));
+            .child(toggle("自动换行", !e.no_wrap, p, |s| {
+                s.editor.no_wrap = !s.editor.no_wrap
+            }));
     }
     if e.mode == Mode::Split {
-        sub = sub.child(button(
-            if e.sync_scroll {
-                "☑ 同步滚动"
-            } else {
-                "□ 同步滚动"
-            },
-            ButtonStyle::Quiet,
-            true,
-            p,
-            |s| s.editor.sync_scroll = !s.editor.sync_scroll,
-        ));
+        sub = sub.child(toggle("同步滚动", e.sync_scroll, p, |s| {
+            s.editor.sync_scroll = !s.editor.sync_scroll
+        }));
     }
     let hunks = if e.mode == Mode::Diff {
         e.hunks()
@@ -1028,33 +1101,24 @@ fn text_editor(s: &State, p: Palette, window_width: f32) -> El {
     if e.mode == Mode::Diff {
         let count = hunks.len();
         sub = sub
-            .child(button(
-                if e.ignore_whitespace {
-                    "☑ 忽略空白"
-                } else {
-                    "□ 忽略空白"
-                },
-                ButtonStyle::Quiet,
-                true,
-                p,
-                |s| {
-                    s.editor.ignore_whitespace = !s.editor.ignore_whitespace;
-                    s.editor.diff_index = 0;
-                },
-            ))
+            .child(toggle("忽略空白", e.ignore_whitespace, p, |s| {
+                s.editor.ignore_whitespace = !s.editor.ignore_whitespace;
+                s.editor.diff_index = 0;
+            }))
+            .child(el().grow(1.0))
+            .child(label(format!("{count} 处修改"), 12.0, 400.0, p.accent))
             .child(
-                button("⌃", ButtonStyle::Quiet, count > 0, p, move |s| {
+                toolbar_button("", "CaretUp", 16.0, count > 0, p, move |s| {
                     s.editor.diff_index = (s.editor.diff_index.min(count - 1) + count - 1) % count
                 })
                 .label("上一处修改"),
             )
             .child(
-                button("⌄", ButtonStyle::Quiet, count > 0, p, move |s| {
+                toolbar_button("", "CaretDown", 16.0, count > 0, p, move |s| {
                     s.editor.diff_index = (s.editor.diff_index.min(count - 1) + 1) % count
                 })
                 .label("下一处修改"),
-            )
-            .child(label(format!("{count} 处修改"), 11.0, 500.0, p.secondary));
+            );
     }
     let mut root = col()
         .w_full()
@@ -1105,32 +1169,37 @@ fn text_editor(s: &State, p: Palette, window_width: f32) -> El {
             s.editor.show_find = false
         })));
     }
-    let style = TextStyle::new(14.0, 400.0).mono().lh(26.6);
+    let style = TextStyle::new(14.0, 400.0)
+        .family(rune::Family::SystemMono)
+        .lh(26.6);
     let mut kit = Kit::neutral(p.dark);
     kit.c.bg_base = p.surface;
     kit.c.layer_01 = p.soft;
     kit.c.text_base = p.text;
     kit.c.text_muted = p.muted;
+    kit.c.hover = c(if p.dark { "#38a9cb" } else { "#43c8e6" }).alpha(0.08);
     let source_width = match e.mode {
         Mode::Split => window_width * e.split_ratio.unwrap_or(0.5),
         Mode::Diff => window_width / 2.0,
         _ => window_width,
     };
+    let lines = e.text.text.bytes().filter(|byte| *byte == b'\n').count() + 1;
+    let gutter_width = 20.0 + 8.0 * lines.ilog10() as f32;
     let draft = || {
         let mut input = CodeEditor::new(&e.text)
             .key("editor-text")
             .label("草稿")
             .style(style)
-            .padding(16.0, 14.0)
+            .padding(16.0, 20.0)
             .width(Some(source_width))
-            .wrap_width((!e.no_wrap).then_some((source_width - 70.0).max(1.0)))
+            .wrap_width((!e.no_wrap).then_some((source_width - gutter_width - 32.0).max(1.0)))
             .plain()
             .rows(1)
             .wrap(!e.no_wrap)
             .read_only(frozen)
             .line_numbers(true)
             .highlight_active_line(true)
-            .gutter_width(38.0)
+            .gutter_width(gutter_width)
             .line_fills(
                 hunks
                     .iter()
@@ -1165,10 +1234,9 @@ fn text_editor(s: &State, p: Palette, window_width: f32) -> El {
             .clip_soft(0.0)
             .child(
                 el().absolute(0.0, 0.0)
-                    .w(38.0)
+                    .w(gutter_width)
                     .h_full()
-                    .fill(p.soft)
-                    .border_sides([0.0, 1.0, 0.0, 0.0], p.border),
+                    .fill(p.soft),
             )
             .child(
                 col()
@@ -1372,10 +1440,10 @@ fn text_editor(s: &State, p: Palette, window_width: f32) -> El {
                     .label("原文")
                     .style(style)
                     .padding(8.0, 8.0)
-                    .wrap_width(Some((source_width - 86.0).max(1.0)))
+                    .wrap_width((!e.no_wrap).then_some((source_width - 86.0).max(1.0)))
                     .plain()
                     .rows(1)
-                    .wrap(true)
+                    .wrap(!e.no_wrap)
                     .line_numbers(true)
                     .gutter_width(38.0)
                     .line_fills(
@@ -1405,10 +1473,14 @@ fn text_editor(s: &State, p: Palette, window_width: f32) -> El {
                         .child(pane_header(p, "原始内容", "只读"))
                         .child(
                             col()
+                                .key("editor-original-scroll")
                                 .w_full()
                                 .grow(1.0)
                                 .min_h(0.0)
                                 .scroll(ScrollSpec::default())
+                                .on_scroll_offset_state(|s: &mut State, position, tx| {
+                                    sync_scroll(s, 2, position, tx)
+                                })
                                 .child(baseline),
                         ),
                 )
@@ -1423,11 +1495,10 @@ fn text_editor(s: &State, p: Palette, window_width: f32) -> El {
         }
     };
     let count = e.text.text.encode_utf16().count();
-    let lines = e.text.text.bytes().filter(|byte| *byte == b'\n').count() + 1;
     root.child(workspace).child(
         row()
             .w_full()
-            .h(37.0)
+            .h(32.0)
             .shrink_by(0.0)
             .px(18.0)
             .center_y()
@@ -1456,7 +1527,7 @@ fn text_editor(s: &State, p: Palette, window_width: f32) -> El {
 fn pane_header(p: Palette, title: &str, hint: &str) -> El {
     row()
         .w_full()
-        .min_h(37.0)
+        .min_h(33.0)
         .shrink_by(0.0)
         .px(20.0)
         .center_y()
@@ -1469,25 +1540,25 @@ fn pane_header(p: Palette, title: &str, hint: &str) -> El {
 
 fn sync_scroll(state: &mut State, pane: usize, position: rune::ScrollPos, tx: &mut Tx) {
     state.editor.scroll[pane] = position;
-    let other = state.editor.scroll[1 - pane];
-    if state.editor.mode == Mode::Split
-        && state.editor.sync_scroll
-        && matches!(
-            position.source,
-            rune::ScrollSource::Direct | rune::ScrollSource::Momentum
-        )
-        && position.max[1] > 0.0
-        && other.max[1] > 0.0
-    {
-        let target = if pane == 0 {
-            "editor-preview-scroll"
-        } else {
-            "editor-draft-scroll"
-        };
+    tx.live_only();
+    if !matches!(
+        position.source,
+        rune::ScrollSource::Direct | rune::ScrollSource::Momentum
+    ) {
+        return;
+    }
+    let (index, target) = match (state.editor.mode, pane) {
+        (Mode::Split, 0) if state.editor.sync_scroll => (1, "editor-preview-scroll"),
+        (Mode::Split, 1) if state.editor.sync_scroll => (0, "editor-draft-scroll"),
+        (Mode::Diff, 0) => (2, "editor-original-scroll"),
+        (Mode::Diff, 2) => (0, "editor-draft-scroll"),
+        _ => return,
+    };
+    let other = state.editor.scroll[index];
+    if position.max[1] > 0.0 && other.max[1] > 0.0 {
         let fraction = (position.offset[1] / position.max[1]).clamp(0.0, 1.0);
         tx.scroll_to_instant(target, other.offset[0], other.max[1] * fraction);
     }
-    tx.live_only();
 }
 
 fn markdown_spans(source: &str, p: Palette) -> Vec<rune::Span> {
@@ -1578,5 +1649,41 @@ mod tests {
         assert_eq!(&after[hunk.after_start..hunk.after_end], "新しい\n");
         assert_eq!(hunk.before, "古い\n");
         assert!(diff("c a\n", "ca \n", true).is_empty());
+    }
+
+    #[test]
+    fn diff_scrolling_moves_both_panes_through_rune_runtime() {
+        let mut state = State {
+            label: "clipboard-editor-7".into(),
+            ..State::default()
+        };
+        state.shown(Value::Null);
+        let text = (1..=128).map(|i| format!("Line {i}\n")).collect::<String>();
+        state.reply(
+            "editor-snapshot".into(),
+            Ok(json!({"sourceId": 7, "kind": "text", "text":text, "plainCopy":false})),
+        );
+        state.editor.set_mode(Mode::Diff, &state.host);
+        let mut rt = rune::Runtime::new(
+            state,
+            super::super::view,
+            (1100.0, 760.0),
+            rune::Env {
+                scale: 1.0,
+                system_dark: false,
+            },
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.wheel(840.0, 380.0, -400.0);
+        for step in 2..=25 {
+            rt.frame(f64::from(step) / 60.0);
+        }
+        let draft = rt.scroll_offset_f64("editor-draft-scroll").unwrap().1;
+        let original = rt.scroll_offset_f64("editor-original-scroll").unwrap().1;
+        assert!(
+            draft > 0.0 && original > 0.0,
+            "draft={draft}, original={original}"
+        );
     }
 }

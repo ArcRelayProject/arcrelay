@@ -1,4 +1,14 @@
 use super::*;
+use std::time::{Duration, Instant};
+
+const MAX_DRAFT_FILES: usize = 256;
+
+pub(super) struct DraftUndo {
+    files: Vec<Value>,
+    requests: Vec<String>,
+    peer: String,
+    expires: Instant,
+}
 
 impl State {
     pub(super) fn apply_transfers(&mut self, snapshot: Value) {
@@ -62,25 +72,51 @@ impl State {
         snapshot["revision"] = json!(revision);
     }
 
-    pub(super) fn inspect_transfer_files(&self, paths: Value) {
-        if paths.as_array().is_some_and(|paths| !paths.is_empty()) {
-            self.call(
-                "transfer-inspected",
-                "inspect_transfer_files",
-                json!({"paths":paths}),
-            );
+    pub(super) fn inspect_transfer_files(&mut self, paths: Value) {
+        let paths = list(&paths);
+        if paths.is_empty() {
+            return;
+        }
+        if paths.len() > MAX_DRAFT_FILES {
+            self.feedback(self.tr("最多可添加 256 个文件"), true);
+            return;
+        }
+        self.transfer_inspecting += 1;
+        self.call(
+            format!("transfer-inspected:{}", self.transfer_inspection_generation),
+            "inspect_transfer_files",
+            json!({"paths":paths}),
+        );
+    }
+
+    pub(super) fn transfer_inspection_reply(&mut self, tag: &str, result: Result<Value, String>) {
+        if tag
+            .split_once(':')
+            .and_then(|(_, generation)| generation.parse().ok())
+            != Some(self.transfer_inspection_generation)
+        {
+            return;
+        }
+        self.transfer_inspecting = self.transfer_inspecting.saturating_sub(1);
+        match result {
+            Ok(files) => self.append_transfer_files(files),
+            Err(error) => self.feedback(error, true),
         }
     }
 
-    pub(super) fn append_transfer_files(&mut self, files: Value) {
-        for entry in list(&files) {
-            if !self.transfer_files.iter().any(|previous| {
-                previous["path"] == entry["path"]
-                    || (entry["canonicalPath"].is_string()
-                        && previous["canonicalPath"] == entry["canonicalPath"])
-            }) {
-                self.transfer_files.push(entry.clone());
+    fn append_transfer_files(&mut self, files: Value) {
+        let incoming = list(&files);
+        if let Some(merged) = merge_transfer_files(&self.transfer_files, incoming) {
+            let added = merged.len().saturating_sub(self.transfer_files.len());
+            self.transfer_files = merged;
+            if added > 0 {
+                self.transfer_notice(
+                    self.tr("已添加 {count} 个文件，尚未发送")
+                        .replace("{count}", &added.to_string()),
+                );
             }
+        } else {
+            self.feedback(self.tr("最多可添加 256 个文件"), true);
         }
         self.try_automatic_transfer();
     }
@@ -91,6 +127,11 @@ impl State {
                 .transfer_requests
                 .iter()
                 .any(|key| key == str_at(&request, "id"))
+            || self.transfer_undo.as_ref().is_some_and(|undo| {
+                undo.requests
+                    .iter()
+                    .any(|key| key == str_at(&request, "id"))
+            })
         {
             return;
         }
@@ -113,7 +154,11 @@ impl State {
     }
 
     fn try_automatic_transfer(&mut self) {
-        if self.transfer_sending || self.page != Page::Transfer || !self.open {
+        if self.transfer_sending
+            || self.transfer_inspecting != 0
+            || self.page != Page::Transfer
+            || !self.open
+        {
             return;
         }
         for key in &self.transfer_requests {
@@ -170,13 +215,16 @@ impl State {
         }
     }
 
-    pub(super) fn transfer_automatic_done(&mut self, key: &str, error: Option<String>) {
+    pub(super) fn transfer_automatic_done(&mut self, key: &str, result: Result<Value, String>) {
         self.transfer_sending = false;
-        if let Some(error) = error {
-            self.store(format!("transfer-auto-failed:{key}"), Value::Bool(true));
-            self.feedback(error, true);
-            return;
-        }
+        let transfer_id = match result {
+            Ok(id) => id,
+            Err(error) => {
+                self.store(format!("transfer-auto-failed:{key}"), Value::Bool(true));
+                self.feedback(error, true);
+                return;
+            }
+        };
         let consumed = self
             .data
             .remove(&format!("system-share:{key}"))
@@ -186,11 +234,12 @@ impl State {
             .iter()
             .filter_map(|item| item["path"].as_str())
             .collect::<Vec<_>>();
+        self.remember_transfer_batch(&transfer_id, str_at(&consumed, "targetPeerId"), &paths);
         self.remove_submitted_files(&paths);
         self.call("transfers", "get_transfer_state", Value::Null);
     }
 
-    pub(super) fn finish_manual_transfer(&mut self) {
+    pub(super) fn finish_manual_transfer(&mut self, transfer_id: &Value) {
         let sent = self
             .data
             .remove("manual-transfer-batch")
@@ -204,7 +253,141 @@ impl State {
             .iter()
             .filter_map(Value::as_str)
             .collect::<Vec<_>>();
+        self.remember_transfer_batch(transfer_id, str_at(&sent, "peerId"), &paths);
         self.remove_submitted_files(&paths);
+    }
+
+    fn remember_transfer_batch(&mut self, transfer_id: &Value, peer_id: &str, paths: &[&str]) {
+        if let Some(id) = transfer_id.as_str() {
+            let files: Vec<_> = paths
+                .iter()
+                .filter_map(|path| {
+                    self.transfer_files
+                        .iter()
+                        .find(|file| file["path"] == *path)
+                })
+                .collect();
+            if !files.is_empty() && files.len() == paths.len() {
+                self.save_transfer_batch(id, json!({"peerId":peer_id,"paths":paths,"files":files}));
+            }
+        }
+    }
+
+    fn save_transfer_batch(&mut self, id: &str, batch: Value) {
+        let mut batch_ids = list(self.datum("transfer-batch-ids")).to_vec();
+        batch_ids.retain(|existing| existing != id);
+        if batch_ids.len() >= 64
+            && let Some(old) = batch_ids.remove(0).as_str()
+        {
+            self.data.remove(&format!("transfer-batch:{old}"));
+        }
+        batch_ids.push(json!(id));
+        self.store("transfer-batch-ids", json!(batch_ids));
+        self.store(format!("transfer-batch:{id}"), batch);
+    }
+
+    fn target_available(&self, peer_id: &str) -> bool {
+        let snapshot = self.datum("transfers");
+        list(&snapshot["peers"])
+            .iter()
+            .any(|peer| peer["id"] == peer_id)
+            && !list(&snapshot["transfers"]).iter().any(|task| {
+                task["peerId"] == peer_id && task["direction"] == "sending" && active_transfer(task)
+            })
+    }
+
+    fn retry_transfer(&mut self, id: &str) {
+        if self.transfer_sending {
+            return;
+        }
+        let batch = self.datum(&format!("transfer-batch:{id}"));
+        if batch.is_null() || !self.target_available(str_at(batch, "peerId")) {
+            self.feedback(self.tr("原接收设备不在线，不会改发其他设备"), true);
+            return;
+        }
+        let args = json!({"paths":batch["paths"]});
+        self.transfer_sending = true;
+        self.call(
+            format!("transfer-retry:{id}"),
+            "inspect_transfer_files",
+            args,
+        );
+    }
+
+    pub(super) fn transfer_retry_reply(&mut self, id: &str, result: Result<Value, String>) {
+        let checked = match result {
+            Ok(value) => value,
+            Err(error) => {
+                self.transfer_sending = false;
+                self.feedback(error, true);
+                return;
+            }
+        };
+        let batch = self.datum(&format!("transfer-batch:{id}"));
+        if !same_transfer_sources(list(&batch["files"]), list(&checked)) {
+            self.transfer_sending = false;
+            self.feedback(self.tr("文件已发生变化，请重新添加文件"), true);
+            return;
+        }
+        if !self.target_available(str_at(batch, "peerId")) {
+            self.transfer_sending = false;
+            self.feedback(self.tr("原接收设备不在线，不会改发其他设备"), true);
+            return;
+        }
+        self.call(
+            format!("transfer-retried:{id}"),
+            "send_transfer",
+            json!({"peerId":batch["peerId"],"paths":batch["paths"]}),
+        );
+    }
+
+    pub(super) fn transfer_retried_reply(&mut self, id: &str, result: Result<Value, String>) {
+        self.transfer_sending = false;
+        match result {
+            Ok(value) => {
+                if let Some(next) = value.as_str() {
+                    self.save_transfer_batch(
+                        next,
+                        self.datum(&format!("transfer-batch:{id}")).clone(),
+                    );
+                }
+                self.modal = "";
+                self.call("transfers", "get_transfer_state", Value::Null);
+            }
+            Err(error) => self.feedback(error, true),
+        }
+    }
+
+    fn restore_transfer(&mut self, id: &str) {
+        let paths = self.datum(&format!("transfer-batch:{id}"))["paths"].clone();
+        self.inspect_transfer_files(paths);
+        self.modal = "";
+        self.transfer_notice(self.tr("文件仅添加到此处，点击设备后才会发送。"));
+    }
+
+    pub(super) fn open_transfer_task(&mut self, id: &str) {
+        self.transfer_detail = id.to_owned();
+        self.store("transfer-incoming-automatic", Value::Bool(false));
+        self.modal = "transfer-detail";
+    }
+
+    fn toggle_transfer_peer_policy(&mut self, peer_id: String, automatic: bool) {
+        let apply = move |s: &mut State| {
+            s.call(
+                "refresh-transfers",
+                "set_transfer_receive_policy",
+                json!({"peerId":peer_id,"automatic":!automatic}),
+            );
+        };
+        if automatic {
+            apply(self);
+        } else {
+            self.ask(
+                self.tr("仅对此设备开启"),
+                self.tr("开启后，来自此设备的文件会自动保存到本机，无需逐次确认。"),
+                apply,
+            );
+        }
     }
 
     fn remove_submitted_files(&mut self, paths: &[&str]) {
@@ -224,23 +407,96 @@ impl State {
         });
     }
 
-    pub(super) fn reset_transfer_draft(&mut self) {
-        for key in &self.transfer_requests {
-            self.data.remove(&format!("system-share:{key}"));
-            self.data.remove(&format!("transfer-auto-failed:{key}"));
+    fn transfer_notice(&mut self, message: String) {
+        self.store("transfer-draft-notice", json!(message));
+    }
+
+    fn forget_transfer_request(&mut self, key: &str) {
+        self.data.remove(&format!("system-share:{key}"));
+        self.data.remove(&format!("transfer-auto-failed:{key}"));
+        self.call(
+            "quiet",
+            "discard_system_share_request",
+            json!({"requestId":key}),
+        );
+    }
+
+    fn remove_transfer_file(&mut self, path: &str) {
+        if self.transfer_sending {
+            return;
         }
-        self.transfer_requests.clear();
-        self.transfer_files.clear();
+        self.transfer_files.retain(|file| file["path"] != path);
+        let unrepresented: Vec<_> = self
+            .transfer_requests
+            .iter()
+            .filter(|key| {
+                !list(&self.datum(&format!("system-share:{key}"))["items"])
+                    .iter()
+                    .any(|item| {
+                        self.transfer_files
+                            .iter()
+                            .any(|file| file["path"] == item["path"])
+                    })
+            })
+            .cloned()
+            .collect();
+        for key in &unrepresented {
+            self.forget_transfer_request(key);
+        }
+        self.transfer_requests
+            .retain(|key| !unrepresented.contains(key));
+        if self.transfer_requests.is_empty() {
+            self.transfer_peer.clear();
+        }
+    }
+
+    pub(super) fn discard_transfer_undo(&mut self) {
+        let Some(undo) = self.transfer_undo.take() else {
+            return;
+        };
+        self.host.input_timer(None);
+        for request in undo.requests {
+            self.forget_transfer_request(&request);
+        }
+    }
+
+    pub(super) fn transfer_undo_tick(&mut self) {
+        if self
+            .transfer_undo
+            .as_ref()
+            .is_some_and(|undo| Instant::now() >= undo.expires)
+        {
+            self.discard_transfer_undo();
+        }
+    }
+
+    fn undo_transfer_clear(&mut self) {
+        self.transfer_undo_tick();
+        let Some(undo) = &self.transfer_undo else {
+            return;
+        };
+        let Some(merged) = merge_transfer_files(&self.transfer_files, &undo.files) else {
+            self.feedback(self.tr("最多可添加 256 个文件"), true);
+            return;
+        };
+        let Some(undo) = self.transfer_undo.take() else {
+            return;
+        };
+        self.host.input_timer(None);
+        self.transfer_files = merged;
+        self.transfer_requests.extend(undo.requests);
+        if self.transfer_peer.is_empty() {
+            self.transfer_peer = undo.peer;
+        }
+        self.transfer_notice(self.tr("已恢复待发送文件"));
     }
 
     fn send_files(&mut self, key: String) {
-        if self.transfer_sending || self.transfer_files.is_empty() {
+        if self.transfer_sending || self.transfer_inspecting != 0 || self.transfer_files.is_empty()
+        {
             return;
         }
-        if !list(&self.datum("transfers")["peers"])
-            .iter()
-            .any(|peer| peer["id"] == key)
-        {
+        if !self.target_available(&key) {
             self.feedback(self.tr("原接收设备不在线，不会改发其他设备"), true);
             return;
         }
@@ -282,18 +538,64 @@ impl State {
     }
 
     fn clear_transfer_files(&mut self) {
-        if self.transfer_sending {
+        if self.transfer_sending || self.transfer_files.is_empty() {
             return;
         }
-        for key in &self.transfer_requests {
-            self.call(
-                "quiet",
-                "discard_system_share_request",
-                json!({"requestId":key}),
-            );
-        }
-        self.reset_transfer_draft();
+        self.discard_transfer_undo();
+        self.transfer_inspection_generation = self.transfer_inspection_generation.wrapping_add(1);
+        self.transfer_inspecting = 0;
+        self.transfer_undo = Some(DraftUndo {
+            files: std::mem::take(&mut self.transfer_files),
+            requests: std::mem::take(&mut self.transfer_requests),
+            peer: std::mem::take(&mut self.transfer_peer),
+            expires: Instant::now() + Duration::from_secs(8),
+        });
+        self.data.remove("transfer-expanded");
+        self.transfer_notice(self.tr("已清空待发送列表，本地文件未删除"));
+        self.host.input_timer(Some(250));
     }
+}
+
+fn merge_transfer_files(existing: &[Value], incoming: &[Value]) -> Option<Vec<Value>> {
+    let mut files = existing.to_vec();
+    for entry in incoming {
+        if !files.iter().any(|previous| {
+            previous["path"] == entry["path"]
+                || (entry["canonicalPath"].is_string()
+                    && previous["canonicalPath"] == entry["canonicalPath"])
+        }) {
+            if files.len() >= MAX_DRAFT_FILES {
+                return None;
+            }
+            files.push(entry.clone());
+        }
+    }
+    Some(files)
+}
+
+fn active_transfer(task: &Value) -> bool {
+    matches!(
+        str_at(task, "status"),
+        "preparing" | "awaitingApproval" | "connecting" | "transferring" | "paused"
+    )
+}
+
+fn recoverable_transfer(task: &Value) -> bool {
+    task["direction"] == "sending"
+        && matches!(str_at(task, "status"), "failed" | "cancelled" | "rejected")
+}
+
+fn same_transfer_sources(saved: &[Value], checked: &[Value]) -> bool {
+    !saved.is_empty()
+        && saved.len() == checked.len()
+        && saved.iter().all(|file| {
+            checked.iter().any(|entry| {
+                entry["error"].is_null()
+                    && ["path", "canonicalPath", "size", "modifiedAtMs"]
+                        .iter()
+                        .all(|key| file[key] == entry[key])
+            })
+        })
 }
 
 fn status(s: &State, task: &Value) -> String {
@@ -360,18 +662,34 @@ pub(super) fn view(s: &State, t: Theme) -> El {
     let mut body = col().w_full().gap(20.0);
     for task in incoming {
         let transfer_id = id(task);
-        body = body.child(card(t).fill(t.accent_soft).child(item_row(
-            t,
-            str_at(task, "peerName"),
-            s.tr("接收请求"),
-            button(t, s.tr("查看请求"), Button::Secondary, move |s| {
-                s.transfer_detail.clone_from(&transfer_id);
-                s.modal = "transfer-detail";
-            }),
-        )));
+        let cancel_id = transfer_id.clone();
+        body = body.child(
+            card(t).fill(t.accent_soft).child(item_row(
+                t,
+                str_at(task, "peerName"),
+                s.tr("请求接收 {count} 个文件")
+                    .replace("{count}", &list(&task["files"]).len().to_string()),
+                row()
+                    .gap(7.0)
+                    .center_y()
+                    .child(button(t, s.tr("查看请求"), Button::Outline, move |s| {
+                        s.open_transfer_task(&transfer_id)
+                    }))
+                    .child(icon_button(t, s.tr("取消传输"), "X", move |s| {
+                        s.call(
+                            "transfer-resolved",
+                            "cancel_transfer",
+                            json!({"transferId":cancel_id}),
+                        )
+                    })),
+            )),
+        );
     }
     let size = s.transfer_files.iter().map(|item| num(item, "size")).sum();
-    let caption = if s.transfer_files.is_empty() {
+    let preparing = s.transfer_inspecting != 0;
+    let caption = if preparing {
+        s.tr("计算中…")
+    } else if s.transfer_files.is_empty() {
         s.tr("尚未添加文件")
     } else {
         format!(
@@ -426,7 +744,7 @@ pub(super) fn view(s: &State, t: Theme) -> El {
             .label(s.tr("添加文件"))
             .role("button")
             .on_press(|s: &mut State| s.call("transfer-picked", "pick_transfer_files", Value::Null))
-            .child(icon("UploadSimple", 30.0, t.accent, false))
+            .child(icon("UploadSimple", 38.0, t.accent, false))
             .child(label_text(s.tr("拖放文件到这里"), 17.0, 650.0, t.text))
             .child(label_text(
                 s.tr("或点击“添加文件”选择文件"),
@@ -442,13 +760,13 @@ pub(super) fn view(s: &State, t: Theme) -> El {
             ));
         draft = draft.child(col().w_full().px(12.0).pb(12.0).child(drop));
     } else {
-        for file in &s.transfer_files {
+        let expanded = s.datum("transfer-expanded").as_bool().unwrap_or(false);
+        let shown = if expanded { s.transfer_files.len() } else { 4 };
+        for file in s.transfer_files.iter().take(shown) {
             let path = str_at(file, "path").to_owned();
             let label = s.tr("移除");
-            let remove = icon_button(t, label, "X", move |s| {
-                s.transfer_files.retain(|file| file["path"] != path)
-            })
-            .disabled(s.transfer_sending);
+            let remove = icon_button(t, label, "X", move |s| s.remove_transfer_file(&path))
+                .disabled(s.transfer_sending);
             let thumbnail =
                 if let Some(preview) = data_image(str_at(file, "thumbnailDataUrl"), [45.0, 42.0]) {
                     let file = file.clone();
@@ -481,12 +799,110 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                     )),
             );
         }
+        if s.transfer_files.len() > 4 {
+            let label = if expanded {
+                s.tr("收起文件清单")
+            } else {
+                s.tr("展开其余 {count} 个文件")
+                    .replace("{count}", &(s.transfer_files.len() - 4).to_string())
+            };
+            draft = draft.child(row().w_full().justify_center().child(button_icon(
+                t,
+                label,
+                Button::Quiet,
+                if expanded { "CaretUp" } else { "CaretDown" },
+                move |s| s.store("transfer-expanded", Value::Bool(!expanded)),
+            )));
+        }
+        draft = draft.child(
+            col().px(12.0).py(8.0).child(
+                row()
+                    .w_full()
+                    .min_h(46.0)
+                    .px(10.0)
+                    .gap(11.0)
+                    .center_y()
+                    .radius(7.0)
+                    .border(1.0, t.strong_border)
+                    .hover(t.hover)
+                    .role("button")
+                    .label(s.tr("继续拖入文件"))
+                    .on_press(|s: &mut State| {
+                        s.call("transfer-picked", "pick_transfer_files", Value::Null)
+                    })
+                    .disabled(s.transfer_sending)
+                    .child(icon("Plus", 17.0, t.accent, false))
+                    .child(label_text(s.tr("继续拖入文件"), 12.0, 550.0, t.accent_text))
+                    .child(copy(t, s.tr("文件仅添加到此处，点击设备后才会发送。"))),
+            ),
+        );
     }
-    draft = draft.on_drop_files(|s: &mut State, paths, _| {
-        let paths: Vec<_> = paths.iter().filter_map(|path| path.to_str()).collect();
-        s.inspect_transfer_files(json!(paths));
-    });
+    let dragging = s.datum("transfer-dragging").as_bool().unwrap_or(false);
+    draft = draft
+        .on_drop_files(|s: &mut State, paths, _| {
+            s.data.remove("transfer-dragging");
+            let paths: Vec<_> = paths.iter().filter_map(|path| path.to_str()).collect();
+            s.inspect_transfer_files(json!(paths));
+        })
+        .on_drop_hover(|s: &mut State, over, _| s.store("transfer-dragging", Value::Bool(over)));
+    if dragging {
+        draft = draft.border(1.0, t.accent).fill(t.accent_soft).child(
+            col()
+                .w_full()
+                .py(14.0)
+                .gap(4.0)
+                .items_center()
+                .child(strong(t, s.tr("松开以添加文件")))
+                .child(copy(t, s.tr("将追加到待发送列表，不会立即发送。"))),
+        );
+    }
     body = body.child(draft);
+    if !s.transfer_files.is_empty()
+        && list(&snapshot["peers"])
+            .iter()
+            .any(|peer| peer["id"] == s.transfer_peer)
+    {
+        let name = devices
+            .iter()
+            .find(|device| device["id"] == s.transfer_peer)
+            .map_or(s.transfer_peer.as_str(), |device| str_at(device, "name"));
+        let tray = s.transfer_requests.iter().any(|id| {
+            let request = s.datum(&format!("system-share:{id}"));
+            request["source"] == "tray" && request["targetPeerId"] == s.transfer_peer
+        });
+        if tray {
+            body = body.child(copy(
+                t,
+                s.tr("托盘指定接收设备：{name}。点击设备确认发送；离线时不会自动改发。")
+                    .replace("{name}", name),
+            ));
+        }
+    }
+    let notice = s.datum("transfer-draft-notice").as_str().unwrap_or("");
+    if !notice.is_empty() || s.transfer_undo.is_some() {
+        body = body.child(
+            row()
+                .w_full()
+                .min_h(38.0)
+                .px(12.0)
+                .gap(12.0)
+                .center_y()
+                .radius(8.0)
+                .fill(t.accent_soft)
+                .role("status")
+                .child(copy(t, notice).grow(1.0))
+                .child(if s.transfer_undo.is_some() {
+                    button(
+                        t,
+                        s.tr("撤销清空"),
+                        Button::Quiet,
+                        State::undo_transfer_clear,
+                    )
+                } else {
+                    el()
+                }),
+        );
+    }
     let mut peers = col().w_full().gap(8.0).child(
         row()
             .w_full()
@@ -532,6 +948,27 @@ pub(super) fn view(s: &State, t: Theme) -> El {
             let selected = s.transfer_peer == key;
             let online = online_devices.iter().any(|peer| peer["id"] == key);
             let name = str_at(device, "name");
+            let available = s.target_available(&key);
+            let send_label = if !online {
+                s.tr("设备已离线")
+            } else if !available {
+                s.tr("传输进行中")
+            } else if preparing {
+                s.tr("读取中…")
+            } else if s.transfer_files.is_empty() {
+                s.tr("请先添加文件")
+            } else if s
+                .transfer_files
+                .iter()
+                .any(|file| file["error"].is_string())
+            {
+                s.tr("请检查文件")
+            } else if s.transfer_sending {
+                s.tr("提交中…")
+            } else {
+                s.tr("发送 {count} 个文件")
+                    .replace("{count}", &s.transfer_files.len().to_string())
+            };
             let subtitle = if online {
                 format!(
                     "{} · {}",
@@ -567,19 +1004,23 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                         }),
                     ))
                     .child(
-                        button_icon(
-                            t,
-                            s.tr("发送"),
-                            Button::Outline,
-                            "PaperPlaneTilt",
-                            move |s| s.send_files(key.clone()),
-                        )
+                        button_icon(t, send_label, Button::Outline, "PaperPlaneTilt", move |s| {
+                            s.send_files(key.clone())
+                        })
                         .min_w(124.0)
-                        .disabled(s.transfer_files.is_empty() || s.transfer_sending || !online),
+                        .disabled(
+                            s.transfer_files.is_empty()
+                                || preparing
+                                || s.transfer_sending
+                                || !available
+                                || s.transfer_files
+                                    .iter()
+                                    .any(|file| file["error"].is_string()),
+                        ),
                     )
                     .child(
                         icon_button(t, s.tr("设备详情"), "Info", move |s| {
-                            s.transfer_peer.clone_from(&show_key);
+                            s.store("transfer-inspected-peer", json!(show_key));
                             s.modal = "transfer-peer";
                         })
                         .border(1.0, t.strong_border),
@@ -619,35 +1060,9 @@ pub(super) fn view(s: &State, t: Theme) -> El {
         );
     }
     for task in tasks {
-        let key = id(task);
-        let file_caption = list(&task["files"])
-            .first()
-            .map_or("", |file| str_at(file, "name"));
-        let detail_button = button(t, s.tr("查看详情"), Button::Quiet, move |s| {
-            s.transfer_detail.clone_from(&key);
-            s.modal = "transfer-detail";
-        });
-        let progress = format!(
-            "{} · {} / {}",
-            status(s, task),
-            bytes(num(task, "completedBytes")),
-            bytes(num(task, "totalBytes"))
-        );
-        history = history
-            .child(item_row(
-                t,
-                format!("{} · {file_caption}", str_at(task, "peerName")),
-                progress,
-                detail_button,
-            ))
-            .child(line(t));
+        history = history.child(transfer_task_row(s, t, task)).child(line(t));
     }
-    let active = tasks.iter().any(|task| {
-        matches!(
-            str_at(task, "status"),
-            "preparing" | "connecting" | "transferring" | "awaitingApproval" | "paused"
-        )
-    });
+    let active = tasks.iter().any(active_transfer);
     body = body.child(section(
         t,
         s.tr(if active {
@@ -668,7 +1083,7 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                 controls,
             )
             .px(t.page_padding)
-            .h(if t.short { 84.0 } else { 96.0 }),
+            .h(if t.short { 92.0 } else { 106.0 }),
         )
         .child(
             scroller(
@@ -681,6 +1096,141 @@ pub(super) fn view(s: &State, t: Theme) -> El {
             )
             .grow(1.0),
         )
+}
+
+fn transfer_task_row(s: &State, t: Theme, task: &Value) -> El {
+    let key = id(task);
+    let files = list(&task["files"]);
+    let name = if files.len() == 1 {
+        str_at(&files[0], "name").to_owned()
+    } else {
+        s.tr("{count} 个文件")
+            .replace("{count}", &files.len().to_string())
+    };
+    let peer = s
+        .tr(if task["direction"] == "sending" {
+            "发送至 {name}"
+        } else {
+            "接收自 {name}"
+        })
+        .replace("{name}", str_at(task, "peerName"));
+    let size = bytes(num(task, "totalBytes"));
+    let extra = if task["status"] == "awaitingApproval" && task["direction"] == "sending" {
+        s.tr("对方确认后才会开始传输")
+    } else {
+        str_at(task, "errorMessage").to_owned()
+    };
+    let caption = if extra.is_empty() {
+        size.clone()
+    } else {
+        format!("{size} · {extra}")
+    };
+    let progress = num(task, "completedBytes") as f32 / num(task, "totalBytes").max(1) as f32;
+    let progress = progress.clamp(0.0, 1.0);
+    let mut details = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(4.0)
+        .child(strong(t, format!("{name} · {peer}")).max_lines(1))
+        .child(copy(t, caption).max_lines(1));
+    if matches!(str_at(task, "status"), "transferring" | "paused") {
+        let speed = num(task, "speedBytesPerSecond");
+        let caption = format!(
+            "{:.0}% · {} / {size}{}",
+            progress * 100.0,
+            bytes(num(task, "completedBytes")),
+            if speed == 0 || task["status"] == "paused" {
+                String::new()
+            } else {
+                format!(" · {}/s", bytes(speed))
+            }
+        );
+        details = details
+            .child(
+                row()
+                    .w_full()
+                    .h(5.0)
+                    .clip_rounded(3.0)
+                    .fill(t.border)
+                    .child(el().grow(progress).h_full().fill(t.accent))
+                    .child(el().grow(1.0 - progress).h_full()),
+            )
+            .child(label_text(caption, 11.0, 450.0, t.muted));
+    }
+    let mut actions = row().gap(4.0).center_y();
+    let commands: &[(&str, &str, &str)] = match str_at(task, "status") {
+        "paused" => &[
+            ("继续", "Play", "resume_transfer"),
+            ("取消传输", "X", "cancel_transfer"),
+        ],
+        "transferring" => &[
+            ("暂停", "", "pause_transfer"),
+            ("取消传输", "X", "cancel_transfer"),
+        ],
+        "preparing" | "awaitingApproval" | "connecting" => &[("取消传输", "X", "cancel_transfer")],
+        _ => &[],
+    };
+    for &(label, symbol, command) in commands {
+        let id = key.clone();
+        let run = move |s: &mut State| {
+            s.call("transfer-resolved", command, json!({"transferId":id}));
+        };
+        actions = actions.child(if symbol.is_empty() {
+            button(t, s.tr(label), Button::Quiet, run)
+        } else {
+            icon_button(t, s.tr(label), symbol, run)
+        });
+    }
+    if recoverable_transfer(task) && !s.datum(&format!("transfer-batch:{key}")).is_null() {
+        let id = key.clone();
+        actions = actions.child(
+            button(t, s.tr("重试"), Button::Outline, move |s| {
+                s.retry_transfer(&id)
+            })
+            .disabled(s.transfer_sending || !s.target_available(str_at(task, "peerId"))),
+        );
+    }
+    actions = actions.child(button(t, s.tr("查看"), Button::Quiet, move |s| {
+        s.open_transfer_task(&key)
+    }));
+    let (tone, symbol) = match str_at(task, "status") {
+        "completed" => (t.success, "CheckCircle"),
+        "failed" | "rejected" => (t.danger, "WarningCircle"),
+        _ => (t.secondary, ""),
+    };
+    let visual = files
+        .first()
+        .and_then(|file| data_image(str_at(file, "thumbnailDataUrl"), [42.0, 42.0]))
+        .unwrap_or_else(|| {
+            row()
+                .size(42.0, 42.0)
+                .center_y()
+                .justify_center()
+                .radius(8.0)
+                .fill(t.accent_soft)
+                .child(icon("FileText", 23.0, t.accent, false))
+        });
+    row()
+        .w_full()
+        .min_h(72.0)
+        .px(16.0)
+        .py(10.0)
+        .gap(12.0)
+        .center_y()
+        .child(visual)
+        .child(details)
+        .child(
+            row()
+                .gap(5.0)
+                .center_y()
+                .child(if symbol.is_empty() {
+                    el()
+                } else {
+                    icon(symbol, 18.0, tone, true)
+                })
+                .child(label_text(status(s, task), 12.0, 560.0, tone)),
+        )
+        .child(actions)
 }
 
 pub(super) fn dialog(s: &State, t: Theme) -> El {
@@ -724,13 +1274,24 @@ pub(super) fn dialog(s: &State, t: Theme) -> El {
                             })),
                     )),
                 ))
-                .child(section(t, s.tr("接收确认"), copy(t, s.tr("默认每次确认"))));
+                .child(copy(t, s.tr("只影响本机收到的文件，不是对方的保存位置。")))
+                .child(section(
+                    t,
+                    s.tr("接收确认"),
+                    col()
+                        .gap(5.0)
+                        .child(strong(t, s.tr("默认每次确认")))
+                        .child(copy(
+                            t,
+                            s.tr("已配对不代表自动接收，可在设备详情中单独设置。"),
+                        )),
+                ));
             s.tr("本机接收设置")
         }
         "transfer-peer" => {
             if let Some(peer) = list(s.datum("known-transfer-peers"))
                 .iter()
-                .find(|peer| peer["id"] == s.transfer_peer)
+                .find(|peer| peer["id"] == *s.datum("transfer-inspected-peer"))
             {
                 let peer_id = id(peer);
                 let automatic = flag(peer, "automaticReceive");
@@ -744,11 +1305,7 @@ pub(super) fn dialog(s: &State, t: Theme) -> El {
                             s.tr("已配对不代表自动接收，可在设备详情中单独设置。"),
                             automatic,
                             move |s| {
-                                s.call(
-                                    "refresh-transfers",
-                                    "set_transfer_receive_policy",
-                                    json!({"peerId":peer_id,"automatic":!automatic}),
-                                )
+                                s.toggle_transfer_peer_policy(peer_id.clone(), automatic);
                             },
                         )
                         .disabled(!flag(peer, "paired")),
@@ -778,14 +1335,34 @@ pub(super) fn dialog(s: &State, t: Theme) -> El {
                 let key = id(task);
                 let mut controls = row().gap(8.0).justify_end();
                 if task["status"] == "awaitingApproval" && task["direction"] == "receiving" {
-                    for (label, accepted, automatic, style) in [
-                        ("拒绝", false, false, Button::Danger),
-                        ("接受", true, false, Button::Primary),
-                        ("接受并自动接收", true, true, Button::Secondary),
+                    let paired = list(&snapshot["peers"])
+                        .iter()
+                        .any(|peer| peer["id"] == task["peerId"] && flag(peer, "paired"));
+                    body = body.child(section(
+                        t,
+                        s.tr("保存到本机"),
+                        copy(t, str_at(snapshot, "receiveDirectory")),
+                    ));
+                    if paired {
+                        let checked = s
+                            .datum("transfer-incoming-automatic")
+                            .as_bool()
+                            .unwrap_or(false);
+                        body = body.child(toggle_row(
+                            t,
+                            s.tr("以后自动接收来自此设备的文件"),
+                            String::new(),
+                            checked,
+                            move |s| s.store("transfer-incoming-automatic", Value::Bool(!checked)),
+                        ));
+                    }
+                    for (label, accepted, style) in [
+                        ("拒绝", false, Button::Secondary),
+                        ("接受", true, Button::Primary),
                     ] {
                         let transfer_id = key.clone();
                         controls=controls.child(button(t,s.tr(label),style,move |s|s.call("transfer-resolved","respond_transfer",json!({
-                            "transferId":transfer_id,"accepted":accepted,"automaticReceive":automatic
+                            "transferId":transfer_id,"accepted":accepted,"automaticReceive":accepted && paired && s.datum("transfer-incoming-automatic").as_bool().unwrap_or(false)
                         }))));
                     }
                 } else {
@@ -811,9 +1388,57 @@ pub(super) fn dialog(s: &State, t: Theme) -> El {
                             }));
                     }
                 }
+                if task["direction"] == "sending" {
+                    body = body.child(copy(
+                        t,
+                        s.tr("本批文件和接收设备已固定，新添加的文件不会加入本次传输。"),
+                    ));
+                    let saved = !s.datum(&format!("transfer-batch:{key}")).is_null();
+                    if recoverable_transfer(task) && saved {
+                        let id = key.clone();
+                        controls = controls.child(
+                            button(
+                                t,
+                                s.tr("重试发送到此设备"),
+                                Button::Primary,
+                                move |s| s.retry_transfer(&id),
+                            )
+                            .disabled(
+                                s.transfer_sending || !s.target_available(str_at(task, "peerId")),
+                            ),
+                        );
+                    }
+                    if !active_transfer(task) {
+                        if saved {
+                            let id = key.clone();
+                            controls = controls.child(button(
+                                t,
+                                s.tr(if task["status"] == "completed" {
+                                    "再次发送这些文件"
+                                } else {
+                                    "加入待发送，重新选择设备"
+                                }),
+                                Button::Secondary,
+                                move |s| s.restore_transfer(&id),
+                            ));
+                        } else {
+                            body = body.child(copy(t, s.tr("源文件记录不可用，请重新添加文件")));
+                        }
+                    }
+                }
                 body = body.child(controls);
             }
-            s.tr("传输详情")
+            s.tr(
+                if list(&snapshot["transfers"]).iter().any(|task| {
+                    task["id"] == s.transfer_detail
+                        && task["direction"] == "receiving"
+                        && task["status"] == "awaitingApproval"
+                }) {
+                    "接收请求"
+                } else {
+                    "传输详情"
+                },
+            )
         }
     };
     if s.modal == "transfer-preview" {
@@ -842,8 +1467,9 @@ mod tests {
             ..Default::default()
         };
         state.stage_system_share(json!({"id":"request","source":"commandLine","targetPeerId":"expected","items":[{"path":"/tmp/first"}]}));
-        state.append_transfer_files(
-            json!([{"path":"/tmp/first","error":null},{"path":"/tmp/other","error":null}]),
+        state.transfer_inspection_reply(
+            "transfer-inspected:0",
+            Ok(json!([{"path":"/tmp/first","error":null},{"path":"/tmp/other","error":null}])),
         );
         state.apply_transfers(json!({"revision":1,"peers":[{"id":"different"}],"transfers":[]}));
         assert!(receive.try_iter().all(|request|!matches!(request,crate::protocol::Request::Call{command,..} if command=="send_system_share_transfer")));
@@ -867,6 +1493,116 @@ mod tests {
         assert_eq!(
             state.transfer_files,
             vec![json!({"path":"/tmp/other","error":null})]
+        );
+    }
+
+    #[test]
+    fn retry_revalidates_source_then_sends_only_to_original_peer() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut state = State {
+            host: Host {
+                label: "main".to_owned(),
+                requests: Some(send),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let file = json!({"path":"/tmp/document","canonicalPath":"/tmp/document","size":12,"modifiedAtMs":2});
+        state.save_transfer_batch(
+            "initial",
+            json!({"peerId":"original","paths":["/tmp/document"],"files":[file]}),
+        );
+        state.apply_transfers(json!({"revision":1,"peers":[{"id":"other"}],"transfers":[]}));
+        state.retry_transfer("initial");
+        assert!(receive.try_recv().is_err());
+        state.apply_transfers(
+            json!({"revision":2,"peers":[{"id":"other"},{"id":"original"}],"transfers":[]}),
+        );
+        state.retry_transfer("initial");
+        assert!(
+            matches!(receive.try_recv().unwrap(),crate::protocol::Request::Call {command,..} if command == "inspect_transfer_files")
+        );
+        let mut changed = file.clone();
+        changed["modifiedAtMs"] = json!(3);
+        state.transfer_retry_reply("initial", Ok(json!([changed])));
+        assert!(receive.try_recv().is_err());
+        assert!(!state.transfer_sending);
+        state.retry_transfer("initial");
+        receive.try_recv().unwrap();
+        state.transfer_retry_reply("initial", Ok(json!([file])));
+        assert!(
+            matches!(receive.try_recv().unwrap(),crate::protocol::Request::Call {command,args,..}
+            if command == "send_transfer" && args == json!({"peerId":"original","paths":["/tmp/document"]}))
+        );
+    }
+
+    #[test]
+    fn populated_draft_clear_and_undo_preserve_a_pending_system_share() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut state = State {
+            open: true,
+            page: Page::Transfer,
+            host: Host {
+                label: "main".into(),
+                requests: Some(send),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        state.store("settings", json!({"language":"zhCn","theme":"light"}));
+        state.apply_transfers(json!({"revision":1,"discoverable":true,
+            "peers":[{"id":"desk","name":"Studio Mac","platform":"macOS","paired":true}],
+            "transfers":[{"id":"inbound","peerId":"desk","peerName":"Studio Mac","direction":"receiving",
+                "status":"awaitingApproval","files":[{"name":"Design.pdf","size":21,"kind":"pdf"}],"totalBytes":21},
+                {"id":"active","peerId":"desk","peerName":"Studio Mac","direction":"receiving",
+                "status":"transferring","files":[{"name":"Video.mov","size":500000,"kind":"file"}],
+                "totalBytes":500000,"completedBytes":125000,"speedBytesPerSecond":42000}]}));
+        state.stage_system_share(json!({"id":"pending","source":"tray","targetPeerId":"desk",
+            "items":[{"path":"/tmp/shared.pdf"}]}));
+        let tag = receive
+            .try_iter()
+            .find_map(|req| match req {
+                crate::protocol::Request::Call { command, tag, .. }
+                    if command == "inspect_transfer_files" =>
+                {
+                    Some(tag)
+                }
+                _ => None,
+            })
+            .unwrap();
+        state.reply(
+            tag.clone(),
+            Ok(json!([{"path":"/tmp/shared.pdf","name":"shared.pdf","kind":"pdf","size":7}])),
+        );
+        assert_eq!(state.transfer_files.len(), 1);
+        let mut rt = rune::Runtime::new(
+            state,
+            super::super::view,
+            (1180.0, 950.0),
+            rune::Env {
+                scale: 1.0,
+                system_dark: false,
+            },
+        );
+        rt.frame(0.0);
+        rt.click_by_role("button", "清空");
+        assert!(rt.state.transfer_files.is_empty());
+        assert!(rt.state.transfer_requests.is_empty());
+        assert!(receive.try_recv().is_err());
+        rt.state
+            .reply(tag, Ok(json!([{"path":"/tmp/late.pdf","name":"late.pdf"}])));
+        assert!(rt.state.transfer_files.is_empty());
+        rt.click_by_role("button", "撤销清空");
+        assert_eq!(rt.state.transfer_files[0]["path"], "/tmp/shared.pdf");
+        assert_eq!(rt.state.transfer_requests, vec!["pending"]);
+        assert!(receive.try_recv().is_err());
+        rt.click_by_role("button", "清空");
+        rt.state.transfer_undo.as_mut().unwrap().expires = Instant::now();
+        rt.state.transfer_undo_tick();
+        assert!(rt.state.transfer_undo.is_none());
+        assert!(
+            matches!(receive.try_recv().unwrap(),crate::protocol::Request::Call {command,args,..}
+            if command == "discard_system_share_request" && args["requestId"] == "pending")
         );
     }
 

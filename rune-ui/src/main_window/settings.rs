@@ -1,4 +1,15 @@
 use super::*;
+mod agents;
+use agents::agent;
+pub(super) mod capture;
+mod privacy;
+pub(super) mod sharing;
+pub(super) mod sounds;
+use capture::{clipboard, screenshot};
+use privacy::app_matches;
+pub(super) use privacy::privacy;
+use sharing::file_settings;
+use sounds::notifications;
 
 const TABS: [(&str, &str); 7] = [
     ("general", "通用"),
@@ -11,6 +22,16 @@ const TABS: [(&str, &str); 7] = [
 ];
 
 impl State {
+    #[cfg(all(test, feature = "headless"))]
+    pub(crate) fn capture_settings_tab(&mut self, tab: &str) {
+        self.settings_tab = TABS
+            .iter()
+            .find(|(key, _)| *key == tab)
+            .expect("known tab")
+            .0;
+        self.navigate(Page::Settings);
+    }
+
     pub(super) fn apply_settings(&mut self, next: Value) {
         if !next.is_object() || num(&next, "revision") < num(self.datum("settings"), "revision") {
             return;
@@ -56,14 +77,23 @@ impl State {
                 self.call("system-folders", "list_system_folders", Value::Null);
             }
             "clipboard" => {
-                self.retrieve("get_clipboard_sensitive_settings");
-                self.retrieve("get_clipboard_retention_days");
+                self.call(
+                    "capture:sensitive",
+                    "get_clipboard_sensitive_settings",
+                    Value::Null,
+                );
+                self.call(
+                    "capture:retention-load",
+                    "get_clipboard_retention_days",
+                    Value::Null,
+                );
             }
             "notifications" => {
                 self.retrieve("get_sound_mute_until");
                 self.call("automations", "list_automations", Value::Null);
             }
             "agent" => {
+                self.call("mcp-default", "native_agent_preset", Value::Null);
                 self.retrieve("list_mcp_clients");
                 self.call(
                     "mcp-changes",
@@ -84,34 +114,12 @@ impl State {
         );
     }
 
-    fn show_file_link(&mut self, url: &str) {
-        self.dialog_value = json!(url);
-        self.data.remove("file-qr");
-        self.modal = "file-qr";
-        self.call("file-qr", "web_gateway_qr_code", json!({"url":url}));
-    }
-
     fn reset_web_password(&mut self) {
         for key in ["web-password", "web-password-confirm"] {
             let mut value = TextEdit::new("");
             value.set_secure(true);
             self.fields.insert(key.to_owned(), value);
         }
-    }
-
-    fn save_web_policy(&mut self) {
-        let web = &self.dialog_value["web"];
-        let password = self.field_text("web-password");
-        if web["mode"] == "password"
-            && (!flag(web, "hasPassword") || !password.is_empty())
-            && (password.len() < 8 || password != self.field_text("web-password-confirm"))
-        {
-            self.feedback(self.tr("密码至少 8 个字符，两次输入必须一致。"), true);
-            return;
-        }
-        self.call("local-shares-updated","set_remote_file_share_web_policy",json!({"shareId":self.dialog_value["id"],
-            "newPassword":(!password.is_empty()).then_some(password),
-            "policy":{"mode":web["mode"],"listed":web["listed"],"allowPreview":web["allowPreview"],"allowDownload":web["allowDownload"]}}));
     }
 
     fn connect_at(&mut self) {
@@ -134,11 +142,85 @@ impl State {
     }
 }
 
+fn setting_icon(key: &str) -> &'static str {
+    match key {
+        "theme" => "Palette",
+        "language" => "Translate",
+        "launchAtStartup" => "Rocket",
+        "launchSilently" => "Megaphone",
+        "autoUpdateEnabled" => "ArrowsClockwise",
+        "updateChannel" => "Clock",
+        "clipboardEnabled" => "ClipboardText",
+        "clipboardLockWhenOwnerUnconfirmed" => "LockKey",
+        "clipboardAutoFocusSearch" => "TextAa",
+        "clipboardSyncEnabled" => "LinkSimpleHorizontal",
+        "clipboardReceiveFiles" => "FileText",
+        "clipboardSortBy" => "ClockCounterClockwise",
+        "clipboardShortcut" | "screenshotShortcut" => "Keyboard",
+        "screenshotIncludeCursor" => "Mouse",
+        "screenshotFormat" => "FileImage",
+        "screenshotFileNameTemplate" => "PencilSimple",
+        "enhancedScreenshotEnabled" => "Camera",
+        "nearbyDiscoverable" => "WifiHigh",
+        _ => "SlidersHorizontal",
+    }
+}
+
+fn setting_row(
+    t: Theme,
+    symbol: &str,
+    title: impl Into<String>,
+    description: impl Into<String>,
+    control: El,
+) -> El {
+    let detail = description.into();
+    let mut labels = col()
+        .min_w(0.)
+        .grow(1.)
+        .gap(4.)
+        .child(strong(t, title).wrap());
+    if !detail.is_empty() {
+        labels = labels.child(copy(t, detail));
+    }
+    row()
+        .w_full()
+        .center_y()
+        .min_h(67.)
+        .px(18.)
+        .py(10.)
+        .gap(15.)
+        .child(icon(symbol, 21., t.secondary, false))
+        .child(labels)
+        .child(control.shrink_by(0.))
+}
+
+fn settings_title(s: &State, t: Theme, title: &str, info: &str, control: El) -> El {
+    row()
+        .gap(14.)
+        .center_y()
+        .w_full()
+        .child(
+            col()
+                .gap(5.)
+                .min_w(0.)
+                .grow(1.)
+                .child(heading(t, s.tr(title), 22.))
+                .child(copy(t, s.tr(info))),
+        )
+        .child(control)
+}
+
 fn boolean(s: &State, t: Theme, key: &'static str, title: &str, description: &str) -> El {
     let current = flag(s.datum("settings"), key);
-    toggle_row(t, s.tr(title), s.tr(description), current, move |s| {
-        s.patch(json!({key:!current}))
-    })
+    setting_row(
+        t,
+        setting_icon(key),
+        s.tr(title),
+        s.tr(description),
+        switch(t, s.tr(title), current, move |s| {
+            s.patch(json!({key:!current}))
+        }),
+    )
 }
 
 fn nested_boolean(
@@ -164,33 +246,74 @@ fn choices(
     options: &[(&'static str, &str)],
 ) -> El {
     let current = str_at(s.datum("settings"), key);
-    let controls = options.iter().map(|&(value, label)| {
-        segment(t, s.tr(label), current == value, move |s| {
-            s.patch(json!({key:value}))
+    let open = s.datum("preference-choice") == key;
+    let caption = options
+        .iter()
+        .find(|(value, _)| *value == current)
+        .map(|(_, label)| *label)
+        .unwrap_or(current);
+    let toggle = row()
+        .w(if t.narrow { 157. } else { 190. })
+        .h(36.)
+        .center_y()
+        .px(12.)
+        .gap(7.)
+        .role("button")
+        .label(s.tr(title))
+        .radius(9.)
+        .fill(t.raised)
+        .hover(t.hover)
+        .border(1., if open { t.accent } else { t.strong_border })
+        .on_press(move |s: &mut State| {
+            s.store(
+                "preference-choice",
+                if open { Value::Null } else { json!(key) },
+            )
         })
-    });
-    if options.len() > 4 {
-        let controls: Vec<_> = controls.collect();
-        let mut rows = col().w_full().gap(4.0).px(14.0).pb(10.0);
-        let mut current = row().gap(5.0);
-        for (index, control) in controls.into_iter().enumerate() {
-            if index > 0 && index % 4 == 0 {
-                rows = rows.child(current);
-                current = row().gap(5.0);
-            }
-            current = current.child(control);
-        }
-        col()
-            .child(item_row(t, s.tr(title), s.tr(description), el()))
-            .child(rows.child(current))
-    } else {
-        item_row(
-            t,
-            s.tr(title),
-            s.tr(description),
-            row().gap(4.0).children(controls),
+        .child(
+            label_text(s.tr(caption), 14., 450., t.text)
+                .max_lines(1)
+                .grow(1.)
+                .min_w(0.),
         )
+        .child(icon("CaretDown", 15., t.muted, false));
+    let item = setting_row(t, setting_icon(key), s.tr(title), s.tr(description), toggle);
+    if !open {
+        return item;
     }
+    let choices = card(t)
+        .w(190.)
+        .padding(5.)
+        .box_shadow(panel_shadow(t))
+        .children(options.iter().map(|&(value, label)| {
+            row()
+                .w_full()
+                .h(33.)
+                .px(8.)
+                .radius(6.)
+                .center_y()
+                .role("button")
+                .label(s.tr(label))
+                .fill(if current == value {
+                    t.accent_soft
+                } else {
+                    t.raised
+                })
+                .hover(t.hover)
+                .on_press(move |s: &mut State| {
+                    s.data.remove("preference-choice");
+                    s.patch(json!({key:value}));
+                })
+                .child(label_text(s.tr(label), 14., 450., t.text).grow(1.))
+                .child(if current == value {
+                    icon("Check", 16., t.accent, false)
+                } else {
+                    el()
+                })
+        }));
+    col()
+        .child(item)
+        .child(row().justify_end().pr(18.).pb(8.).child(choices))
 }
 
 fn text_setting(
@@ -201,14 +324,50 @@ fn text_setting(
     field_key: &'static str,
     setting_key: &'static str,
 ) -> El {
+    if matches!(setting_key, "clipboardShortcut" | "screenshotShortcut") {
+        let capturing = s.datum("shortcut-capture") == field_key;
+        let caption = if capturing {
+            s.tr("请按下快捷键")
+        } else {
+            str_at(s.datum("settings"), setting_key).to_owned()
+        };
+        return setting_row(
+            t,
+            setting_icon(setting_key),
+            s.tr(title),
+            s.tr(description),
+            button(t, caption, Button::Secondary, move |s| {
+                s.store(
+                    "shortcut-capture",
+                    if capturing {
+                        Value::Null
+                    } else {
+                        json!(field_key)
+                    },
+                );
+            })
+            .min_w(190.)
+            .h(36.)
+            .border(1., if capturing { t.accent } else { t.strong_border })
+            .disabled(!flag(
+                s.datum("settings"),
+                if setting_key == "clipboardShortcut" {
+                    "clipboardEnabled"
+                } else {
+                    "enhancedScreenshotEnabled"
+                },
+            )),
+        );
+    }
     let save = move |s: &mut State| {
         let value = s.field_text(field_key).trim();
         if !value.is_empty() {
             s.patch(json!({setting_key:value}));
         }
     };
-    item_row(
+    setting_row(
         t,
+        setting_icon(setting_key),
         s.tr(title),
         s.tr(description),
         row()
@@ -250,7 +409,7 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                 .child(
                     row()
                         .h(59.0)
-                        .gap(if t.narrow { 19.0 } else { 30.0 })
+                        .gap(if t.narrow { 19.0 } else { 34.0 })
                         .pl(13.0)
                         .children(TABS.into_iter().map(|(key, label)| {
                             let label = s.tr(label);
@@ -263,6 +422,8 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                                 .role("tab")
                                 .label(label.clone())
                                 .on_press(move |s: &mut State| {
+                                    s.data.remove("shortcut-capture");
+                                    s.data.remove("preference-choice");
                                     s.settings_tab = key;
                                     s.refresh_settings();
                                 })
@@ -285,7 +446,11 @@ pub(super) fn view(s: &State, t: Theme) -> El {
             scroller(
                 col()
                     .px(t.page_padding)
-                    .pt(26.0)
+                    .pt(if matches!(active, "agent" | "notifications") {
+                        50.0
+                    } else {
+                        26.0
+                    })
                     .pb(30.0)
                     .w_full()
                     .child(content),
@@ -320,8 +485,7 @@ fn general(s: &State, t: Theme) -> El {
         });
     let mut body = col()
         .gap(18.0)
-        .child(heading(t, s.tr("通用"), 22.0))
-        .child(copy(t, s.tr("个性化外观、启动与更新")))
+        .child(settings_title(s, t, "通用", "个性化外观、启动与更新", el()))
         .child(section(
             t,
             s.tr("外观"),
@@ -1000,528 +1164,6 @@ fn connection(s: &State, t: Theme) -> El {
     ))
 }
 
-fn file_settings(s: &State, t: Theme) -> El {
-    let web = s.datum("web-status");
-    let address = list(&web["addresses"])
-        .first()
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let mut local = card(t);
-    for share in list(s.datum("local-shares")) {
-        let key = id(share);
-        let remove = key.clone();
-        let revoke = key.clone();
-        let policy = share.clone();
-        let web_policy = &share["web"];
-        let slug = str_at(web_policy, "slug");
-        let clickable = web_policy["mode"] != "disabled" && !address.is_empty() && !slug.is_empty();
-        let share_url = format!("{}/s/{slug}", address.trim_end_matches('/'));
-        let writable = flag(share, "writable");
-        local = local
-            .child(item_row(
-                t,
-                str_at(share, "name"),
-                str_at(share, "path"),
-                row()
-                    .gap(5.0)
-                    .center_y()
-                    .child(button(
-                        t,
-                        s.tr(if writable { "可读写" } else { "只读" }),
-                        Button::Secondary,
-                        move |s| {
-                            s.call(
-                                "local-shares-updated",
-                                "set_remote_file_share_writable",
-                                json!({"shareId":key,"writable":!writable}),
-                            )
-                        },
-                    ))
-                    .child(icon_button(
-                        t,
-                        s.tr("网页访问"),
-                        "GlobeHemisphereWest",
-                        move |s| {
-                            s.dialog_value = policy.clone();
-                            s.reset_web_password();
-                            s.modal = "web-policy";
-                        },
-                    ))
-                    .child(
-                        icon_button(t, s.tr("分享链接"), "Link", move |s| {
-                            s.show_file_link(&share_url)
-                        })
-                        .disabled(!clickable),
-                    )
-                    .child(
-                        icon_button(t, s.tr("撤销访问"), "Shield", move |s| {
-                            let share = revoke.clone();
-                            s.ask(s.tr("撤销网页会话？"), "", move |s| {
-                                s.call(
-                                    "web-revoke",
-                                    "revoke_web_sessions",
-                                    json!({"shareId":share}),
-                                )
-                            });
-                        })
-                        .disabled(!clickable),
-                    )
-                    .child(icon_button(t, s.tr("停止共享"), "Trash", move |s| {
-                        let key = remove.clone();
-                        s.ask(s.tr("停止共享？"), "", move |s| {
-                            s.call(
-                                "local-shares-updated",
-                                "remove_remote_file_share",
-                                json!({"shareId":key}),
-                            )
-                        });
-                    })),
-            ))
-            .child(line(t));
-    }
-    local = local.child(item_row(
-        t,
-        s.tr("共享文件夹"),
-        "",
-        button_icon(t, s.tr("添加文件夹"), Button::Primary, "Plus", |s| {
-            s.call("local-shares-updated", "add_remote_file_share", Value::Null)
-        }),
-    ));
-    let enabled = flag(&s.datum("settings")["webFiles"], "enabled");
-    let mut gateway=card(t).child(toggle_row(t,s.tr("启用网页文件访问"),"",enabled,move |s|{
-            if enabled {s.patch(json!({"webFiles":{"enabled":false}}))}
-            else{s.ask(s.tr("启用网页文件访问？"),s.tr("同一局域网内的浏览器可以访问允许公开的共享文件夹。"),|s|s.patch(json!({"webFiles":{"enabled":true}})));}
-        }))
-        .child(nested_boolean(s,t,"webFiles","allowVpnPrivate","允许 VPN 私有网络访问",""))
-        .child(item_row(t,s.tr("站点名称"),"",field(s,t,"site-name",s.tr("站点名称"),false).w(250.0)))
-        .child(item_row(t,s.tr("端口"),"",field(s,t,"site-port",s.tr("端口"),false).w(250.0)))
-        .child(item_row(t,s.tr("会话空闲时长"),"",field(s,t,"site-idle",s.tr("分钟"),false).w(250.0)))
-        .child(row().justify_end().padding(12.0).child(button(t,s.tr("保存"),Button::Primary,|s|{
-            if let (Ok(port),Ok(idle))=(s.field_text("site-port").parse::<u16>(),s.field_text("site-idle").parse::<u32>()){
-                s.patch(json!({"webFiles":{"siteName":s.field_text("site-name"),"port":port,"sessionIdleMinutes":idle}}));
-            }
-        })));
-    for address in list(&web["addresses"]).iter().filter_map(Value::as_str) {
-        let address = address.to_owned();
-        let open_url = address.clone();
-        let qr = address.clone();
-        gateway = gateway.child(item_row(
-            t,
-            address,
-            "",
-            row()
-                .gap(7.0)
-                .child(button(t, s.tr("打开"), Button::Secondary, move |s| {
-                    s.call("quiet", "open_web_gateway_url", json!({"url":open_url}))
-                }))
-                .child(button(t, s.tr("二维码"), Button::Secondary, move |s| {
-                    s.show_file_link(&qr)
-                })),
-        ));
-    }
-    gateway = gateway.child(item_row(
-        t,
-        s.tr("网页会话"),
-        num(web, "sessionCount").to_string(),
-        button(t, s.tr("撤销所有会话"), Button::Danger, |s| {
-            s.ask(s.tr("撤销所有网页会话？"), "", |s| {
-                s.call("web-revoke", "revoke_web_sessions", json!({"shareId":null}))
-            })
-        }),
-    ));
-    col()
-        .gap(18.0)
-        .child(heading(t, s.tr("文件共享"), 22.0))
-        .child(section(t, s.tr("本机共享文件夹"), local))
-        .child(section(t, s.tr("网页文件访问"), gateway))
-}
-
-fn clipboard(s: &State, t: Theme) -> El {
-    let sensitivity = s.datum("get_clipboard_sensitive_settings");
-    let options = [
-        ("enabled", "检测敏感内容"),
-        ("credentialAssignments", "凭证赋值"),
-        ("bearerTokens", "Bearer 令牌"),
-        ("privateKeys", "私钥"),
-        ("saveSensitive", "记录敏感内容"),
-    ];
-    let mut rules = card(t);
-    for (key, label) in options {
-        let value = flag(sensitivity, key);
-        rules = rules.child(toggle_row(t, s.tr(label), "", value, move |s| {
-            let mut settings = s.datum("get_clipboard_sensitive_settings").clone();
-            settings[key] = json!(!value);
-            s.call(
-                "get_clipboard_sensitive_settings",
-                "set_clipboard_sensitive_settings",
-                json!({"settings":settings}),
-            );
-        }));
-    }
-    let retention = s
-        .datum("get_clipboard_retention_days")
-        .as_u64()
-        .unwrap_or(0);
-    let keywords = list(&sensitivity["customKeywords"])
-        .iter()
-        .filter_map(Value::as_str)
-        .collect::<Vec<_>>()
-        .join(", ");
-    let prepared = keywords.clone();
-    rules = rules.child(item_row(
-        t,
-        s.tr("自定义关键词"),
-        keywords,
-        row()
-            .gap(7.0)
-            .child(
-                field(
-                    s,
-                    t,
-                    "sensitive-keywords",
-                    s.tr("关键词，以逗号分隔"),
-                    false,
-                )
-                .w(210.0),
-            )
-            .child(button(t, s.tr("保存"), Button::Secondary, move |s| {
-                let mut settings = s.datum("get_clipboard_sensitive_settings").clone();
-                let input = s
-                    .fields
-                    .get("sensitive-keywords")
-                    .map_or(prepared.as_str(), |edit| edit.text.as_str());
-                settings["customKeywords"] = json!(
-                    input
-                        .split([',', '，', '\n'])
-                        .map(str::trim)
-                        .filter(|word| !word.is_empty())
-                        .collect::<Vec<_>>()
-                );
-                s.call(
-                    "get_clipboard_sensitive_settings",
-                    "set_clipboard_sensitive_settings",
-                    json!({"settings":settings}),
-                );
-            })),
-    ));
-    col()
-        .gap(17.0)
-        .child(heading(t, s.tr("剪贴板"), 22.0))
-        .child(section(
-            t,
-            s.tr("保存与访问"),
-            card(t)
-                .child(boolean(s, t, "clipboardEnabled", "启用剪贴板历史", ""))
-                .child(text_setting(
-                    s,
-                    t,
-                    "剪贴板快捷键",
-                    "",
-                    "clipboard-shortcut",
-                    "clipboardShortcut",
-                ))
-                .child(item_row(
-                    t,
-                    s.tr("剪贴板保留天数"),
-                    retention.to_string(),
-                    row()
-                        .gap(7.0)
-                        .child(field(s, t, "retention-days", s.tr("天数"), false).w(100.0))
-                        .child(button(t, s.tr("保存"), Button::Secondary, |s| {
-                            if let Ok(days) = s.field_text("retention-days").parse::<u32>() {
-                                s.call(
-                                    "get_clipboard_retention_days",
-                                    "set_clipboard_retention_days",
-                                    json!({"days":days}),
-                                );
-                            }
-                        })),
-                )),
-        ))
-        .child(section(
-            t,
-            s.tr("跨设备同步"),
-            card(t)
-                .child(boolean(s, t, "clipboardSyncEnabled", "同步剪贴板", ""))
-                .child(boolean(
-                    s,
-                    t,
-                    "clipboardSyncUpdateSystemClipboard",
-                    "收到内容时更新系统剪贴板",
-                    "",
-                ))
-                .child(boolean(s, t, "clipboardReceiveFiles", "接收文件", ""))
-                .child(boolean(
-                    s,
-                    t,
-                    "clipboardSyncEditsAndDeletes",
-                    "同步编辑和删除",
-                    "",
-                ))
-                .child(boolean(s, t, "clipboardSyncFavorites", "同步收藏", ""))
-                .child(boolean(
-                    s,
-                    t,
-                    "clipboardLockWhenOwnerUnconfirmed",
-                    "身份未确认时锁定同步",
-                    "",
-                )),
-        ))
-        .child(section(
-            t,
-            s.tr("使用方式"),
-            card(t)
-                .child(boolean(
-                    s,
-                    t,
-                    "clipboardAutoFocusSearch",
-                    "打开时聚焦搜索框",
-                    "",
-                ))
-                .child(choices(
-                    s,
-                    t,
-                    "clipboardSortBy",
-                    "排序方式",
-                    "",
-                    &[("updatedAt", "最近使用"), ("createdAt", "复制时间")],
-                )),
-        ))
-        .child(section(t, s.tr("敏感内容规则"), rules))
-        .child(section(
-            t,
-            s.tr("记录维护"),
-            card(t).child(item_row(
-                t,
-                s.tr("剪贴板历史"),
-                "",
-                row()
-                    .gap(7.0)
-                    .child(button(
-                        t,
-                        s.tr("合并设备历史"),
-                        Button::Secondary,
-                        |s| s.retrieve("clipboard_merge_devices"),
-                    ))
-                    .child(button(t, s.tr("清空历史"), Button::Danger, |s| {
-                        s.ask(
-                            s.tr("清空剪贴板历史？"),
-                            s.tr("此操作无法撤销。"),
-                            |s| s.retrieve("clipboard_clear_history"),
-                        )
-                    })),
-            )),
-        ))
-}
-
-fn screenshot(s: &State, t: Theme) -> El {
-    col()
-        .gap(17.0)
-        .child(heading(t, s.tr("截图"), 22.0))
-        .child(section(
-            t,
-            s.tr("快捷键与启动"),
-            card(t)
-                .child(boolean(
-                    s,
-                    t,
-                    "enhancedScreenshotEnabled",
-                    "启用增强截图",
-                    "",
-                ))
-                .child(text_setting(
-                    s,
-                    t,
-                    "截图快捷键",
-                    "",
-                    "screenshot-shortcut",
-                    "screenshotShortcut",
-                ))
-                .child(item_row(
-                    t,
-                    s.tr("测试截图"),
-                    "",
-                    row()
-                        .gap(7.0)
-                        .child(button(t, s.tr("截图"), Button::Primary, |s| {
-                            s.retrieve("start_screenshot_capture")
-                        }))
-                        .child(button(
-                            t,
-                            s.tr("打开截图设置"),
-                            Button::Secondary,
-                            |s| s.retrieve("open_sniptra_settings"),
-                        )),
-                )),
-        ))
-        .child(section(
-            t,
-            s.tr("捕获"),
-            card(t).child(boolean(s, t, "screenshotIncludeCursor", "包括鼠标指针", "")),
-        ))
-        .child(section(
-            t,
-            s.tr("输出"),
-            card(t)
-                .child(choices(
-                    s,
-                    t,
-                    "screenshotFormat",
-                    "图片格式",
-                    "",
-                    &[("png", "PNG"), ("jpeg", "JPEG"), ("webp", "WebP")],
-                ))
-                .child(text_setting(
-                    s,
-                    t,
-                    "文件名模板",
-                    "",
-                    "screenshot-template",
-                    "screenshotFileNameTemplate",
-                )),
-        ))
-}
-
-fn notifications(s: &State, t: Theme) -> El {
-    let mut preferences = card(t);
-    for (key, label) in [
-        ("enabled", "系统通知"),
-        ("onlyWhenInactive", "仅在应用未激活时通知"),
-        ("showPreviews", "显示通知预览"),
-        ("pairingRequests", "配对请求"),
-        ("transferRequests", "传输请求"),
-        ("transferCompleted", "传输完成"),
-        ("transferFailed", "传输失败"),
-        ("remoteFileCompleted", "远程文件完成"),
-        ("remoteFileFailed", "远程文件失败"),
-        ("printCompleted", "打印完成"),
-        ("printFailed", "打印失败"),
-        ("deviceConnections", "设备连接"),
-        ("workflowActionRequired", "自动化需要确认"),
-        ("workflowCompleted", "自动化完成"),
-        ("workflowFailed", "自动化失败"),
-        ("inputPermissionRequired", "输入权限"),
-        ("agentNotifications", "Agent 通知"),
-        ("updateAvailable", "应用更新"),
-    ] {
-        preferences = preferences
-            .child(nested_boolean(s, t, "notifications", key, label, ""))
-            .child(line(t));
-    }
-    preferences = preferences.child(item_row(
-        t,
-        s.tr("发送测试通知"),
-        "",
-        button(t, s.tr("发送测试通知"), Button::Secondary, |s| {
-            s.retrieve("show_test_system_notification")
-        }),
-    ));
-    let sounds = &s.datum("settings")["sounds"];
-    let mute = s.datum("get_sound_mute_until").is_number();
-    let mut audio = card(t)
-        .child(nested_boolean(s, t, "sounds", "enabled", "启用声音", ""))
-        .child(nested_boolean(
-            s,
-            t,
-            "sounds",
-            "muteDuringPrivacy",
-            "投屏隐私开启时静音",
-            "",
-        ))
-        .child(toggle_row(t, s.tr("暂时静音"), "", mute, move |s| {
-            s.call(
-                "get_sound_mute_until",
-                "set_sound_temporary_mute",
-                json!({"muted":!mute}),
-            )
-        }))
-        .child(item_row(
-            t,
-            s.tr("音量"),
-            "",
-            row()
-                .center_y()
-                .gap(7.0)
-                .child(field(s, t, "sound-volume", s.tr("音量"), false).w(80.0))
-                .child(button(t, s.tr("保存"), Button::Secondary, |s| {
-                    if let Ok(volume) = s.field_text("sound-volume").parse::<u8>() {
-                        s.patch(json!({"sounds":{"volume":volume.min(100)}}));
-                    }
-                })),
-        ));
-    for (key, label) in [
-        ("clipboardAdded", "添加剪贴板"),
-        ("clipboardReceived", "收到剪贴板"),
-        ("clipboardUsed", "使用剪贴板"),
-        ("transferRequest", "传输请求"),
-        ("transferSent", "已发送文件"),
-        ("transferReceived", "已接收文件"),
-        ("transferFailed", "传输失败"),
-        ("actionStarted", "动作开始"),
-        ("actionSucceeded", "动作成功"),
-        ("actionFailed", "动作失败"),
-        ("automationStarted", "自动化开始"),
-        ("automationConfirmation", "自动化需要确认"),
-        ("automationSucceeded", "自动化成功"),
-        ("automationFailed", "自动化失败"),
-        ("automationInterrupted", "自动化中断"),
-    ] {
-        let value = flag(sounds, key);
-        audio = audio.child(line(t)).child(item_row(
-            t,
-            s.tr(label),
-            "",
-            row()
-                .gap(8.0)
-                .center_y()
-                .child(button_icon(
-                    t,
-                    s.tr("试听"),
-                    Button::Quiet,
-                    "Play",
-                    move |s| s.call("quiet", "preview_sound", json!({"event":key})),
-                ))
-                .child(switch(t, s.tr(label), value, move |s| {
-                    s.patch(json!({"sounds":{key:!value}}))
-                })),
-        ));
-    }
-    for rule in list(s.datum("automations")) {
-        let id = id(rule);
-        let enabled = !list(&sounds["mutedAutomationIds"])
-            .iter()
-            .any(|key| key == &id);
-        audio = audio.child(toggle_row(
-            t,
-            str_at(rule, "name"),
-            s.tr("自动化声音"),
-            enabled,
-            move |s| {
-                let mut ids = list(&s.datum("settings")["sounds"]["mutedAutomationIds"]).to_vec();
-                if enabled {
-                    ids.push(json!(id));
-                } else {
-                    ids.retain(|key| key != &id);
-                }
-                s.patch(json!({"sounds":{"mutedAutomationIds":ids}}));
-            },
-        ));
-    }
-    audio = audio.child(item_row(
-        t,
-        s.tr("恢复默认声音设置"),
-        "",
-        button(t, s.tr("恢复默认"), Button::Secondary, |s| {
-            s.call("settings", "reset_sound_preferences", Value::Null)
-        }),
-    ));
-    col()
-        .gap(17.0)
-        .child(heading(t, s.tr("声音与通知"), 22.0))
-        .child(section(t, s.tr("声音"), audio))
-        .child(section(t, s.tr("系统通知"), preferences))
-}
-
 const MCP_PERMISSIONS: [(&str, &str); 6] = [
     ("notifications", "发送通知"),
     ("read", "读取自动化"),
@@ -1530,213 +1172,6 @@ const MCP_PERMISSIONS: [(&str, &str); 6] = [
     ("execute", "执行自动化"),
     ("scripts", "执行脚本"),
 ];
-
-fn agent(s: &State, t: Theme) -> El {
-    let mut clients=card(t).child(item_row(t,s.tr("Agent 客户端"),"",button(t,s.tr("添加客户端"),Button::Primary,|s|{
-        s.field("mcp-name","");
-        s.dialog_value=json!({"permissions":{"notifications":true,"read":true,"manage":false,"enable":false,"execute":false,"scripts":false}});
-        s.modal="mcp-create";
-    })));
-    for client in list(s.datum("list_mcp_clients")) {
-        let id = id(client);
-        let config = id.clone();
-        let rotate = id.clone();
-        let manage = client.clone();
-        clients = clients.child(line(t)).child(item_row(
-            t,
-            str_at(client, "name"),
-            s.tr(if flag(client, "revoked") {
-                "已撤销"
-            } else {
-                "已启用"
-            }),
-            row()
-                .gap(5.0)
-                .child(button(t, s.tr("配置"), Button::Secondary, move |s| {
-                    s.call(
-                        "mcp-config",
-                        "get_mcp_client_config",
-                        json!({"clientId":config}),
-                    )
-                }))
-                .child(button(t, s.tr("权限"), Button::Secondary, move |s| {
-                    s.dialog_value = manage.clone();
-                    s.modal = "mcp-create";
-                }))
-                .child(button(
-                    t,
-                    s.tr("轮换令牌"),
-                    Button::Secondary,
-                    move |s| {
-                        let key = rotate.clone();
-                        s.ask(s.tr("轮换令牌？"), "", move |s| {
-                            s.call(
-                                "mcp-client-created",
-                                "rotate_mcp_client_token",
-                                json!({"clientId":key}),
-                            )
-                        });
-                    },
-                ))
-                .child(button(t, s.tr("撤销"), Button::Danger, move |s| {
-                    let key = id.clone();
-                    s.ask(s.tr("撤销客户端？"), "", move |s| {
-                        s.call(
-                            "mcp-client-updated",
-                            "revoke_mcp_client",
-                            json!({"clientId":key}),
-                        )
-                    });
-                }))
-                .disabled(flag(client, "revoked")),
-        ));
-    }
-    let mut audit = card(t);
-    for item in list(s.datum("mcp-changes")) {
-        audit = audit.child(item_row(
-            t,
-            str_at(item, "entity"),
-            format!("{} · {}", str_at(item, "actor"), str_at(item, "status")),
-            copy(t, str_at(item, "createdAt")),
-        ));
-    }
-    col()
-        .gap(17.0)
-        .child(heading(t, s.tr("Agent 接入"), 22.0))
-        .child(section(t, s.tr("Agent 客户端"), clients))
-        .child(section(t, s.tr("配置变更"), audit))
-}
-
-pub(super) fn privacy(s: &State, t: Theme) -> El {
-    let snapshot = &s.desktop["privacy"];
-    let settings = &snapshot["settings"];
-    let active = flag(snapshot, "active");
-    let manual = flag(snapshot, "manualEnabled");
-    let controls = switch(t, s.tr("投屏隐私"), manual, move |s| {
-        s.call("privacy", "set_privacy_enabled", json!({"enabled":!manual}))
-    });
-    let mut modes = card(t);
-    for (key, label, description) in [
-        (
-            "autoEnableOnMirror",
-            "检测到镜像时自动开启",
-            "镜像显示器时自动保护选中的应用。",
-        ),
-        (
-            "autoEnableOnUntrustedPresence",
-            "有陌生人在场时自动开启",
-            "使用在场检测保护选中的应用。",
-        ),
-        (
-            "allowRemoteActions",
-            "允许远程切换",
-            "允许已授权设备切换投屏隐私。",
-        ),
-    ] {
-        let value = flag(settings, key);
-        modes = modes
-            .child(toggle_row(
-                t,
-                s.tr(label),
-                s.tr(description),
-                value,
-                move |s| {
-                    let mut settings = s.desktop["privacy"]["settings"].clone();
-                    settings[key] = json!(!value);
-                    s.update_privacy(settings);
-                },
-            ))
-            .child(line(t));
-    }
-    let mut apps = card(t).child(item_row(
-        t,
-        s.tr("保护这些应用"),
-        "",
-        button_icon(t, s.tr("添加应用"), Button::Primary, "Plus", |s| {
-            s.modal = "privacy-apps";
-            s.field("privacy-app-search", "");
-            s.call(
-                "installed-apps",
-                "list_installed_apps",
-                json!({"refresh":false}),
-            );
-        }),
-    ));
-    for (index, app) in list(&settings["protectedApps"]).iter().enumerate() {
-        let enabled = flag(app, "enabled");
-        apps = apps.child(line(t)).child(item_row(
-            t,
-            str_at(app, "name"),
-            str_at(app, "path"),
-            row()
-                .gap(8.0)
-                .center_y()
-                .child(switch(t, s.tr("启用"), enabled, move |s| {
-                    let mut settings = s.desktop["privacy"]["settings"].clone();
-                    if let Some(app) = settings["protectedApps"].get_mut(index) {
-                        app["enabled"] = json!(!enabled);
-                        s.update_privacy(settings);
-                    }
-                }))
-                .child(icon_button(t, s.tr("移除"), "Trash", move |s| {
-                    s.ask(s.tr("移除受保护应用？"), "", move |s| {
-                        let mut settings = s.desktop["privacy"]["settings"].clone();
-                        if let Some(apps) = settings["protectedApps"].as_array_mut()
-                            && index < apps.len()
-                        {
-                            apps.remove(index);
-                            s.update_privacy(settings);
-                        }
-                    })
-                })),
-        ));
-    }
-    let mask = row()
-        .gap(8.0)
-        .children(
-            [("frosted", "磨砂"), ("solid", "纯色")]
-                .into_iter()
-                .map(|(key, label)| {
-                    segment(t, s.tr(label), settings["maskStyle"] == key, move |s| {
-                        let mut settings = s.desktop["privacy"]["settings"].clone();
-                        settings["maskStyle"] = json!(key);
-                        s.update_privacy(settings);
-                    })
-                }),
-        );
-    let body = col()
-        .gap(17.0)
-        .child(
-            card(t).padding(16.0).fill(t.accent_soft).child(
-                row()
-                    .gap(13.0)
-                    .center_y()
-                    .child(icon("Shield", 29.0, t.accent, active))
-                    .child(strong(
-                        t,
-                        s.tr(if active {
-                            "投屏隐私已开启"
-                        } else {
-                            "投屏隐私已关闭"
-                        }),
-                    )),
-            ),
-        )
-        .child(section(t, s.tr("开启方式"), modes))
-        .child(apps)
-        .child(section(
-            t,
-            s.tr("遮罩样式"),
-            card(t).padding(12.0).child(mask),
-        ));
-    page(
-        t,
-        s.tr("投屏隐私"),
-        s.tr("共享屏幕时保护敏感应用。"),
-        controls,
-        body,
-    )
-}
 
 pub(super) fn dialog(s: &State, t: Theme) -> El {
     let (title, body) = match s.modal {
@@ -1802,7 +1237,7 @@ pub(super) fn dialog(s: &State, t: Theme) -> El {
                 let protected = json!({"name":app["name"],"identifier":app["identifier"],"path":app["path"],"enabled":true});
                 let added = list(&s.desktop["privacy"]["settings"]["protectedApps"])
                     .iter()
-                    .any(|previous| previous["path"] == app["path"]);
+                    .any(|previous| app_matches(previous, app));
                 content = content.child(
                     card(t).child(item_row(
                         t,
@@ -1829,11 +1264,15 @@ pub(super) fn dialog(s: &State, t: Theme) -> El {
             } else {
                 field(s, t, "mcp-name", s.tr("客户端名称"), false)
             });
+            content = content.child(agents::presets(s, t, false));
             for (key, label) in MCP_PERMISSIONS {
                 let current = flag(&s.dialog_value["permissions"], key);
                 content = content.child(toggle_row(t, s.tr(label), "", current, move |s| {
-                    s.dialog_value["permissions"][key] = json!(!current)
+                    agents::set_scope(&mut s.dialog_value["permissions"], key, !current)
                 }));
+            }
+            if manage {
+                content = content.child(agents::manage_controls(s, t));
             }
             content=content.child(row().justify_end().child(button(t,s.tr("保存"),Button::Primary,move|s|{
                 if manage{
@@ -1882,84 +1321,11 @@ pub(super) fn dialog(s: &State, t: Theme) -> El {
             }
             (s.tr("客户端配置"), body)
         }
-        "file-qr" => {
-            let url = s.dialog_value.as_str().unwrap_or("").to_owned();
-            let open = url.clone();
-            let body = s
-                .datum("file-qr")
-                .as_str()
-                .and_then(|url| data_image(url, [260.0, 260.0]))
-                .unwrap_or_else(el);
-            (
-                s.tr("分享链接"),
-                col()
-                    .items_center()
-                    .gap(11.0)
-                    .child(body)
-                    .child(copy(t, &url).selectable(true))
-                    .child(
-                        row()
-                            .gap(7.0)
-                            .child(button(t, s.tr("打开"), Button::Secondary, move |s| {
-                                s.call("quiet", "open_web_gateway_url", json!({"url":open}))
-                            }))
-                            .child(button_tx(
-                                t,
-                                s.tr("复制链接"),
-                                Button::Primary,
-                                move |s, tx| {
-                                    tx.copy(url.clone());
-                                    s.feedback(s.tr("已复制"), false);
-                                },
-                            )),
-                    ),
-            )
-        }
-        _ => {
-            let share = &s.dialog_value;
-            let web = &share["web"];
-            let options = [
-                ("disabled", "不开放"),
-                ("public", "公开"),
-                ("password", "密码保护"),
-            ];
-            let mut body = col()
-                .gap(9.0)
-                .child(
-                    row()
-                        .gap(7.0)
-                        .children(options.into_iter().map(|(key, label)| {
-                            segment(t, s.tr(label), web["mode"] == key, move |s| {
-                                s.dialog_value["web"]["mode"] = json!(key)
-                            })
-                        })),
-                );
-            if web["mode"] == "password" {
-                body = body
-                    .child(field(s, t, "web-password", s.tr("设置密码"), false))
-                    .child(field(s, t, "web-password-confirm", s.tr("确认密码"), false));
-            }
-            for (key, label) in [
-                ("listed", "显示在站点首页"),
-                ("allowPreview", "允许预览"),
-                ("allowDownload", "允许下载"),
-            ] {
-                let current = flag(web, key);
-                body = body.child(toggle_row(t, s.tr(label), "", current, move |s| {
-                    s.dialog_value["web"][key] = json!(!current)
-                }));
-            }
-            body = body.child(row().justify_end().child(button(
-                t,
-                s.tr("保存"),
-                Button::Primary,
-                State::save_web_policy,
-            )));
-            (s.tr("网页访问"), body)
-        }
+        _ => return el(),
     };
     modal(t, title, body, |s| {
         s.modal = "";
+        s.data.remove("mcp-config");
         s.fields.remove("web-password");
         s.fields.remove("web-password-confirm");
     })
@@ -1971,32 +1337,59 @@ mod tests {
     use crate::protocol::Request;
 
     #[test]
-    fn web_password_change_requires_confirmation_and_passes_exact_share() {
+    fn privacy_identity_handles_missing_paths_and_distinct_apps_with_the_same_name() {
+        let a = json!({"identifier":"org.first", "path":null,"name":"Notes"});
+        let b = json!({"identifier":"org.second","path":null,"name":"Notes"});
+        assert!(!privacy::app_matches(&a, &b));
+        assert!(privacy::app_matches(
+            &a,
+            &json!({"identifier":"org.first","name":"笔记"})
+        ));
+        assert!(!privacy::app_matches(
+            &json!({"path":null}),
+            &json!({"path":null})
+        ));
+        assert!(privacy::app_matches(
+            &json!({"path":"/notes"}),
+            &json!({"path":"/notes"})
+        ));
+    }
+
+    #[test]
+    fn capture_shortcuts_send_only_the_requested_patch_and_escape_cancels() {
         let (send, receive) = std::sync::mpsc::channel();
-        let host = Host {
-            label: "main".to_owned(),
-            requests: Some(send),
-            ..Default::default()
-        };
         let mut state = State {
-            host,
+            host: Host {
+                label: "main".to_owned(),
+                requests: Some(send),
+                ..Default::default()
+            },
             ..Default::default()
         };
-        state.dialog_value = json!({"id":"art","web":{"mode":"password","hasPassword":false,"listed":false,"allowPreview":true,"allowDownload":false}});
-        state.reset_web_password();
-        state.field("web-password", "a-test-password");
-        state.save_web_policy();
-        assert!(receive.try_recv().is_err());
-        state.field("web-password-confirm", "a-test-password");
-        state.save_web_policy();
-        match receive.try_recv().unwrap() {
-            Request::Call { command, args, .. } => {
-                assert_eq!(command, "set_remote_file_share_web_policy");
-                assert_eq!(args["shareId"], "art");
-                assert_eq!(args["policy"]["listed"], false);
-                assert_eq!(args["newPassword"], "a-test-password");
-            }
-            _ => panic!("expected a web policy update"),
+        for (target, property) in [
+            ("clipboard-shortcut", "clipboardShortcut"),
+            ("screenshot-shortcut", "screenshotShortcut"),
+        ] {
+            state.store("shortcut-capture", json!(target));
+            assert!(state.shortcut_key(&KeyEvent {
+                key: Key::Escape,
+                mods: Default::default()
+            }));
+            assert!(receive.try_recv().is_err());
+            state.store("shortcut-capture", json!(target));
+            let mut event = KeyEvent {
+                key: Key::Command('k'),
+                mods: Default::default(),
+            };
+            event.mods.cmd = true;
+            event.mods.shift = true;
+            assert!(state.shortcut_key(&event));
+            assert!(!state.shortcut_key(&event));
+            let Request::Call { command, args, .. } = receive.try_recv().unwrap() else {
+                panic!("missing settings change")
+            };
+            assert_eq!(command, "update_app_settings");
+            assert_eq!(args, json!({"patch":{(property):"CmdOrCtrl+Shift+K"}}));
         }
     }
 }

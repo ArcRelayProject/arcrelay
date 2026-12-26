@@ -1,5 +1,11 @@
 use super::*;
 
+mod dashboard;
+mod description;
+pub(super) mod history;
+mod trial;
+use description::*;
+
 const TRIGGERS: [(&str, &str); 9] = [
     ("manual", "手动运行"),
     ("schedule", "定时"),
@@ -43,6 +49,128 @@ fn trigger_default(kind: &str) -> Value {
 }
 
 impl State {
+    pub(crate) fn open_history(&mut self, automation: &str, activity: &str) {
+        self.data.remove("automation-menu");
+        self.field("automation-history-search", "");
+        self.selected_activity = activity.to_owned();
+        self.dialog_value =
+            json!({"automationsPage":"activity","automationId":automation,"status":"all"});
+        self.refresh_automations();
+    }
+
+    fn toggle_automation(&mut self, rule: &Value) {
+        if !self.datum("automation-pending").is_null() {
+            return;
+        }
+        let mut candidate = rule.clone();
+        let enabled = !flag(rule, "enabled");
+        candidate["enabled"] = json!(enabled);
+        self.store("automation-pending", candidate.clone());
+        if enabled {
+            self.call(
+                "automation-change:toggle",
+                "check_automation",
+                json!({"definition":candidate}),
+            );
+        } else {
+            self.call(
+                "automation-change:done",
+                "set_automation_enabled",
+                json!({"automationId":rule["id"],"enabled":false}),
+            );
+        }
+    }
+
+    fn save_automation(&mut self, enabled: bool) {
+        if !self.datum("automation-pending").is_null() {
+            return;
+        }
+        let mut candidate = self.automation_draft.clone();
+        candidate["enabled"] = json!(enabled);
+        self.store("automation-pending", candidate.clone());
+        if enabled {
+            self.call(
+                "automation-change:save",
+                "check_automation",
+                json!({"definition":candidate}),
+            );
+        } else {
+            self.call(
+                "automation-change:saved",
+                "save_automation",
+                json!({"definition":candidate}),
+            );
+        }
+    }
+
+    pub(super) fn automation_change_reply(&mut self, tag: &str, result: Result<Value, String>) {
+        let Some(candidate) = self.data.remove("automation-pending") else {
+            return;
+        };
+        let response = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.feedback(e, true);
+                return;
+            }
+        };
+        let on_screen = self.page == Page::Automations && self.open;
+        let mut current = self.automation_draft.clone();
+        if current.is_object() {
+            current["enabled"] = candidate["enabled"].clone();
+        }
+        let same_draft = self.modal == "automation-check" && current == candidate;
+        match tag {
+            "automation-change:done" | "automation-change:saved" => {
+                if tag == "automation-change:saved" && same_draft {
+                    self.modal = "";
+                    self.selected_automation = id(&candidate);
+                }
+                self.refresh_automations();
+            }
+            "automation-change:toggle" | "automation-change:save" => {
+                let toggle = tag == "automation-change:toggle";
+                if !on_screen || (!toggle && !same_draft) {
+                    return;
+                }
+                if toggle
+                    && !list(self.datum("automations")).iter().any(|r| {
+                        r["id"] == candidate["id"]
+                            && r["revision"] == candidate["revision"]
+                            && !flag(r, "enabled")
+                    })
+                {
+                    return;
+                }
+                if !response.as_array().is_some_and(Vec::is_empty) {
+                    if toggle && !self.modal.is_empty() {
+                        self.feedback(self.tr("需要处理"), true);
+                        return;
+                    }
+                    self.edit_automation(candidate);
+                    self.store("automation-issues", response);
+                    self.modal = "automation-check";
+                    return;
+                }
+                self.store("automation-pending", candidate.clone());
+                if toggle {
+                    self.call(
+                        "automation-change:done",
+                        "set_automation_enabled",
+                        json!({"automationId":candidate["id"],"enabled":true}),
+                    );
+                } else {
+                    self.call(
+                        "automation-change:saved",
+                        "save_automation",
+                        json!({"definition":candidate}),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn refresh_automations(&self) {
         self.call("automations", "list_automations", Value::Null);
         self.call(
@@ -84,6 +212,41 @@ impl State {
         json!({"type":"quickAction","actionId":id})
     }
 
+    pub(super) fn fill_meeting_apps(&mut self) {
+        if self.modal != "automation-editor"
+            || self.datum("meeting-discovery").is_null()
+            || *self.datum("meeting-discovery") != self.automation_draft["id"]
+            || self.automation_draft["trigger"]["type"] != "application"
+            || !list(&self.automation_draft["trigger"]["apps"]).is_empty()
+        {
+            return;
+        }
+        let apps = list(self.datum("installed-apps"))
+            .iter()
+            .filter(|app| {
+                let label = str_at(app, "name").to_lowercase();
+                [
+                    "zoom",
+                    "teams",
+                    "腾讯会议",
+                    "tencent meeting",
+                    "wemeet",
+                    "飞书",
+                    "feishu",
+                    "lark",
+                ]
+                .iter()
+                .any(|needle| label.contains(needle))
+            })
+            .map(app_identity)
+            .collect::<Vec<_>>();
+
+        if !apps.is_empty() {
+            self.data.remove("meeting-discovery");
+            self.automation_draft["trigger"]["apps"] = json!(apps);
+        }
+    }
+
     fn use_template(&mut self, template: &str) {
         let (trigger, name) = match template {
             "meeting" => ("application", "会议模式"),
@@ -96,27 +259,11 @@ impl State {
         self.new_automation(trigger, &self.tr(name));
         match template {
             "meeting" | "meeting-end" => {
-                let apps = list(self.datum("installed-apps"))
-                    .iter()
-                    .filter(|app| {
-                        let label = str_at(app, "name").to_lowercase();
-                        [
-                            "zoom",
-                            "teams",
-                            "腾讯会议",
-                            "tencent meeting",
-                            "wemeet",
-                            "飞书",
-                            "feishu",
-                            "lark",
-                        ]
-                        .iter()
-                        .any(|needle| label.contains(needle))
-                    })
-                    .map(app_identity)
-                    .collect::<Vec<_>>();
+                // Discovery can complete after the user has selected another rule.
+                self.store("meeting-discovery", self.automation_draft["id"].clone());
+                self.fill_meeting_apps();
                 let first = template == "meeting";
-                self.automation_draft["trigger"]["apps"] = json!(apps);
+
                 if first {
                     let pause = self
                         .template_action("暂停音乐", json!({"type":"Media","operation":"pause"}));
@@ -204,6 +351,7 @@ impl State {
     }
 
     fn edit_automation(&mut self, definition: Value) {
+        self.data.remove("meeting-discovery");
         self.field("automation-name", str_at(&definition, "name"));
         self.automation_draft = definition;
         self.prepare_trigger_fields();
@@ -213,6 +361,7 @@ impl State {
 
     fn update_trigger_type(&mut self, kind: &str) {
         self.sync_automation();
+        self.data.remove("meeting-discovery");
         self.automation_draft["trigger"] = trigger_default(kind);
         self.prepare_trigger_fields();
     }
@@ -282,7 +431,7 @@ impl State {
         let mut draft = self.automation_draft.clone();
         let name = self.field_text("automation-name").trim();
         draft["name"] = if name.is_empty() {
-            json!(self.tr("新建自动化"))
+            Value::Null
         } else {
             json!(name)
         };
@@ -343,6 +492,9 @@ impl State {
                 }
             }
         }
+        if name.is_empty() {
+            draft["name"] = json!(generated_name(self, &draft));
+        }
         self.automation_draft = draft;
     }
 
@@ -379,10 +531,13 @@ impl State {
 
     fn check_automation(&mut self) {
         self.sync_automation();
+        self.automation_draft["enabled"] = json!(true);
         self.data.remove("automation-issues");
         self.modal = "automation-check";
+        let tag = format!("automation-preflight:{}", uuid::Uuid::new_v4());
+        self.store("automation-preflight", json!(tag));
         self.call(
-            "automation-issues",
+            tag,
             "check_automation",
             json!({"definition":self.automation_draft}),
         );
@@ -443,322 +598,129 @@ fn keyed_field(s: &State, t: Theme, key: String, label: String, multi: bool) -> 
     }
 }
 
-fn trigger_label(s: &State, trigger: &Value) -> String {
-    let kind = str_at(trigger, "type");
-    let label = s.tr(TRIGGERS
-        .iter()
-        .find(|(key, _)| key == &kind)
-        .map_or("手动运行", |(_, label)| label));
-    match kind {
-        "schedule" => format!("{label} · {}", str_at(trigger, "time")),
-        "hotkey" => format!("{label} · {}", str_at(trigger, "shortcut")),
-        "bluetooth" => format!("{label} · {}", str_at(&trigger["config"], "deviceName")),
-        _ => label,
-    }
-}
-
-fn step_label(s: &State, step: &Value) -> String {
-    s.tr(match str_at(step, "type") {
-        "quickAction" => s
-            .actions
-            .iter()
-            .find(|action| action["id"] == step["actionId"])
-            .map_or("快捷动作", |action| str_at(action, "name")),
-        "shell" => "Shell 脚本",
-        "delay" => "等待",
-        "notification" => "发送通知",
-        _ => "动作",
-    })
-}
-
 pub(super) fn view(s: &State, t: Theme) -> El {
     let source = list(s.datum("automations"));
-    let query = s.field_text("automation-search").to_lowercase();
-    let selected = source
-        .iter()
-        .find(|rule| rule["id"] == s.selected_automation);
     if s.dialog_value["automationsPage"] == "activity" && s.modal.is_empty() {
-        return activities(s, t);
+        return history::activities(s, t);
     }
-    let controls = row()
-        .gap(7.0)
-        .child(button_icon(
-            t,
-            s.tr("活动记录"),
-            Button::Secondary,
-            "ClockCounterClockwise",
-            |s| {
-                s.dialog_value = json!({"automationsPage":"activity"});
-                s.refresh_automations();
-            },
-        ))
-        .child(button_icon(
-            t,
-            s.tr("新建自动化"),
-            Button::Primary,
-            "Plus",
-            |s| s.modal = "automation-templates",
-        ));
-    let mut body = col().gap(16.0);
-    if source.is_empty() {
-        let hero = col()
-            .w_full()
-            .items_center()
-            .gap(13.0)
-            .pt(39.0)
-            .pb(20.0)
-            .child(
-                row()
-                    .size(70.0, 70.0)
-                    .center_y()
-                    .justify_center()
-                    .radius(19.0)
-                    .fill(t.accent_soft)
-                    .child(icon("Lightning", 34.0, t.accent, false)),
-            )
-            .child(
-                col()
-                    .pt(9.0)
-                    .child(heading(t, s.tr("让日常小事自动完成"), 25.0)),
-            )
-            .child(label_text(
-                s.tr("选一个熟悉的场景，或从自己的想法开始。"),
-                15.0,
-                400.0,
-                t.secondary,
-            ))
-            .child(
-                row().center_y().gap(12.0).pt(17.0).children(
-                    ["当会议应用进入前台", "暂停音乐", "开启投屏隐私"]
-                        .into_iter()
-                        .enumerate()
-                        .flat_map(|(index, label)| {
-                            let chip = row()
-                                .h(35.0)
-                                .px(12.0)
-                                .radius(7.0)
-                                .center_y()
-                                .fill(t.sidebar)
-                                .child(copy(t, s.tr(label)));
-                            if index == 0 {
-                                vec![chip]
-                            } else {
-                                vec![icon("CaretRight", 16.0, t.muted, false), chip]
-                            }
-                        }),
-                ),
-            );
-        body = body
-            .child(hero)
-            .child(template_tiles(s, t))
-            .child(row().justify_center().child(button_icon(
-                t,
-                s.tr("从空白创建"),
-                Button::Primary,
-                "Plus",
-                |s| s.new_automation("manual", ""),
-            )))
-            .child(
-                row()
-                    .justify_center()
-                    .child(copy(t, s.tr("在这台电脑上运行，创建后可先测试，再启用。"))),
-            );
-    } else {
-        let mut list = card(t);
-        for rule in source
-            .iter()
-            .filter(|rule| str_at(rule, "name").to_lowercase().contains(&query))
-        {
-            let key = id(rule);
-            let select = key.clone();
-            let enabled = flag(rule, "enabled");
-            let current = s.selected_automation == key;
-            list = list
-                .child(
-                    row()
-                        .px(10.0)
-                        .center_y()
-                        .fill(if current { t.accent_soft } else { t.surface })
-                        .child(
-                            segment(t, str_at(rule, "name"), current, move |s| {
-                                s.selected_automation.clone_from(&select)
-                            })
-                            .grow(1.0),
-                        )
-                        .child(copy(t, trigger_label(s, &rule["trigger"])).grow(1.0))
-                        .child(switch(t, s.tr("启用"), enabled, move |s| {
-                            s.call(
-                                "refresh-automations",
-                                "set_automation_enabled",
-                                json!({"automationId":key,"enabled":!enabled}),
-                            )
-                        })),
-                )
-                .child(line(t));
-        }
-        body = body
-            .child(search(s, t, "automation-search", "搜索自动化"))
-            .child(list);
-        if let Some(rule) = selected {
-            let key = id(rule);
-            let remove = key.clone();
-            let edit = rule.clone();
-            let mut summary = col()
-                .gap(8.0)
-                .child(heading(t, str_at(rule, "name"), 22.0))
-                .child(chip(t, trigger_label(s, &rule["trigger"])));
-            for step in super::ui::list(&rule["steps"]) {
-                summary = summary.child(copy(t, step_label(s, step)));
-            }
-            let controls = row()
-                .gap(7.0)
-                .child(button_icon(
-                    t,
-                    s.tr("运行"),
-                    Button::Primary,
-                    "Play",
-                    move |s| {
-                        s.call(
-                            "automation-run",
-                            "run_automation",
-                            json!({"automationId":key}),
-                        )
-                    },
-                ))
-                .child(button(t, s.tr("编辑"), Button::Secondary, move |s| {
-                    s.edit_automation(edit.clone())
-                }))
-                .child(button(t, s.tr("删除"), Button::Danger, move |s| {
-                    let key = remove.clone();
-                    s.ask(
-                        s.tr("删除自动化？"),
-                        s.tr("此操作无法撤销。"),
-                        move |s| {
-                            s.call(
-                                "refresh-automations",
-                                "delete_automation",
-                                json!({"automationId":key}),
-                            )
-                        },
-                    );
-                }));
-            body = body.child(
-                card(t)
-                    .padding(15.0)
-                    .gap(12.0)
-                    .child(summary)
-                    .child(controls),
-            );
-        }
-    }
-    page(
-        t,
-        s.tr("自动化"),
-        s.tr("让重复的小事，按你的节奏完成。"),
-        controls,
-        body,
-    )
-}
-
-fn activities(s: &State, t: Theme) -> El {
-    let mut body = col().gap(9.0);
-    let entries = list(s.datum("activities"));
-    if entries.is_empty() {
-        body = body.child(empty(t, "ClockCounterClockwise", s.tr("暂无活动记录"), ""));
-    }
-    for entry in entries {
-        let key = id(entry);
-        let confirm = key.clone();
-        let cancel = key.clone();
-        let selected = s.selected_activity == key;
-        let status = str_at(entry, "status");
-        let mut card = card(t).padding(9.0).gap(6.0).child(
-            row()
-                .center_y()
-                .gap(10.0)
-                .child(
-                    segment(
-                        t,
-                        str_at(&entry["definition"], "name"),
-                        selected,
-                        move |s| s.selected_activity.clone_from(&key),
-                    )
-                    .grow(1.0),
-                )
-                .child(chip(
-                    t,
-                    s.tr(match status {
-                        "awaitingConfirmation" => "等待确认",
-                        "succeeded" => "成功",
-                        "running" => "运行中",
-                        "queued" => "排队中",
-                        "failed" => "失败",
-                        "canceled" => "已取消",
-                        "interrupted" => "已中断",
-                        _ => "未运行",
-                    }),
-                )),
-        );
-        if selected {
-            card = card
-                .child(copy(t, str_at(entry, "createdAt")))
-                .child(copy(t, str_at(entry, "reason")));
-            for step in list(&entry["steps"]) {
-                card = card.child(item_row(
-                    t,
-                    step_label(s, &step["step"]),
-                    str_at(step, "status"),
-                    copy(t, compact(&step["result"])).w(200.0).selectable(true),
-                ));
-            }
-        }
-        if matches!(status, "awaitingConfirmation" | "running" | "queued") {
-            let mut buttons = row().gap(7.0).justify_end().child(button(
-                t,
-                s.tr("取消"),
-                Button::Danger,
-                move |s| {
-                    s.call(
-                        "automation-run",
-                        "cancel_automation_activity",
-                        json!({"activityId":cancel}),
-                    )
-                },
-            ));
-            if status == "awaitingConfirmation" {
-                buttons =
-                    buttons.child(button(t, s.tr("确认运行"), Button::Primary, move |s| {
-                        s.call(
-                            "automation-run",
-                            "confirm_automation_activity",
-                            json!({"activityId":confirm}),
-                        )
-                    }));
-            }
-            card = card.child(buttons);
-        }
-        body = body.child(card);
-    }
-    page(
+    let awaiting = list(s.datum("activities"))
+        .iter()
+        .filter(|a| a["status"] == "awaitingConfirmation")
+        .count();
+    let mut activity = button_icon(
         t,
         s.tr("活动记录"),
-        "",
-        row()
-            .gap(7.0)
-            .child(button(t, s.tr("清理已完成"), Button::Secondary, |s| {
-                s.ask(s.tr("清理已完成的活动？"), "", |s| {
-                    s.call("automation-run", "clear_automation_activities", Value::Null)
-                })
-            }))
-            .child(button_icon(
-                t,
-                s.tr("返回"),
-                Button::Secondary,
-                "ArrowLeft",
-                |s| s.dialog_value = Value::Null,
-            )),
-        body,
+        Button::Secondary,
+        "ClockCounterClockwise",
+        |s| s.open_history("", ""),
     )
+    .h(44.0)
+    .px(16.0);
+    if awaiting > 0 {
+        activity = activity.child(chip(t, awaiting.to_string()));
+    }
+    let controls = row().gap(12.0).child(activity).child(
+        button_icon(t, s.tr("新建自动化"), Button::Primary, "Plus", |s| {
+            s.modal = "automation-templates"
+        })
+        .h(44.0)
+        .px(16.0),
+    );
+    let padding = if t.narrow { 18.0 } else { 32.0 };
+    let root = col().min_w(0.0).min_h(0.0).px(padding).child(
+        row()
+            .w_full()
+            .center_y()
+            .gap(12.0)
+            .pt(28.0)
+            .pb(37.0)
+            .child(
+                col()
+                    .min_w(0.0)
+                    .grow(1.0)
+                    .gap(9.0)
+                    .child(heading(t, s.tr("自动化"), 28.0))
+                    .child(
+                        label_text(
+                            s.tr("让重复的小事，按你的节奏完成。"),
+                            15.0,
+                            400.0,
+                            t.secondary,
+                        )
+                        .wrap(),
+                    ),
+            )
+            .child(controls),
+    );
+    if !source.is_empty() {
+        return root.child(dashboard::dashboard(s, t));
+    }
+    let hero = col()
+        .w_full()
+        .items_center()
+        .gap(13.0)
+        .pt(16.0)
+        .pb(20.0)
+        .child(
+            row()
+                .size(70.0, 70.0)
+                .center_y()
+                .justify_center()
+                .radius(19.0)
+                .fill(t.accent_soft)
+                .child(icon("Lightning", 34.0, t.accent, false)),
+        )
+        .child(
+            col()
+                .pt(9.0)
+                .child(heading(t, s.tr("让日常小事自动完成"), 25.0)),
+        )
+        .child(label_text(
+            s.tr("选一个熟悉的场景，或从自己的想法开始。"),
+            15.0,
+            400.0,
+            t.secondary,
+        ))
+        .child(
+            row().center_y().gap(12.0).pt(17.0).children(
+                ["当会议应用进入前台", "暂停音乐", "开启投屏隐私"]
+                    .into_iter()
+                    .enumerate()
+                    .flat_map(|(index, label)| {
+                        let chip = row()
+                            .h(35.0)
+                            .px(12.0)
+                            .radius(7.0)
+                            .center_y()
+                            .fill(t.sidebar)
+                            .child(copy(t, s.tr(label)));
+                        if index == 0 {
+                            vec![chip]
+                        } else {
+                            vec![icon("CaretRight", 16.0, t.muted, false), chip]
+                        }
+                    }),
+            ),
+        );
+    let body = col()
+        .w_full()
+        .gap(16.0)
+        .pb(24.0)
+        .child(hero)
+        .child(template_tiles(s, t))
+        .child(row().justify_center().child(button_icon(
+            t,
+            s.tr("从空白创建"),
+            Button::Primary,
+            "Plus",
+            |s| s.new_automation("manual", ""),
+        )))
+        .child(
+            row()
+                .justify_center()
+                .child(copy(t, s.tr("在这台电脑上运行，创建后可先测试，再启用。"))),
+        );
+    root.child(scroller(body).grow(1.0))
 }
 
 fn template_tiles(s: &State, t: Theme) -> El {
@@ -766,43 +728,43 @@ fn template_tiles(s: &State, t: Theme) -> El {
         (
             "meeting",
             "会议模式",
-            "会议应用进入前台时，暂停音乐并开启投屏隐私",
-            "Camera",
+            "会议应用进入前台，暂停音乐并开启投屏隐私",
+            "VideoCamera",
             t.accent,
         ),
         (
             "meeting-end",
             "离开会议",
             "会议应用退出后，询问是否关闭投屏隐私",
-            "Monitor",
-            t.accent,
+            "ArrowSquareOut",
+            rune::hex("#5284f3").unwrap(),
         ),
         (
             "workday",
             "工作日开工",
-            "工作日早晨打开常用工作环境",
-            "Folder",
+            "工作日早晨，打开你的常用工作环境",
+            "Briefcase",
             t.success,
-        ),
-        (
-            "leaving",
-            "离开锁屏",
-            "随身蓝牙设备持续远离时，锁定这台电脑",
-            "Shield",
-            t.accent,
-        ),
-        (
-            "quiet",
-            "锁屏安静模式",
-            "锁屏时暂停音乐和关闭麦克风",
-            "BellSlash",
-            t.accent,
         ),
         (
             "transfer",
             "收到文件",
-            "收到文件后发送通知",
-            "FileText",
+            "接收完成后通知你，并打开接收文件夹",
+            "FileArrowDown",
+            rune::hex("#d67800").unwrap(),
+        ),
+        (
+            "quiet",
+            "锁屏安静模式",
+            "锁定电脑时，暂停音乐并静音麦克风",
+            "Moon",
+            t.accent,
+        ),
+        (
+            "leaving",
+            "离开锁屏",
+            "随身蓝牙设备远离后，自动锁定电脑",
+            "Bluetooth",
             t.accent,
         ),
     ];
@@ -816,7 +778,7 @@ fn template_tiles(s: &State, t: Theme) -> El {
                     card(t)
                         .grow(1.0)
                         .min_w(0.0)
-                        .min_h(235.0)
+                        .min_h(228.0)
                         .padding(21.0)
                         .gap(13.0)
                         .radius(11.0)
@@ -1377,6 +1339,9 @@ fn editor(s: &State, t: Theme) -> El {
                             })
                             .disabled(index + 1 >= list(&draft["steps"]).len()),
                         )
+                        .child(icon_button(t, s.tr("测试动作"), "Play", move |s| {
+                            s.begin_trial(Some(index), true)
+                        }))
                         .child(icon_button(t, s.tr("删除"), "Trash", move |s| {
                             s.alter_step(index, 0)
                         })),
@@ -1394,18 +1359,7 @@ fn editor(s: &State, t: Theme) -> El {
             .justify_end()
             .gap(7.0)
             .child(button(t, s.tr("测试"), Button::Secondary, |s| {
-                s.ask(
-                    s.tr("测试这些动作？"),
-                    s.tr("测试会实际运行这些动作。"),
-                    |s| {
-                        s.sync_automation();
-                        s.call(
-                            "automation-run",
-                            "test_automation",
-                            json!({"definition":s.automation_draft,"event":null}),
-                        );
-                    },
-                )
+                s.begin_trial(None, true)
             }))
             .child(button(
                 t,
@@ -1418,6 +1372,7 @@ fn editor(s: &State, t: Theme) -> El {
 
 pub(super) fn dialog(s: &State, t: Theme) -> El {
     let (title, body) = match s.modal {
+        "automation-trial" => return trial::dialog(s, t),
         "automation-workday" => {
             let mut app_buttons = col().gap(4.0);
             for app in list(s.datum("installed-apps"))
@@ -1547,14 +1502,16 @@ pub(super) fn dialog(s: &State, t: Theme) -> El {
                         s.modal = "automation-editor"
                     }))
                     .child(
-                        button(t, s.tr("保存并启用"), Button::Primary, |s| {
-                            s.call(
-                                "refresh-automations",
-                                "save_automation",
-                                json!({"definition":s.automation_draft}),
-                            )
+                        button(t, s.tr("保存为停用"), Button::Secondary, |s| {
+                            s.save_automation(false)
                         })
-                        .disabled(!ready),
+                        .disabled(!s.datum("automation-pending").is_null()),
+                    )
+                    .child(
+                        button(t, s.tr("保存并启用"), Button::Primary, |s| {
+                            s.save_automation(true)
+                        })
+                        .disabled(!ready || !s.datum("automation-pending").is_null()),
                     ),
             );
             (s.tr("启用检查"), body)

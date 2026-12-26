@@ -167,8 +167,37 @@ fn argument<T: DeserializeOwned>(args: &mut Value, key: &str) -> Result<T, Strin
     serde_json::from_value(value).map_err(|_| format!("invalid or missing argument: {key}"))
 }
 
+// This preference only preselects the visible permissions in the new-client
+// dialog. Changing it never grants permissions to an existing client.
+fn agent_preset(dir: &std::path::Path, requested: Option<&str>) -> Result<Value, String> {
+    let path = dir.join("agent-default-permission");
+    let allowed = |v: &str| matches!(v, "readOnly" | "daily" | "full");
+    if let Some(preset) = requested {
+        if !allowed(preset) {
+            return Err("Unknown agent permission preset".into());
+        }
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        std::fs::write(&path, preset).map_err(|e| e.to_string())?;
+        return Ok(Value::from(preset));
+    }
+    let current = std::fs::read_to_string(path)
+        .ok()
+        .filter(|s| allowed(s))
+        .unwrap_or_else(|| "daily".into());
+    Ok(Value::from(current))
+}
+
 async fn dispatch(window: NativeWindow, command: &str, mut args: Value) -> Result<Value, String> {
     let app = window.app_handle();
+    if command == "native_agent_preset" && window.label() == "main" {
+        let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+        let requested = argument::<Option<String>>(&mut args, "preset")?;
+        return tauri::async_runtime::spawn_blocking(move || {
+            agent_preset(&dir, requested.as_deref())
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
     #[cfg(target_os = "windows")]
     if command == "native_clipboard_hwnd" && window.label() == "clipboard" {
         crate::windowing::clipboard_windows::register_handle(argument(&mut args, "hwnd")?)?;
@@ -410,6 +439,17 @@ pub fn shutdown(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn permission_default_round_trips_without_an_async_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(agent_preset(dir.path(), None).unwrap(), "daily");
+        assert_eq!(
+            agent_preset(dir.path(), Some("readOnly")).unwrap(),
+            "readOnly"
+        );
+        assert!(agent_preset(dir.path(), Some("invalid")).is_err());
+        assert_eq!(agent_preset(dir.path(), None).unwrap(), "readOnly");
+    }
     #[test]
     fn construction_and_argument_dispatch_need_no_runtime() {
         let b = Bridge::default();

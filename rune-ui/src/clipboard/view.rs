@@ -663,7 +663,7 @@ fn filters(s: &State, p: Palette) -> El {
 fn navigation(s: &State, p: Palette) -> El {
     let mut bar = col().w_full();
     if let Some(nearby) = &s.nearby {
-        let timestamp = nearby.anchor["sortAtMs"].as_i64().unwrap_or_default();
+        let timestamp = nearby.anchor.sort_at_ms;
         let time = time_label(s, timestamp, true);
         let title = if s.tr("zh", "en") == "zh" {
             format!("{time} 附近")
@@ -1718,6 +1718,7 @@ fn label_option(
     selected: bool,
 ) -> El {
     let mut option = row()
+        .key(format!("clipboard-label-option-{index}"))
         .w_full()
         .h(40.0)
         .px(8.0)
@@ -1730,6 +1731,11 @@ fn label_option(
             p.raised
         })
         .hover(p.accent_soft)
+        .on_hover_change(move |s: &mut State, hovering, _| {
+            if hovering {
+                s.active_label = index;
+            }
+        })
         .label(caption)
         .child(dot.map_or_else(
             || icon("label", 15.0, p.secondary),
@@ -2339,15 +2345,6 @@ fn text_detail(s: &State, p: Palette, preview: &super::Preview) -> El {
         "markdown" => "Markdown",
         _ => s.tr("普通文本", "Plain Text"),
     };
-    let switch = |source| {
-        move |s: &mut State| {
-            if let Some(preview) = &mut s.preview {
-                preview.source_mode = source;
-                preview.selection.clear();
-                preview.selection_region = None;
-            }
-        }
-    };
     let mut toolbar = row()
         .w_full()
         .px(16.0)
@@ -2360,33 +2357,21 @@ fn text_detail(s: &State, p: Palette, preview: &super::Preview) -> El {
             s.tr("预览", "Preview"),
             !preview.source_mode,
             !limited,
-            switch(false),
+            |s| s.preview_source(false),
         ))
         .child(button(
             p,
             s.tr("源文本", "Source"),
             preview.source_mode,
             true,
-            switch(true),
+            |s| s.preview_source(true),
         ))
         .child(el().grow(1.0));
     if preview.format_menu {
         for kind in ["text", "html", "markdown"] {
             toolbar = toolbar.child(
                 button(p, format(kind), model.format == kind, true, move |s| {
-                    if let Some(preview) = &mut s.preview {
-                        preview.format_menu = false;
-                        preview.loading = true;
-                        preview.selection.clear();
-                        preview.selection_region = None;
-                        s.serial = s.serial.wrapping_add(1);
-                        preview.serial = s.serial;
-                        s.request(
-                            super::Request::Preview(s.serial, item_kind(kind)),
-                            "clipboard_text_preview",
-                            json!({"id": id, "format": kind}),
-                        );
-                    }
+                    s.preview_format(kind)
                 })
                 .min_w(0.0)
                 .px(9.0),
@@ -2635,18 +2620,18 @@ fn text_detail(s: &State, p: Palette, preview: &super::Preview) -> El {
     view.child(actions)
 }
 
-fn item_kind(format: &str) -> Kind {
-    if format == "html" {
-        Kind::Html
-    } else {
-        Kind::Text
-    }
-}
-
-fn preview_action(s: &mut State, id: u64, paste: bool) {
+pub(super) fn preview_action(s: &mut State, id: u64, paste: bool) {
     let Some(preview) = &s.preview else {
         return;
     };
+    if preview.item.id != id
+        || preview.loading
+        || !preview.item.available
+        || s.pasting
+        || s.drag_busy()
+    {
+        return;
+    }
     if !preview.selection.is_empty() {
         let text = preview.selection.clone();
         if paste {

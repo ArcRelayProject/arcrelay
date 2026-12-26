@@ -86,6 +86,9 @@ pub struct State {
     transfer_peer: String,
     transfer_detail: String,
     transfer_sending: bool,
+    transfer_undo: Option<transfer::DraftUndo>,
+    transfer_inspection_generation: u64,
+    transfer_inspecting: usize,
     file_peer: String,
     file_share: String,
     file_path: String,
@@ -93,6 +96,13 @@ pub struct State {
     file_history: Vec<String>,
     file_history_index: usize,
     file_generation: u64,
+    file_view_revision: u64,
+    file_page_waiting: bool,
+    file_page_failed: bool,
+    file_search_due: Option<std::time::Instant>,
+    file_visible: std::ops::Range<usize>,
+    file_thumbnail_jobs: std::collections::BTreeSet<String>,
+    file_thumbnail_generation: u64,
     file_location_generation: u64,
     file_writable: bool,
     file_sort: &'static str,
@@ -130,13 +140,23 @@ impl State {
         if self.page == Page::Actions {
             self.call("quiet", "observe_action_output", json!({"actionId":null}));
         }
+        if self.page == Page::Automations {
+            self.host.input_timer(None);
+        }
         if self.page == Page::Input {
             self.leave_input();
         }
         if self.page == Page::Files {
-            self.cancel_file_thumbnails();
+            self.leave_file_browser();
+        }
+        if self.page == Page::Transfer {
+            self.discard_transfer_undo();
         }
         self.data.remove("shortcut-capture");
+        self.data.remove("mcp-config");
+        if self.modal == "mcp-config" {
+            self.modal = "";
+        }
         self.open = false;
     }
 
@@ -184,7 +204,13 @@ impl State {
                 self.call("quiet", "observe_action_output", json!({"actionId":null}));
             }
             if self.page == Page::Files {
-                self.cancel_file_thumbnails();
+                self.leave_file_browser();
+            }
+            if self.page == Page::Transfer {
+                self.discard_transfer_undo();
+            }
+            if self.page == Page::Automations {
+                self.host.input_timer(None);
             }
             if self.page == Page::Input {
                 self.leave_input();
@@ -192,6 +218,9 @@ impl State {
             self.confirm = None;
             self.modal = "";
             self.data.remove("shortcut-capture");
+            self.data.remove("preference-choice");
+            self.data.remove("input-menu");
+            self.data.remove("layout-menu");
             self.toast = None;
         }
         self.page = page;
@@ -211,7 +240,7 @@ impl State {
                 self.call("system-folders", "list_system_folders", Value::Null);
             }
             Page::Printers => {
-                self.call("printers", "get_printer_sharing_state", Value::Null);
+                self.call("printer:initial", "get_printer_sharing_state", Value::Null);
                 self.call("print-jobs", "get_print_job_activity", Value::Null);
                 self.call("quiet", "observe_print_jobs", json!({"enabled":true}));
             }
@@ -349,16 +378,16 @@ impl State {
             "transfer-progress" => self.transfer_progress(payload),
             "open-transfer-request" => {
                 self.navigate(Page::Transfer);
-                self.transfer_detail = payload
+                let id = payload
                     .as_str()
                     .unwrap_or_else(|| str_at(&payload, "transferId"))
                     .to_owned();
-                if !self.transfer_detail.is_empty() {
-                    self.modal = "transfer-detail";
+                if !id.is_empty() {
+                    self.open_transfer_task(&id);
                 }
             }
             "open-system-share-request" => self.stage_system_share(payload),
-            "print-job-activity" => self.store("print-jobs", payload),
+            "print-job-activity" => self.apply_print_jobs(payload),
             "print-job-activity-error" if self.page == Page::Printers => {
                 self.feedback(str_at(&payload, "message"), true)
             }
@@ -373,7 +402,7 @@ impl State {
             "action-output" if payload["actionId"] == self.selected_action => {
                 self.store("action-output", payload)
             }
-            "arc-input-state" => self.store("input", payload),
+            "arc-input-state" => self.accept_input(payload),
             "input-metrics" => {
                 self.store("input-metrics", payload);
             }
@@ -381,6 +410,8 @@ impl State {
             "gaze-calibration-cancel" if payload == self.calibration.session => {
                 self.cancel_calibration()
             }
+            "tick" if self.open && self.page == Page::Transfer => self.transfer_undo_tick(),
+            "tick" if self.open && self.page == Page::Files => self.file_search_tick(),
             "tick" if self.open && self.page == Page::Input && self.input_tab == "gaze" => {
                 self.calibration_tick()
             }
@@ -408,6 +439,36 @@ impl State {
     }
 
     pub fn reply(&mut self, tag: String, result: Result<Value, String>) {
+        if tag.starts_with("automation-preflight:") {
+            if self.modal == "automation-check"
+                && self.datum("automation-preflight") == tag.as_str()
+            {
+                self.data.remove("automation-preflight");
+                match result {
+                    Ok(value) => self.store("automation-issues", value),
+                    Err(error) => self.feedback(error, true),
+                }
+            }
+            return;
+        }
+        if tag.starts_with("automation-history:") {
+            return automations::history::reply(self, &tag, result);
+        }
+        if tag.starts_with("automation-change:") {
+            return self.automation_change_reply(&tag, result);
+        }
+        if tag.starts_with("capture:") {
+            return settings::capture::reply(self, &tag, result);
+        }
+        if tag.starts_with("sharing:") {
+            return settings::sharing::reply(self, &tag, result);
+        }
+        if tag.starts_with("printer:") {
+            return self.printer_reply(&tag, result);
+        }
+        if tag.starts_with("notification:") {
+            return self.notification_reply(&tag, result);
+        }
         if tag.starts_with("gesture:") {
             return self.debug_reply(&tag, result);
         }
@@ -418,12 +479,39 @@ impl State {
             return self.calibration_reply(&tag, result);
         }
         if let Some(key) = tag.strip_prefix("transfer-auto:") {
-            self.transfer_automatic_done(key, result.err());
+            self.transfer_automatic_done(key, result);
             return;
+        }
+        if let Some(id) = tag.strip_prefix("transfer-retry:") {
+            return self.transfer_retry_reply(id, result);
+        }
+        if let Some(id) = tag.strip_prefix("transfer-retried:") {
+            return self.transfer_retried_reply(id, result);
+        }
+        if tag.starts_with("transfer-inspected:") {
+            return self.transfer_inspection_reply(&tag, result);
+        }
+        if tag.starts_with("file-thumb:") {
+            return self.file_thumbnail_reply(tag, result);
+        }
+        if tag.starts_with("file-tree:") {
+            return self.file_tree_reply(&tag, result);
+        }
+        if tag.starts_with("file-directory:") {
+            return match result {
+                Ok(value) => self.file_reply(&tag, value),
+                Err(error) => self.file_directory_failed(&tag, error),
+            };
         }
         let value = match result {
             Ok(value) => value,
             Err(error) => {
+                if matches!(tag.as_str(), "automation-run" | "automation-run-editor") {
+                    if self.modal == "automation-trial" {
+                        return self.fail_trial(error);
+                    }
+                    self.complete_trial();
+                }
                 if tag == "transfer-sent" {
                     self.transfer_sending = false;
                     self.data.remove("manual-transfer-batch");
@@ -474,6 +562,7 @@ impl State {
                 }
                 self.modal = "";
             }
+            "print-jobs" => self.apply_print_jobs(value),
             "refresh-notifications" | "notifications" => {
                 if value.is_array() {
                     if !list(&value)
@@ -492,10 +581,24 @@ impl State {
                 self.modal = "";
                 self.refresh_automations();
             }
-            "automation-run" => {
-                self.modal = "";
-                self.dialog_value = json!({"automationsPage":"activity"});
-                self.refresh_automations();
+            "automation-run" | "automation-run-editor" => {
+                let trial = self.datum("automation-trial");
+                let detached = flag(trial, "submitting") && self.modal != "automation-trial";
+                let definition_id = str_at(&trial["definition"], "id").to_owned();
+                self.complete_trial();
+                if self.page == Page::Automations
+                    && !detached
+                    && matches!(self.modal, "" | "automation-trial")
+                {
+                    self.modal = "";
+                    self.open_history(&definition_id, value.as_str().unwrap_or_default());
+                    self.dialog_value["fromEditor"] = json!(tag == "automation-run-editor");
+                }
+            }
+            "installed-apps" => {
+                self.store("installed-apps", value);
+                self.fill_meeting_apps();
+                self.data.remove("meeting-discovery");
             }
             "automation-calibration" => self.bluetooth_calibration(value),
             "automation-template-action" => self.apply_desktop(value),
@@ -508,6 +611,7 @@ impl State {
                     self.field(&tag["automation-path:".len()..], path);
                 }
             }
+            "file-state" => self.apply_file_state(value),
             "refresh-files" => self.read_directory(None),
             "file-mutation" => {
                 self.modal = "";
@@ -522,19 +626,37 @@ impl State {
             "refresh-transfers" => self.call("transfers", "get_transfer_state", Value::Null),
             "transfers" => self.apply_transfers(value),
             "transfer-picked" => self.inspect_transfer_files(value),
-            "transfer-inspected" => self.append_transfer_files(value),
             "transfer-sent" => {
                 self.transfer_sending = false;
                 self.transfer_detail.clear();
-                self.finish_manual_transfer();
+                self.finish_manual_transfer(&value);
                 self.call("transfers", "get_transfer_state", Value::Null);
             }
             "transfer-resolved" => {
                 self.modal = "";
                 self.call("transfers", "get_transfer_state", Value::Null);
             }
+            "sound-defaults" => {
+                self.apply_settings(value);
+                self.patch(settings::sounds::notification_defaults());
+            }
             "privacy" => self.desktop["privacy"] = value,
-            "get_input_runtime_snapshot" | "input" => self.store("input", value),
+            "get_input_runtime_snapshot" | "input" => self.accept_input(value),
+            "edge-test" => {
+                let hit = !list(&value["portalIds"]).is_empty();
+                let name = str_at(
+                    &self.input_config()["layout"]["displays"][str_at(&value, "displayId")],
+                    "name",
+                );
+                let hint = if hit {
+                    self.tr("边缘测试成功，已进入 {part0}")
+                        .replace("{part0}", name)
+                } else {
+                    self.tr("未检测到可用跨屏通道")
+                };
+                self.feedback(hint, !hit);
+                self.store("edge-test", value);
+            }
             "gaze" => self.gaze_status(value),
             "cameras" => {
                 if self.field_text("gaze-camera").is_empty()
@@ -547,7 +669,7 @@ impl State {
             "input-saved" => {
                 self.reset_workspace();
                 if value["configuration"].is_object() {
-                    self.store("input", value);
+                    self.accept_input(value);
                 } else {
                     self.refresh();
                 }
@@ -566,16 +688,6 @@ impl State {
             }
             tag if tag.starts_with("file-open:") => self.file_edit_opened(tag, value),
             tag if tag.starts_with("file-stop:") => self.file_edit_stopped(tag),
-            tag if tag.starts_with("file-thumb:") => {
-                if tag
-                    .split(':')
-                    .nth(1)
-                    .and_then(|generation| generation.parse::<u64>().ok())
-                    == Some(self.file_generation)
-                {
-                    self.store(tag, value);
-                }
-            }
             "import-actions" => {
                 self.modal = "";
                 self.call("desktop", "get_bootstrap_state", Value::Null);
@@ -596,24 +708,13 @@ impl State {
                 );
                 self.refresh_settings();
             }
+            "mcp-config"
+                if !self.open || self.page != Page::Settings || self.settings_tab != "agent" => {}
             "mcp-config" => {
                 self.modal = "mcp-config";
                 self.store("mcp-config", value);
             }
-            "file-qr" if self.modal == "file-qr" => self.store("file-qr", value),
-            "file-qr" => {}
-            "web-revoke" => self.call("web-status", "get_web_gateway_status", Value::Null),
-            "local-shares-updated" => {
-                if self.modal == "web-policy" {
-                    self.modal = "";
-                    self.fields.remove("web-password");
-                    self.fields.remove("web-password-confirm");
-                }
-                self.call("local-shares", "get_local_file_shares", Value::Null);
-            }
-            tag if tag.starts_with("file-shares:") || tag.starts_with("file-directory:") => {
-                self.file_reply(tag, value)
-            }
+            tag if tag.starts_with("file-shares:") => self.file_reply(tag, value),
             "show_test_system_notification"
             | "start_screenshot_capture"
             | "open_sniptra_settings" => {
@@ -633,9 +734,36 @@ impl State {
             if self.confirm.take().is_some() {
                 return true;
             }
+            if self.modal == "automation-trial" {
+                self.cancel_trial();
+                return true;
+            }
+            if settings::capture::escape(self) {
+                return true;
+            }
+            if self.modal.starts_with("sharing-") {
+                settings::sharing::dismiss(self);
+                return true;
+            }
             if !self.modal.is_empty() {
+                self.data.remove("mcp-config");
                 self.modal = "";
                 return true;
+            }
+            for key in [
+                "automation-menu",
+                "preference-choice",
+                "input-menu",
+                "layout-menu",
+                "input-selection",
+            ] {
+                if self
+                    .data
+                    .remove(key)
+                    .is_some_and(|v| v != false && !v.is_null())
+                {
+                    return true;
+                }
             }
         }
         if event.is_command('k') {
@@ -643,6 +771,9 @@ impl State {
                 match self.page {
                     Page::Actions => "action-search",
                     Page::Notifications => "notification-search",
+                    Page::Automations if self.dialog_value["automationsPage"] == "activity" => {
+                        "automation-history-search"
+                    }
                     Page::Automations => "automation-search",
                     Page::Files => "file-search",
                     _ => return false,
@@ -699,17 +830,18 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         "transfer-settings" | "transfer-detail" | "transfer-peer" | "transfer-preview" => {
             Some(transfer::dialog(s, t))
         }
-        "file-rename" | "file-create" | "file-jobs" | "file-devices" => Some(files::dialog(s, t)),
-        "privacy-apps" | "mcp-create" | "mcp-config" | "connect" | "file-qr" | "web-policy" => {
-            Some(settings::dialog(s, t))
-        }
+        "file-rename" | "file-create" | "file-jobs" | "file-devices" | "file-upload"
+        | "file-system" | "file-sort" | "file-more" => Some(files::dialog(s, t)),
+        "clipboard-sensitive" => Some(settings::capture::dialog(s, t)),
+        tag if tag.starts_with("sharing-") => Some(settings::sharing::dialog(s, t)),
+        "privacy-apps" | "mcp-create" | "mcp-config" | "connect" => Some(settings::dialog(s, t)),
         "automation-editor"
+        | "automation-trial"
         | "automation-check"
         | "automation-templates"
         | "automation-workday" => Some(automations::dialog(s, t)),
-        "input-profile" | "input-portal" | "input-display" | "input-peer" => {
-            Some(input::dialog(s, t))
-        }
+        "input-ports" | "input-add" | "input-profile" | "input-portal" | "input-display"
+        | "input-peer" => Some(input::dialog(s, t)),
         _ => None,
     } {
         root = root.child(overlay);
@@ -850,7 +982,27 @@ fn sidebar(s: &State, t: Theme) -> El {
         }
         let count = s.desktop["unreadNotificationCount"].as_u64().unwrap_or(0);
         if page == Page::Notifications && count > 0 {
-            item = item.child(chip(t, count.to_string()));
+            let label = if count > 99 {
+                "99+".to_owned()
+            } else {
+                count.to_string()
+            };
+            item = item.child(
+                row()
+                    .min_w(21.0)
+                    .h(21.0)
+                    .px(5.0)
+                    .center_y()
+                    .justify_center()
+                    .radius(10.5)
+                    .fill(t.accent)
+                    .child(label_text(
+                        label,
+                        12.0,
+                        650.0,
+                        rune::hex("#ffffff").unwrap(),
+                    )),
+            );
         }
         if (page == Page::Settings && s.desktop["pendingPairing"].is_object())
             || (page == Page::Privacy && flag(&s.desktop["privacy"], "active"))

@@ -10,6 +10,8 @@ use std::sync::OnceLock;
 
 #[derive(Clone, Copy)]
 pub(super) struct Theme {
+    pub width: f32,
+    pub height: f32,
     pub surface: Color,
     pub sidebar: Color,
     pub raised: Color,
@@ -84,6 +86,8 @@ impl Theme {
             danger,
         ] = palette.map(color);
         Self {
+            width,
+            height,
             table_header: if dark { color("#24272e") } else { sunken },
             selected_row: color(if dark { "#2e314a" } else { "#f1f2ff" }),
             surface,
@@ -556,14 +560,22 @@ pub(super) fn switch(
     value: bool,
     handler: impl Fn(&mut State) + 'static,
 ) -> El {
-    let track = if value { t.accent } else { t.strong_border };
+    let track = if value {
+        t.accent
+    } else {
+        if t.surface == color("#ffffff") {
+            color("#b8b9c0")
+        } else {
+            t.strong_border
+        }
+    };
     row()
-        .w(36.0)
-        .h(20.0)
+        .w(44.0)
+        .h(24.0)
         .center_y()
         .px(2.0)
         .justify_between()
-        .radius(10.0)
+        .radius(12.0)
         .fill(track)
         .focus_border(t.accent)
         .role("switch")
@@ -572,10 +584,10 @@ pub(super) fn switch(
         .child(if value {
             el().w(1.0)
         } else {
-            el().size(16.0, 16.0).radius(8.0).fill(color("#ffffff"))
+            el().size(20.0, 20.0).radius(10.0).fill(color("#ffffff"))
         })
         .child(if value {
-            el().size(16.0, 16.0).radius(8.0).fill(color("#ffffff"))
+            el().size(20.0, 20.0).radius(10.0).fill(color("#ffffff"))
         } else {
             el().w(1.0)
         })
@@ -651,25 +663,6 @@ pub(super) fn section(t: Theme, title: impl Into<String>, body: El) -> El {
         .gap(10.0)
         .child(heading(t, title, 16.0))
         .child(body)
-}
-
-pub(super) fn page(
-    t: Theme,
-    title: impl Into<String>,
-    description: impl Into<String>,
-    controls: El,
-    body: El,
-) -> El {
-    col()
-        .min_w(0.0)
-        .min_h(0.0)
-        .child(
-            header(t, title, description, controls)
-                .px(t.page_padding)
-                .pt(24.0)
-                .pb(18.0),
-        )
-        .child(scroller(col().w_full().px(t.page_padding).pb(28.0).child(body)).grow(1.0))
 }
 
 pub(super) fn header(

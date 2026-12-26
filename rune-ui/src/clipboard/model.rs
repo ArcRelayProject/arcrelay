@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -69,21 +69,30 @@ pub(super) struct Label {
     pub color: String,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Cursor {
+    pub sort_at_ms: i64,
+    pub id: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct Page {
+    pub revision: u64,
     pub entries: Vec<Item>,
-    pub next_cursor: Value,
+    pub next_cursor: Option<Cursor>,
     pub total_count: Option<u64>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct Timeline {
+    pub revision: u64,
     pub entries: Vec<Item>,
-    pub anchor: Value,
-    pub newer_cursor: Value,
-    pub older_cursor: Value,
+    pub anchor: Option<Cursor>,
+    pub newer_cursor: Option<Cursor>,
+    pub older_cursor: Option<Cursor>,
     pub total_count: u64,
 }
 
@@ -102,8 +111,8 @@ pub(super) struct Peer {
     pub paired: bool,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct TextPreview {
     pub source: String,
     pub format: String,

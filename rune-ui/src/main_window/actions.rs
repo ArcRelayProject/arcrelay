@@ -443,7 +443,12 @@ impl State {
             return true;
         }
         parts.push(if key == " " { "Space".to_owned() } else { key });
-        self.field(&capture, parts.join("+"));
+        let shortcut = parts.join("+");
+        match capture.as_str() {
+            "clipboard-shortcut" => self.patch(json!({"clipboardShortcut":shortcut})),
+            "screenshot-shortcut" => self.patch(json!({"screenshotShortcut":shortcut})),
+            _ => self.field(&capture, shortcut),
+        }
         self.data.remove("shortcut-capture");
         true
     }
@@ -922,233 +927,441 @@ pub(super) fn view(s: &State, t: Theme) -> El {
         .child(panel)
 }
 
-pub(super) fn notifications(s: &State, t: Theme) -> El {
-    let query = s.field_text("notification-search").to_lowercase();
-    let all = list(s.datum("notifications"));
-    let matches: Vec<_> = all
-        .iter()
-        .filter(|value| {
-            ["title", "body", "source"]
-                .into_iter()
-                .any(|key| str_at(value, key).to_lowercase().contains(&query))
+impl State {
+    fn notification_request(&mut self, action: &'static str, args: Value) {
+        if !self.datum("notification-mutation").is_null() {
+            return;
+        }
+        self.store("notification-mutation", json!(action));
+        let command = match action {
+            "create" => "create_test_notification",
+            "read" => "mark_notification_read",
+            "delete" => "delete_notification",
+            _ => return,
+        };
+        self.call(format!("notification:{action}"), command, args);
+    }
+
+    pub(super) fn notification_reply(&mut self, tag: &str, result: Result<Value, String>) {
+        self.data.remove("notification-mutation");
+        match result {
+            Ok(entries) => {
+                if tag != "notification:read"
+                    || !list(&entries)
+                        .iter()
+                        .any(|notice| notice["id"] == self.selected_notification)
+                {
+                    self.selected_notification = list(&entries).first().map(id).unwrap_or_default();
+                }
+                self.store("notifications", entries);
+                let message = match tag {
+                    "notification:create" => "测试通知已写入 Host 队列",
+                    "notification:delete" => "通知已删除",
+                    _ => "已在 Host 标记为全局已读",
+                };
+                self.feedback(self.tr(message), false);
+            }
+            Err(error) => self.feedback(error, true),
+        }
+    }
+}
+
+fn notice_time(s: &State, entry: &Value, full: bool) -> String {
+    let millis = entry["createdAtMs"].as_i64().unwrap_or(0);
+    let Some(when) = chrono::DateTime::from_timestamp_millis(millis).filter(|_| millis > 0) else {
+        return "—".to_owned();
+    };
+    let when = when.with_timezone(&chrono::Local);
+    let format = if full {
+        if s.tr("时间") == "Time" {
+            "%-m/%-d/%Y, %H:%M:%S"
+        } else {
+            "%Y/%-m/%-d %H:%M:%S"
+        }
+    } else if when.date_naive() == chrono::Local::now().date_naive() {
+        "%H:%M"
+    } else {
+        "%m/%d"
+    };
+    when.format(format).to_string()
+}
+
+fn notice_icon(t: Theme, entry: &Value, large: bool) -> El {
+    let (symbol, color) = match str_at(entry, "kind") {
+        "action_required" => ("Code", t.accent),
+        "task_completed" => ("CheckCircle", rune::Color::srgb(0x22965a)),
+        _ => ("FileText", rune::Color::srgb(0x3478d8)),
+    };
+    let size = if large { 72.0 } else { 42.0 };
+    row()
+        .size(size, size)
+        .center_y()
+        .justify_center()
+        .radius(if large { 14.0 } else { 10.0 })
+        .fill(if symbol == "Code" {
+            t.accent_soft
+        } else {
+            color.alpha(0.09)
         })
-        .collect();
+        .border(1.0, color.alpha(0.18))
+        .child(icon(symbol, if large { 30.0 } else { 23.0 }, color, false))
+}
+
+fn notice_columns(content: El, source: El, status: El, time: El) -> [El; 4] {
+    [
+        col().grow(1.0).min_w(0.0).child(content),
+        col().w_frac(0.218).min_w(0.0).child(source),
+        col().w_frac(0.161).min_w(0.0).child(status),
+        col().w(60.0).min_w(0.0).child(time),
+    ]
+}
+
+pub(super) fn notifications(s: &State, t: Theme) -> El {
+    let query = s.field_text("notification-search").trim().to_lowercase();
+    let all = list(s.datum("notifications"));
+    let matches = all
+        .iter()
+        .filter(|entry| {
+            ["title", "body", "source"].into_iter().any(|key| {
+                let value = str_at(entry, key);
+                value.to_lowercase().contains(&query) || s.tr(value).to_lowercase().contains(&query)
+            })
+        })
+        .collect::<Vec<_>>();
     let selected = all
         .iter()
-        .find(|notification| notification["id"] == s.selected_notification);
-    let mut table = card(t).child(
-        row()
-            .h(43.0)
-            .center_y()
-            .px(14.0)
-            .gap(10.0)
-            .fill(t.sidebar)
-            .child(copy(t, s.tr("通知内容")).grow(2.0))
-            .child(copy(t, s.tr("来源")).grow(1.0))
-            .child(copy(t, s.tr("状态")).grow(1.0))
-            .child(copy(t, s.tr("时间")).w(110.0)),
-    );
-    if matches.is_empty() {
-        table = table.child(empty(
-            t,
-            "Bell",
-            s.tr("暂无通知"),
-            s.tr("Agent 发送的通知会保存在 Host，设备上线后再拉取。"),
-        ));
-    }
-    let delivery = |entry: &Value| {
-        s.tr(match str_at(entry, "deliveryState") {
+        .find(|entry| entry["id"] == s.selected_notification);
+    let busy = s.datum("notification-mutation").is_string();
+    let delivery = |value: &Value| {
+        s.tr(match str_at(value, "deliveryState") {
             "read" => "已读",
-            "waitingForDevice" => "等待设备上线",
+            "waitingForDevice" => "等待上线",
             _ => "未读",
         })
     };
-    for notification in matches.iter().copied() {
-        let key = id(notification);
-        let title = s.tr(str_at(notification, "title"));
-        let bgcolor = if notification["id"] == s.selected_notification {
-            t.accent_soft
-        } else {
-            t.surface
+    let headings = row()
+        .h(48.0)
+        .px(16.0)
+        .center_y()
+        .gap(14.0)
+        .fill(t.table_header)
+        .children(notice_columns(
+            label_text(s.tr("通知内容"), 12.0, 560.0, t.muted),
+            label_text(s.tr("来源"), 12.0, 560.0, t.muted),
+            label_text(s.tr("状态"), 12.0, 560.0, t.muted),
+            label_text(s.tr("时间"), 12.0, 560.0, t.muted),
+        ));
+    let mut records = col().w_full();
+    if matches.is_empty() {
+        records = records.child(
+            empty(
+                t,
+                "Bell",
+                s.tr("暂无通知"),
+                s.tr("Agent 发送的通知会保存在 Host，设备上线后再拉取。"),
+            )
+            .min_h(260.0),
+        );
+    }
+    for notice in &matches {
+        let key = id(notice);
+        let chosen = key == s.selected_notification;
+        let title = s.tr(str_at(notice, "title"));
+        let state_color = match str_at(notice, "deliveryState") {
+            "read" => rune::Color::srgb(0x29965a),
+            "waitingForDevice" => t.muted,
+            _ => rune::Color::srgb(0xdd7a00),
         };
-        table = table.child(line(t)).child(
+        records = records.child(line(t)).child(
             row()
                 .key(format!("notification-{key}"))
-                .h(61.0)
+                .h(81.0)
+                .px(16.0)
+                .gap(14.0)
                 .center_y()
-                .gap(10.0)
-                .px(14.0)
-                .fill(bgcolor)
+                .fill(if chosen { t.selected_row } else { t.surface })
                 .hover(t.hover)
-                .role("button")
                 .label(title.clone())
+                .role("button")
                 .on_press(move |s: &mut State| s.selected_notification.clone_from(&key))
-                .child(
+                .child(el().absolute(0.0, 0.0).w(3.0).h_full().fill(if chosen {
+                    t.accent
+                } else {
+                    rune::Color::TRANSPARENT
+                }))
+                .children(notice_columns(
                     row()
-                        .grow(2.0)
-                        .min_w(95.0)
-                        .gap(8.0)
                         .center_y()
-                        .child(icon(
-                            if notification["kind"] == "action_required" {
-                                "Code"
-                            } else {
-                                "FileText"
-                            },
-                            23.0,
-                            t.accent,
-                            false,
-                        ))
+                        .gap(13.0)
+                        .min_w(0.0)
+                        .child(notice_icon(t, notice, false))
                         .child(
                             col()
                                 .min_w(0.0)
-                                .gap(3.0)
+                                .grow(1.0)
+                                .gap(5.0)
                                 .child(strong(t, title).max_lines(1))
-                                .child(copy(t, str_at(notification, "body")).max_lines(1)),
+                                .child(
+                                    label_text(str_at(notice, "body"), 12.0, 400.0, t.secondary)
+                                        .max_lines(1),
+                                ),
                         ),
-                )
-                .child(
-                    copy(t, str_at(notification, "source"))
-                        .grow(1.0)
+                    label_text(str_at(notice, "source"), 12.0, 400.0, t.muted).max_lines(1),
+                    row()
+                        .center_y()
+                        .gap(8.0)
                         .min_w(0.0)
-                        .max_lines(1),
-                )
-                .child(
-                    copy(t, delivery(notification))
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .max_lines(1),
-                )
-                .child(copy(t, time(notification, "createdAtMs")).w(110.0)),
+                        .child(el().size(7.0, 7.0).radius(4.0).fill(state_color))
+                        .child(label_text(delivery(notice), 12.0, 400.0, state_color).max_lines(1)),
+                    row().justify_end().child(label_text(
+                        notice_time(s, notice, false),
+                        12.0,
+                        400.0,
+                        t.muted,
+                    )),
+                )),
         );
     }
-    let nav = row()
+    let mut title = col().gap(5.0).child(
+        row()
+            .center_y()
+            .gap(9.0)
+            .child(heading(t, s.tr("通知"), if t.short { 25.0 } else { 28.0 }))
+            .child(chip(t, matches.len().to_string())),
+    );
+    if !t.compact {
+        title = title.child(copy(
+            t,
+            s.tr("Agent 写入 Host 的通知会在设备上线后送达，并由 Host 聚合已读状态。"),
+        ));
+    }
+    let toolbar = row()
         .w_full()
         .center_y()
-        .py(17.0)
-        .gap(8.0)
+        .gap(12.0)
+        .py(13.0)
         .child(
             search(s, t, "notification-search", "搜索通知")
                 .grow(1.0)
-                .min_w(0.0),
+                .min_w(0.0)
+                .h(42.0),
         )
-        .child(button_icon(
-            t,
-            s.tr("发送测试通知"),
-            Button::Secondary,
-            "Bell",
-            |s| {
-                s.call(
-                    "refresh-notifications",
-                    "create_test_notification",
-                    Value::Null,
-                )
-            },
-        ));
+        .child(
+            button_icon(
+                t,
+                s.tr("发送测试通知"),
+                Button::Secondary,
+                "Bell",
+                |s| s.notification_request("create", Value::Null),
+            )
+            .h(42.0)
+            .disabled(busy),
+        );
     let main = col()
         .grow(1.0)
         .min_w(0.0)
+        .min_h(0.0)
         .px(t.page_padding)
-        .pt(23.0)
-        .child(
-            row()
-                .center_y()
-                .gap(9.0)
-                .child(heading(t, s.tr("通知"), 28.0))
-                .child(chip(t, matches.len().to_string())),
-        )
-        .child(copy(
-            t,
-            s.tr("Agent 写入 Host 的通知会在设备上线后送达，并由 Host 聚合已读状态。"),
-        ))
-        .child(nav)
+        .pt(if t.short { 15.0 } else { 23.0 })
+        .child(title)
+        .child(toolbar)
         .child(line(t))
-        .child(scroller(col().w_full().pt(16.0).child(table)).grow(1.0));
+        .child(
+            col().pt(13.0).pb(28.0).min_h(0.0).grow(1.0).child(
+                card(t)
+                    .clip_rounded(14.0)
+                    .box_shadow(panel_shadow(t))
+                    .min_h(0.0)
+                    .grow(1.0)
+                    .child(headings)
+                    .child(scroller(records).grow(1.0)),
+            ),
+        );
     let panel = if let Some(entry) = selected {
-        let notification_id = id(entry);
-        let key = notification_id.clone();
-        let body = col()
+        let key = id(entry);
+        let read_key = key.clone();
+        let mark_read =
+            move |s: &mut State| s.notification_request("read", json!({"notificationId":read_key}));
+        let read = entry["deliveryState"] == "read";
+        let facts = [
+            (s.tr("来源"), str_at(entry, "source").to_owned()),
+            (s.tr("状态"), delivery(entry)),
+            (s.tr("时间"), notice_time(s, entry, true)),
+            (s.tr("目标"), s.tr("所有已配对设备")),
+        ];
+        let mut information = col().gap(10.0).child(strong(t, s.tr("基本信息")));
+        let mut details = col().pt(4.0).gap(11.0);
+        for (label, value) in facts.into_iter().chain(
+            entry["readByDeviceName"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .map(|name| (s.tr("阅读设备"), name.to_owned())),
+        ) {
+            details = details.child(
+                row()
+                    .gap(6.0)
+                    .justify_between()
+                    .child(label_text(label, 13.0, 400.0, t.muted))
+                    .child(
+                        label_text(value, 13.0, 400.0, t.secondary)
+                            .min_w(0.0)
+                            .max_lines(1),
+                    ),
+            );
+        }
+        information = information.child(details);
+        let content_panel = |title: &str, text: &str| {
+            card(t)
+                .fill(t.sunken)
+                .border(0.0, t.border)
+                .padding(16.0)
+                .gap(11.0)
+                .box_shadow(panel_shadow(t))
+                .child(strong(t, s.tr(title)))
+                .child(
+                    label_text(s.tr(text), 13.0, 400.0, t.secondary)
+                        .wrap()
+                        .selectable(true),
+                )
+        };
+        let content = col()
+            .w_full()
             .gap(12.0)
             .child(
                 card(t)
-                    .padding(12.0)
-                    .gap(10.0)
-                    .child(icon("Bell", 30.0, t.accent, false))
-                    .child(if entry["deliveryState"] == "read" {
-                        copy(t, s.tr("已在 Host 确认阅读"))
+                    .border(1.0, t.strong_border)
+                    .box_shadow(panel_shadow(t))
+                    .px(14.0)
+                    .pt(14.0)
+                    .pb(14.0)
+                    .gap(16.0)
+                    .items_center()
+                    .child(notice_icon(t, entry, true))
+                    .child(if read {
+                        row()
+                            .h(42.0)
+                            .center_y()
+                            .gap(7.0)
+                            .child(icon("CheckCircle", 17.0, t.success, false))
+                            .child(label_text(
+                                s.tr("已在 Host 确认阅读"),
+                                12.0,
+                                620.0,
+                                t.success,
+                            ))
                     } else {
                         button_icon(
                             t,
                             s.tr("标记已读"),
-                            Button::Secondary,
+                            Button::Outline,
                             "CheckCircle",
-                            move |s| {
-                                s.call(
-                                    "refresh-notifications",
-                                    "mark_notification_read",
-                                    json!({"notificationId":key}),
-                                )
-                            },
+                            mark_read.clone(),
                         )
+                        .w_full()
+                        .h(42.0)
+                        .disabled(busy)
                     }),
             )
-            .child(section(
-                t,
-                s.tr("基本信息"),
+            .child(
                 card(t)
-                    .child(item_row(
-                        t,
-                        s.tr("来源"),
-                        "",
-                        copy(t, str_at(entry, "source")),
-                    ))
-                    .child(item_row(t, s.tr("状态"), "", copy(t, delivery(entry))))
-                    .child(item_row(
-                        t,
-                        s.tr("时间"),
-                        "",
-                        copy(t, time(entry, "createdAtMs")),
-                    )),
+                    .fill(t.sunken)
+                    .border(0.0, t.border)
+                    .padding(16.0)
+                    .box_shadow(panel_shadow(t))
+                    .child(information),
+            )
+            .child(content_panel(
+                "通知内容",
+                entry["body"]
+                    .as_str()
+                    .filter(|body| !body.is_empty())
+                    .unwrap_or("无附加内容"),
             ))
-            .child(section(
-                t,
-                s.tr("通知内容"),
-                card(t)
-                    .padding(12.0)
-                    .child(copy(t, str_at(entry, "body")).selectable(true)),
+            .child(content_panel(
+                "说明",
+                "任一已配对设备阅读后，Host 会记录全局已读，其他设备不再重新拉取。",
             ));
-        detail(
-            t,
-            s.tr(str_at(entry, "title")),
-            s.tr("取消选择"),
-            body,
-            row()
-                .padding(12.0)
-                .child(button(t, s.tr("删除通知"), Button::Danger, move |s| {
-                    let id = notification_id.clone();
+        let title = s.tr(str_at(entry, "title"));
+        let mut footer = row().px(12.0).py(11.0).gap(10.0).fill(t.surface);
+        if !read {
+            footer = footer.child(
+                button_icon(
+                    t,
+                    s.tr("标记已读"),
+                    Button::Secondary,
+                    "CheckCircle",
+                    mark_read,
+                )
+                .grow(1.0)
+                .h(42.0)
+                .disabled(busy),
+            );
+        }
+        footer = footer.child(
+            button_icon(t, s.tr("删除"), Button::Danger, "Trash", {
+                let title = title.clone();
+                move |s| {
+                    let key = key.clone();
                     s.ask(
                         s.tr("删除通知？"),
-                        s.tr("此操作无法撤销。"),
-                        move |s| {
-                            s.call(
-                                "refresh-notifications",
-                                "delete_notification",
-                                json!({"notificationId":id}),
-                            )
-                        },
+                        s.tr("“{name}”将被永久删除，此操作无法撤销。")
+                            .replace("{name}", &title),
+                        move |s| s.notification_request("delete", json!({"notificationId":key})),
                     );
-                })),
-            |s| s.selected_notification.clear(),
-        )
+                }
+            })
+            .h(42.0)
+            .grow(1.0)
+            .disabled(busy),
+        );
+        col()
+            .w(t.detail_width)
+            .h_full()
+            .min_h(0.0)
+            .fill(t.sunken)
+            .child(
+                row()
+                    .w_full()
+                    .h(if t.short { 58.0 } else { 64.0 })
+                    .px(20.0)
+                    .gap(6.0)
+                    .center_y()
+                    .fill(t.surface)
+                    .child(
+                        label_text(title, 15.0, 640.0, t.text)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .max_lines(1),
+                    )
+                    .child(
+                        icon_button(t, s.tr("取消选择"), "X", |s| {
+                            s.selected_notification.clear()
+                        })
+                        .size(31.0, 31.0)
+                        .px(0.0),
+                    ),
+            )
+            .child(line(t))
+            .child(scroller(col().w_full().padding(12.0).child(content)).grow(1.0))
+            .child(line(t))
+            .child(footer)
     } else {
         col()
             .w(t.detail_width)
             .h_full()
             .justify_center()
             .fill(t.sunken)
-            .child(empty(t, "Bell", s.tr("选择一条通知"), ""))
+            .child(empty(
+                t,
+                "Bell",
+                s.tr("选择一条通知"),
+                s.tr("查看来源、内容和 Host 已读状态。"),
+            ))
     };
     row()
+        .w_full()
+        .min_w(0.0)
+        .min_h(0.0)
         .child(main)
         .child(el().w(1.0).h_full().fill(t.border))
         .child(panel)

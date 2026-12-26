@@ -9,6 +9,7 @@ test.use({ deviceScaleFactor: 2 });
 
 for (const theme of ["light", "dark"]) {
   test(`Rune reference surfaces in ${theme} mode`, async ({ page }) => {
+    test.setTimeout(100_000);
     const output = directory!;
     await mkdir(output, { recursive: true });
     const query = `visual=1&lang=zhCn&theme=${theme}`;
@@ -49,12 +50,106 @@ for (const theme of ["light", "dark"]) {
       ["clipboard", "", "截图工具"],
       ["actions", "page=actions", "启动开发环境"],
       ["settings", "page=settings&settingsTab=connection", "我的 iPhone"],
+      ["automations-history", "page=automations&automationScenario=dashboard", ""],
+      ["automations-dashboard", "page=automations&automationScenario=dashboard", ""],
+      ...["notifications", "transfer", "printers", "files", "privacy", "input", "automations"].map(
+        (name) => [name, "page=" + name, ""],
+      ),
+      ...["general", "files", "clipboard", "screenshot", "notifications", "agent"].map((tab) => [
+        "settings-" + tab,
+        "page=settings&settingsTab=" + tab,
+        "",
+      ]),
     ]) {
       if (url) {
         await page.setViewportSize({ width: 1180, height: 760 });
         await page.goto(`/?${query}&${url}`);
       }
-      await expect(page.getByText(visible, { exact: true }).first()).toBeVisible();
+      if (scene === "settings-files") {
+        await page.getByRole("button", { name: "文件共享", exact: true }).click();
+        await expect(page.getByText("设计交付", { exact: true })).toBeVisible();
+        await expect(page.getByText("公共素材", { exact: true })).toBeVisible();
+      }
+      if (scene.startsWith("automations")) {
+        // The desktop app never renders the browser mock data notice.
+        await page.addStyleTag({ content: ".au-preview-notice { display: none !important; }" });
+        if (scene === "automations-history") {
+          await page.getByRole("button", { name: /^活动记录/ }).click();
+          await expect(page.getByRole("heading", { name: "活动记录", exact: true })).toBeVisible();
+        }
+      }
+      if (visible) await expect(page.getByText(visible, { exact: true }).first()).toBeVisible();
+      if (url) {
+        await expect(page.locator("html")).toHaveAttribute("data-visual-ready", "true");
+        await expect(page.locator("main.loading-state")).toHaveCount(0);
+        const responses = await page.evaluate(async (scene) => {
+          const file = "/src/bridge.mock.ts";
+          const { bridge } = await import(file);
+          const common = ["get_bootstrap_state", "get_app_settings", "get_runtime_modules"];
+          const reads: Record<string, string[]> = {
+            notifications: ["list_notifications"],
+            transfer: ["get_transfer_state"],
+            printers: [
+              "get_printer_sharing_state",
+              "get_print_job_activity",
+              "refresh_printer_sharing_state",
+            ],
+            files: ["get_remote_file_state", "list_remote_file_transfers", "list_system_folders"],
+            input: ["get_input_runtime_snapshot"],
+            automations: [
+              "list_automations",
+              "list_automation_activities",
+              "automation_capabilities",
+            ],
+            settings: ["get_log_status"],
+            "settings-general": ["get_app_update_status", "get_log_status"],
+            "settings-files": [
+              "get_local_file_shares",
+              "get_web_gateway_status",
+              "list_system_folders",
+            ],
+            "settings-clipboard": [
+              "get_clipboard_sensitive_settings",
+              "get_clipboard_retention_days",
+            ],
+            "settings-notifications": ["get_sound_mute_until", "list_automations"],
+            "settings-agent": ["list_mcp_clients", "list_mcp_configuration_changes"],
+          };
+          const calls: Record<string, unknown> = {};
+          for (const command of [
+            ...common,
+            ...(reads[scene.startsWith("automations-") ? "automations" : scene] ?? []),
+          ]) {
+            const method = command.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
+            calls[command] = await bridge[method]();
+          }
+          if (scene.startsWith("automations"))
+            calls.check_automations = await bridge.checkAutomations(
+              calls.list_automations,
+              calls.automation_capabilities,
+            );
+          if (scene === "files") {
+            const { devices } = await bridge.getRemoteFileState();
+            const shares = await bridge.listRemoteFileShares(devices[0].id);
+            calls.list_remote_file_shares = shares;
+            calls.sampleFolder = "设计资料";
+            const pages: Record<string, unknown> = {};
+            for (const path of ["", "设计资料"]) {
+              pages[path] = await bridge.listRemoteDirectory(devices[0].id, shares[0].id, path);
+            }
+            calls.list_remote_directory = pages;
+          }
+          if (scene === "actions") {
+            const state = await bridge.getBootstrapState();
+            calls.get_action_output = await bridge.getActionOutput(state.actions[0].id);
+          }
+          return calls;
+        }, scene);
+        await writeFile(
+          join(output, scene + "-" + theme + "-fixture.json"),
+          JSON.stringify(responses),
+        );
+      }
       await page.evaluate(async () => {
         await document.fonts.ready;
         await Promise.all(Array.from(document.images, (img) => img.decode().catch(() => {})));
@@ -66,6 +161,38 @@ for (const theme of ["light", "dark"]) {
         animations: "disabled",
         caret: "hide",
       });
+      if (scene === "clipboard") {
+        for (const id of [102, 103]) {
+          await page
+            .locator(`[data-clipboard-id="${id}"] .clipboard-row`)
+            .click({ modifiers: ["ControlOrMeta"] });
+        }
+        await expect(page.locator(".clipboard-row.multi-selected")).toHaveCount(2);
+        await expect(page.getByRole("toolbar", { name: "多选操作" })).toBeVisible();
+        await page.mouse.move(0, 0);
+        await surface.screenshot({
+          path: join(output, `clipboard-selection-${theme}-svelte.png`),
+          animations: "disabled",
+          caret: "hide",
+        });
+      }
+      if (scene === "settings-files" && theme === "light") {
+        for (const [key, label, title] of [
+          ["gateway", "管理", "浏览器访问设置"],
+          ["access", "管理访问", "管理“设计交付”访问"],
+        ]) {
+          await page.getByRole("button", { name: label, exact: true }).first().click();
+          const dialog = page.getByRole("dialog");
+          await expect(dialog.getByText(title, { exact: true })).toBeVisible();
+          await page.screenshot({
+            path: join(output, "sharing-" + key + "-svelte.png"),
+            animations: "disabled",
+            caret: "hide",
+          });
+          await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+          await expect(dialog).toHaveCount(0);
+        }
+      }
     }
   });
 }

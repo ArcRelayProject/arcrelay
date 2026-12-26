@@ -8,6 +8,7 @@ The host keeps Tauri for single-instance handling, system integrations, notifica
 
 - `src/native_ui.rs` tracks window identities and visibility. The host and its child exchange length-prefixed messages on inherited pipes. Reserve the child's standard output for the protocol. Closing the host ends the UI event loop. Unexpected loss of the UI pipe also terminates the host.
 - `src/native_commands.txt` lists the allowed command paths. `build.rs` generates dispatch from the Rust signatures. Keep command authorization and clipboard access checks in the host. Add a test when changing a command's argument names or result shape.
+- Keep Rune’s `layer-effects` feature enabled for the picker’s multi-selection toolbar and modal backdrops. Headless capture exercises the rendering pass that registers these effects.
 - `rune-ui/src/runtime.rs` owns window creation, focus, event delivery and redraws. The `clipboard`, `main_window` and `auxiliary` modules own view state.
 - `rune-ui/src/preview.rs` lays out sanitized clipboard HTML with Blitz and paints it to a bounded CPU pixel buffer. Selection uses the document layout. Previews have no JavaScript runtime or network provider. External resources and browser-specific styling may look different from their source.
 - `rune-ui/src/promises.rs` requests remote files on drop and delivers them from local staging. The UI protocol carries paths, not file contents.
@@ -31,12 +32,22 @@ ARCRELAY_RUNE_AUX_SCREENSHOTS=/tmp/arcrelay-aux \
 cargo test --locked -p arcrelay-rune-ui --features headless --lib capture_
 ```
 
-To compare the picker, actions and device settings against Svelte, run the following from the desktop repository with Playwright Chromium installed. Run the native capture command above again using the same directory. The picker test reads the browser mock's entries, labels, thumbnails and HTML, and preserves relative timestamps. Each reference ends in `-svelte.png` and the native capture has the same stem without that suffix. Use a clean directory for independent mock captures.
+For matched screenshots, first run the browser fixtures from the desktop repository with Playwright Chromium installed. These use mock data and never read the system clipboard. Keep the same output paths for the native pass. The separate sharing dialog tests require the settings fixture produced in the first step.
 
 ```sh
-ARCRELAY_RUNE_SCREENSHOTS=/tmp/arcrelay-scenes \
+export ARCRELAY_RUNE_SCREENSHOTS=/tmp/arcrelay-scenes
+export ARCRELAY_AUX_REFERENCE_DIR=/tmp/arcrelay-aux-reference
 npx playwright test --config playwright.visual.config.ts rune-reference.spec.ts
+ARCRELAY_SHARING_REFERENCE_DIR="$ARCRELAY_RUNE_SCREENSHOTS" \
+ARCRELAY_RUNE_AUX_SCREENSHOTS=/tmp/arcrelay-aux \
+cargo test --locked -p arcrelay-rune-ui --features headless --lib capture_
+ARCRELAY_AUX_VITE_ORIGIN=http://127.0.0.1:1431 \
+npx playwright test --config playwright.visual.config.ts rune-aux-reference.spec.ts
 ```
+
+The main pass covers the picker, its multi-selection toolbar, actions, notifications, empty and populated automation lists, activity history, privacy, transfers, files, printers, shared input and seven settings tabs in light and dark themes. The native capture replays the recorded command responses. Each browser reference ends in `-svelte.png` and the native capture has the same stem without that suffix. The picker retains relative timestamps and thumbnails. The browser-only automation notice is excluded. To narrow a native rerun, set `ARCRELAY_CAPTURE_FILTER` to comma-separated scene prefixes such as `automations,settings`.
+
+The two sharing dialogs use `-svelte.png` and `-rune.png` suffixes. Text and image editors, both permission screens and two tray transfer states use the same manifest under `ARCRELAY_AUX_REFERENCE_DIR`, with sibling `rune` and `svelte` directories. These eight comparisons use the light theme. Keep screenshots out of source control. Use a fresh directory for independent mock captures.
 
 The opt-in window test requires an interactive desktop. It opens real windows, answers commands with synthetic data and measures through the first drawn frame. The first interval includes process initialization. Later intervals measure a warm UI. Neither timing includes the real clipboard database or global shortcut path.
 

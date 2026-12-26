@@ -1,5 +1,7 @@
 mod collection_view;
 mod collections;
+#[cfg(all(test, feature = "headless"))]
+mod contract_tests;
 mod icons;
 mod model;
 mod view;
@@ -8,8 +10,8 @@ pub use view::view;
 
 use crate::{Host, Preview as Rendered};
 use model::{
-    Action, Application, Drag, Filter, Item, Kind, Label, LabelDialog, Menu, MenuEntry, MenuPage,
-    Ocr, Page, Peer, Preview, RowPreview, Shortcut, Timeline,
+    Action, Application, Cursor, Drag, Filter, Item, Kind, Label, LabelDialog, Menu, MenuEntry,
+    MenuPage, Ocr, Page, Peer, Preview, RowPreview, Shortcut, Timeline,
 };
 use rune::{Key, KeyEvent, Tx};
 use serde::de::DeserializeOwned;
@@ -25,17 +27,17 @@ const SEARCH_DEBOUNCE: Duration = Duration::from_millis(125);
 
 #[derive(Debug)]
 enum Request {
-    History { generation: u64, append: bool },
+    History(u64, Option<Cursor>),
     Application,
     Pins(u64, String),
     MenuPins(u64, String),
     MenuSync(bool),
     Settings,
-    Labels,
+    Labels(u64),
     Pinned,
     SetPinned(bool),
     Peers,
-    Timeline(u64, TimelineRequest),
+    Timeline(u64, TimelineRequest, Option<(u64, f32)>),
     Row(u64, i64, Kind),
     Origins(u64),
     Preview(u64, Kind),
@@ -83,8 +85,9 @@ struct SearchSnapshot {
     filter: Filter,
     label: Option<String>,
     items: Vec<Item>,
-    cursor: Value,
+    cursor: Option<Cursor>,
     total: Option<u64>,
+    revision: u64,
     selected: Option<u64>,
     multi: Vec<u64>,
     scroll: f32,
@@ -94,11 +97,20 @@ struct SearchSnapshot {
 #[derive(Debug)]
 struct Nearby {
     snapshot: SearchSnapshot,
-    anchor: Value,
-    newer: Value,
-    older: Value,
+    anchor: Cursor,
+    newer: Option<Cursor>,
+    older: Option<Cursor>,
     sort: String,
     updated: bool,
+}
+
+#[derive(Default)]
+struct HistoryRefresh {
+    entries: Vec<Item>,
+    ids: HashSet<u64>,
+    cursors: HashSet<Cursor>,
+    total: Option<u64>,
+    limit: usize,
 }
 
 #[derive(Default)]
@@ -117,16 +129,18 @@ pub struct State {
     app_pin_ids: HashSet<u64>,
     menu_pin_ids: HashSet<u64>,
     origins: HashMap<u64, u64>,
-    cursor: Value,
+    cursor: Option<Cursor>,
     total: Option<u64>,
+    history_revision: u64,
     loading: bool,
     refresh_dirty: bool,
-    refresh_limit: usize,
-    preserve_anchor: Option<(u64, f32)>,
+    history_refresh: Option<HistoryRefresh>,
+    pending_move: Option<(u64, i32)>,
     interaction_until: Option<Instant>,
     last_target_query: Option<Instant>,
     target: Option<Application>,
     peers: Vec<Peer>,
+    peers_revision: u64,
     selected: Option<u64>,
     multi: Vec<u64>,
     keyboard_search: bool,
@@ -143,12 +157,15 @@ pub struct State {
     row_assets: HashMap<u64, RowPreview>,
     preview: Option<Preview>,
     preview_pixels: Option<Rendered>,
+    html_epoch: u64,
     rendered_rows: HashMap<u64, Rendered>,
     rendering_rows: HashSet<u64>,
     editing_html: Option<u64>,
     pending_delete: bool,
     labeling: Option<LabelDialog>,
     labels: Vec<Label>,
+    labels_revision: u64,
+    labels_dirty: bool,
     label_menu: bool,
     label_menu_pinned: bool,
     label_menu_close: Option<Instant>,
@@ -217,7 +234,7 @@ impl State {
             self.scale = scale as f32;
         }
         self.request(Request::Settings, "get_app_settings", json!({}));
-        self.request(Request::Labels, "clipboard_labels", json!({}));
+        self.query_labels();
         self.request(Request::Pinned, "get_clipboard_window_pinned", json!({}));
         self.request(Request::Peers, "get_transfer_state", json!({}));
         self.query_target();
@@ -257,9 +274,12 @@ impl State {
         self.menu_pin_ids.clear();
         self.origins.clear();
         self.target = None;
-        self.cursor = Value::Null;
+        self.cursor = None;
         self.total = None;
+        self.history_revision = 0;
         self.loading = false;
+        self.history_refresh = None;
+        self.pending_move = None;
         self.selected = None;
         self.multi.clear();
         self.nearby = None;
@@ -276,6 +296,9 @@ impl State {
         self.label_menu_pinned = false;
         self.label_menu_close = None;
         self.label_search.clear();
+        self.labels.clear();
+        self.labels_dirty = false;
+        self.labels_revision = self.labels_revision.wrapping_add(1);
         self.error.clear();
         self.paste_error.clear();
         self.drag_error.clear();
@@ -300,6 +323,8 @@ impl State {
             "clipboard-window-hidden" => self.hidden(),
             "close-requested" => self.host.hide(),
             "clipboard-changed" => {
+                self.labels_dirty |= self.visible
+                    && (self.label.is_some() || self.label_menu || self.labeling.is_some());
                 if self.filter == Filter::Collections {
                     self.refresh_collections();
                 } else {
@@ -361,7 +386,7 @@ impl State {
                 self.keyboard_search = false;
                 self.close_menu();
             }
-            "transfer-state-changed" => self.peers = parsed(payload["peers"].clone()),
+            "transfer-state" => self.transfer_state(payload),
             "tick" if self.visible => self.tick(),
             _ => {}
         }
@@ -414,7 +439,10 @@ impl State {
             self.label_menu = false;
             self.label_menu_close = None;
         }
-        if self.refresh_dirty && !self.loading && !self.interacting() {
+        if self.labels_dirty {
+            self.query_labels();
+        }
+        if self.refresh_dirty && self.search_due.is_none() && !self.loading && !self.interacting() {
             self.refresh_dirty = false;
             if self.filter == Filter::Collections {
                 self.refresh_collections();
@@ -528,7 +556,7 @@ impl State {
     }
 
     fn load(&mut self, append: bool, preserve: bool) {
-        if !self.visible || self.filter == Filter::Collections {
+        if !self.visible || self.filter == Filter::Collections || self.search_due.is_some() {
             return;
         }
         if self.drag_busy() || self.collection.capture.is_some() {
@@ -541,47 +569,48 @@ impl State {
             }
             return;
         }
-        if append && (self.loading || self.cursor.is_null()) {
+        if append && (self.loading || self.cursor.is_none()) {
             return;
         }
         if !append {
             self.generation = self.generation.wrapping_add(1);
-            self.refresh_limit = if preserve {
-                self.items.len().max(PAGE)
-            } else {
-                PAGE
-            };
-            self.preserve_anchor = (preserve && self.scroll > 0.0)
-                .then(|| self.visible_anchor())
-                .flatten();
+            self.pending_move = None;
+            self.history_refresh = preserve.then(|| HistoryRefresh {
+                limit: self.items.len(),
+                ..HistoryRefresh::default()
+            });
             if !preserve {
                 self.queue_scroll(ScrollRequest::Offset(0.0));
                 self.selected = None;
                 self.multi.clear();
                 self.app_pins.clear();
+                self.app_pin_ids.clear();
+                self.items.clear();
+                self.cursor = None;
+                self.total = None;
+                self.error.clear();
             }
         }
         self.loading = true;
-        let cursor = if append {
-            self.cursor.clone()
-        } else {
-            Value::Null
-        };
-        self.request_history(cursor, append);
+        self.request_history(if append { self.cursor } else { None });
         if !append {
             self.query_pins();
         }
     }
 
-    fn request_history(&mut self, cursor: Value, append: bool) {
-        self.request(Request::History { generation: self.generation, append }, "clipboard_history", json!({
+    fn request_history(&mut self, cursor: Option<Cursor>) {
+        self.request(Request::History(self.generation, cursor), "clipboard_history", json!({
             "search": self.search, "kind": self.filter.kind(), "favoriteOnly": self.filter == Filter::Favorites,
             "labelIds": self.label.iter().collect::<Vec<_>>(), "cursor": cursor, "limit": PAGE
         }));
     }
 
     fn query_pins(&mut self) {
-        if let Some(target) = self.target.clone() {
+        if self.search_due.is_none()
+            && self.filter == Filter::All
+            && self.nearby.is_none()
+            && let Some(target) = self.target.clone()
+        {
             self.request(Request::Pins(self.generation, target.id.clone()), "clipboard_app_pins", json!({
                 "appId": target.id, "search": self.search, "labelIds": self.label.iter().collect::<Vec<_>>()
             }));
@@ -604,27 +633,55 @@ impl State {
         }
     }
 
-    fn history_loaded(&mut self, page: Page, append: bool) {
+    fn history_loaded(&mut self, mut page: Page, requested: Option<Cursor>) {
+        if page.next_cursor == requested || page.entries.is_empty() {
+            page.next_cursor = None;
+        }
+        let preserve = self.history_refresh.is_some();
+        if let Some(mut refresh) = self.history_refresh.take() {
+            refresh.total = page.total_count.or(refresh.total);
+            refresh.entries.extend(
+                page.entries
+                    .drain(..)
+                    .filter(|item| refresh.ids.insert(item.id)),
+            );
+            page.next_cursor = page
+                .next_cursor
+                .filter(|cursor| refresh.cursors.insert(*cursor));
+            if refresh.entries.len() < refresh.limit
+                && let Some(next) = page.next_cursor
+            {
+                self.history_refresh = Some(refresh);
+                self.request_history(Some(next));
+                return;
+            }
+            page.entries = refresh.entries;
+            page.total_count = refresh.total;
+        }
+        self.loading = false;
+        if self.drag_busy()
+            || self.menu.is_some()
+            || self.collection.capture.is_some()
+            || (preserve && self.interacting())
+        {
+            self.refresh_dirty = true;
+            self.pending_move = None;
+            return;
+        }
+        let anchor = preserve.then(|| self.visible_anchor()).flatten();
         self.cursor = page.next_cursor;
         self.total = page.total_count.or(self.total);
-        if !append {
+        self.history_revision = page.revision;
+        if preserve || requested.is_none() {
             self.items.clear();
         }
         let mut seen: HashSet<_> = self.items.iter().map(|item| item.id).collect();
         self.items
             .extend(page.entries.into_iter().filter(|item| seen.insert(item.id)));
-        if self.items.len() < self.refresh_limit && !self.cursor.is_null() {
-            self.request_history(self.cursor.clone(), true);
-            return;
-        }
-        self.loading = false;
         self.error.clear();
-        if let Some((id, offset)) = self.preserve_anchor.take()
-            && let Some(top) = self.row_start(id)
-        {
-            self.queue_scroll(ScrollRequest::Offset(top - offset));
-        }
+        self.restore_anchor(anchor);
         self.reconcile_selection();
+        self.complete_pending_move();
         self.refresh_origins();
         self.prefetch();
         if cfg!(target_os = "windows") && self.navigation_generation == 0 {
@@ -632,6 +689,56 @@ impl State {
                 Request::Navigation,
                 "set_clipboard_navigation_ready",
                 json!({ "ready": true }),
+            );
+        }
+    }
+
+    fn history_failed(&mut self, error: String) {
+        self.loading = false;
+        self.history_refresh = None;
+        self.pending_snapshot = None;
+        self.pending_move = None;
+        if self.items.is_empty() {
+            self.error = error;
+        } else {
+            self.notice = error;
+            self.notice_until = Some(Instant::now() + Duration::from_secs(4));
+        }
+    }
+
+    fn transfer_state(&mut self, value: Value) {
+        let revision = value["revision"].as_u64().unwrap_or_default();
+        if revision >= self.peers_revision
+            && let Ok(peers) = serde_json::from_value(value["peers"].clone())
+        {
+            self.peers_revision = revision;
+            self.peers = peers;
+        }
+    }
+
+    fn query_labels(&mut self) {
+        self.labels_dirty = false;
+        self.labels_revision = self.labels_revision.wrapping_add(1);
+        self.request(
+            Request::Labels(self.labels_revision),
+            "clipboard_labels",
+            json!({}),
+        );
+    }
+
+    fn labels_loaded(&mut self, labels: Vec<Label>) {
+        let contains = |id: &str| labels.iter().any(|label| label.id == id);
+        if let Some(dialog) = &mut self.labeling {
+            dialog.selected.retain(|id| contains(id));
+        }
+        let missing = self.label.as_deref().is_some_and(|id| !contains(id));
+        self.labels = labels;
+        if missing {
+            self.filter_label(None);
+        } else {
+            self.active_label = self.active_label.min(
+                (self.matching_labels().len() + usize::from(self.label_search.trim().is_empty()))
+                    .saturating_sub(1),
             );
         }
     }
@@ -669,19 +776,27 @@ impl State {
         if query == self.search {
             return;
         }
-        self.nearby = None;
+        self.abandon_navigation();
         self.clear_selection();
         self.search = query;
-        self.generation = self.generation.wrapping_add(1);
-        self.loading = false;
         self.search_due = Some(Instant::now() + SEARCH_DEBOUNCE);
+    }
+
+    fn abandon_navigation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.nearby = None;
+        self.timeline_target = None;
+        self.pending_snapshot = None;
+        self.pending_move = None;
+        self.history_refresh = None;
+        self.loading = false;
     }
 
     fn set_filter(&mut self, filter: Filter) {
         if self.filter == filter {
             return;
         }
-        self.nearby = None;
+        self.abandon_navigation();
         self.search_due = None;
         self.filter = filter;
         self.app_pins.clear();
@@ -700,7 +815,8 @@ impl State {
     }
 
     fn filter_label(&mut self, label: Option<String>) {
-        self.nearby = None;
+        self.abandon_navigation();
+        self.search_due = None;
         self.label = label;
         self.label_menu = false;
         self.label_menu_pinned = false;
@@ -717,6 +833,7 @@ impl State {
             return;
         }
         self.defer_refresh();
+        self.pending_move = None;
         self.search_focus(false);
         if cfg!(target_os = "windows")
             && self.navigation_generation == 0
@@ -748,6 +865,21 @@ impl State {
         self.selected = first
             .or(self.selected)
             .or_else(|| self.rows().first().map(|item| item.id));
+    }
+
+    #[cfg(all(test, feature = "headless"))]
+    pub(crate) fn capture_multi_selection(&mut self) {
+        let ids = self
+            .rows()
+            .into_iter()
+            .skip(1)
+            .take(2)
+            .map(|v| v.id)
+            .collect::<Vec<_>>();
+        for id in ids {
+            self.select(id, true);
+        }
+        assert!(!self.multi.is_empty());
     }
 
     fn select_all(&mut self) {
@@ -843,8 +975,24 @@ impl State {
             .and_then(|selected| rows.iter().position(|item| item.id == selected));
         let index = current.map_or(0, |i| (i as i32 + delta).max(0) as usize);
         let id = rows.get(index).or_else(|| rows.last()).map(|row| row.id);
+        let at_end = current.is_some_and(|current| {
+            (delta > 0 && current + 1 == rows.len()) || (delta < 0 && current == 0)
+        });
+        let more = self
+            .nearby
+            .as_ref()
+            .map_or(delta > 0 && self.cursor.is_some(), |nearby| {
+                if delta > 0 {
+                    nearby.older.is_some()
+                } else {
+                    nearby.newer.is_some()
+                }
+            });
         let near_bottom = rows.len().saturating_sub(index) <= 4;
         let near_top = index <= 3;
+        self.pending_move = id
+            .filter(|_| at_end && more && self.search_due.is_none())
+            .map(|id| (id, delta));
         if let Some(id) = id {
             self.multi.clear();
             self.selected = Some(id);
@@ -856,6 +1004,26 @@ impl State {
         }
         if near_top && delta < 0 && self.nearby.is_some() {
             self.load_timeline(TimelineRequest::Newer, None);
+        }
+    }
+
+    fn complete_pending_move(&mut self) {
+        let Some((id, delta)) = self.pending_move.take() else {
+            return;
+        };
+        if self.selected != Some(id) {
+            return;
+        }
+        let rows = self.rows();
+        let next = rows
+            .iter()
+            .position(|item| item.id == id)
+            .and_then(|index| index.checked_add_signed(delta as isize))
+            .and_then(|index| rows.get(index))
+            .map(|item| item.id);
+        if let Some(next) = next {
+            self.selected = Some(next);
+            self.queue_scroll(ScrollRequest::Reveal(next));
         }
     }
 
@@ -1052,6 +1220,14 @@ impl State {
         None
     }
 
+    fn restore_anchor(&mut self, anchor: Option<(u64, f32)>) {
+        if let Some((id, offset)) = anchor
+            && let Some(top) = self.row_start(id)
+        {
+            self.queue_scroll(ScrollRequest::Offset((top - offset).max(0.0)));
+        }
+    }
+
     fn load_older(&mut self) {
         if self.nearby.is_some() {
             self.load_timeline(TimelineRequest::Older, None);
@@ -1066,8 +1242,9 @@ impl State {
             filter: self.filter,
             label: self.label.clone(),
             items: self.items.clone(),
-            cursor: self.cursor.clone(),
+            cursor: self.cursor,
             total: self.total,
+            revision: self.history_revision,
             selected: self.selected,
             multi: self.multi.clone(),
             scroll: self.scroll,
@@ -1076,9 +1253,10 @@ impl State {
     }
 
     fn load_timeline(&mut self, mode: TimelineRequest, target: Option<u64>) {
-        if self.drag_busy() {
+        if self.drag_busy() || self.search_due.is_some() {
             return;
         }
+        let anchor = self.visible_anchor();
         let (sort, position) = match mode {
             TimelineRequest::Around => {
                 let Some(id) = target else {
@@ -1098,12 +1276,12 @@ impl State {
                 }
                 let position = match mode {
                     TimelineRequest::Refresh => {
-                        json!({"type": "around", "id": nearby.anchor["id"]})
+                        json!({"type": "around", "id": anchor.map_or(nearby.anchor.id, |(id, _)| id)})
                     }
-                    TimelineRequest::Older if !nearby.older.is_null() => {
+                    TimelineRequest::Older if nearby.older.is_some() => {
                         json!({"type": "older", "cursor": nearby.older})
                     }
-                    TimelineRequest::Newer if !nearby.newer.is_null() => {
+                    TimelineRequest::Newer if nearby.newer.is_some() => {
                         json!({"type": "newer", "cursor": nearby.newer})
                     }
                     _ => return,
@@ -1112,27 +1290,52 @@ impl State {
             }
         };
         self.generation = self.generation.wrapping_add(1);
+        self.history_refresh = None;
         self.loading = true;
         self.error.clear();
-        self.request(Request::Timeline(self.generation, mode), "clipboard_timeline",
+        self.request(Request::Timeline(self.generation, mode, anchor), "clipboard_timeline",
             json!({"position": position, "sortBy": if sort.is_empty() { "updatedAt" } else { &sort }, "limit": if matches!(mode, TimelineRequest::Around | TimelineRequest::Refresh) { 30 } else { PAGE }}));
     }
 
-    fn timeline_loaded(&mut self, mode: TimelineRequest, page: Timeline) {
+    fn timeline_loaded(
+        &mut self,
+        mode: TimelineRequest,
+        page: Option<Timeline>,
+        viewport: Option<(u64, f32)>,
+    ) {
         self.loading = false;
-        let anchor = page.anchor["id"].as_u64();
+        if self.drag_busy() {
+            self.refresh_dirty = true;
+            self.pending_move = None;
+            self.pending_snapshot = None;
+            return;
+        }
+        let Some(page) = page else {
+            if matches!(mode, TimelineRequest::Refresh) {
+                self.return_to_search();
+            } else {
+                self.history_failed(
+                    self.tr(
+                        "这条记录已被删除或清理，无法查看附近记录。",
+                        "This record is unavailable.",
+                    )
+                    .into(),
+                );
+            }
+            return;
+        };
         match mode {
             TimelineRequest::Around => {
-                if anchor.is_none() {
-                    self.error = self
-                        .tr(
+                let Some(anchor) = page.anchor else {
+                    self.history_failed(
+                        self.tr(
                             "这条记录已被删除或清理，无法查看附近记录。",
                             "This record is unavailable.",
                         )
-                        .into();
-                    self.pending_snapshot = None;
+                        .into(),
+                    );
                     return;
-                }
+                };
                 let snapshot = self
                     .pending_snapshot
                     .take()
@@ -1141,10 +1344,10 @@ impl State {
                     self.nearby = Some(Nearby {
                         snapshot,
                         sort: self.sort.clone(),
-                        anchor: page.anchor,
+                        anchor,
                         newer: page.newer_cursor,
                         older: page.older_cursor,
-                        updated: false,
+                        updated: self.refresh_dirty,
                     });
                 }
                 self.search.clear();
@@ -1153,30 +1356,30 @@ impl State {
                 self.label = None;
                 self.multi.clear();
                 self.items = page.entries;
-                self.selected = anchor;
-                self.timeline_target = anchor;
+                self.selected = Some(anchor.id);
+                self.timeline_target = Some(anchor.id);
                 self.keyboard_search = false;
-                if let Some(id) = anchor {
-                    self.queue_scroll(ScrollRequest::Center(id));
-                }
+                self.queue_scroll(ScrollRequest::Center(anchor.id));
             }
             TimelineRequest::Refresh => {
-                if anchor.is_none() {
+                let Some(anchor) = page.anchor else {
                     self.return_to_search();
                     return;
-                }
+                };
                 self.items = page.entries;
                 if let Some(nearby) = &mut self.nearby {
                     nearby.newer = page.newer_cursor;
                     nearby.older = page.older_cursor;
-                    nearby.updated = false;
+                    nearby.updated = self.refresh_dirty;
                 }
-                if let Some(id) = anchor {
-                    self.queue_scroll(ScrollRequest::Center(id));
+                if self.selected.is_none_or(|id| self.row_start(id).is_none()) {
+                    self.selected = Some(anchor.id);
                 }
+                self.restore_anchor(viewport);
             }
             TimelineRequest::Newer | TimelineRequest::Older => {
                 let newer = matches!(mode, TimelineRequest::Newer);
+                let viewport = self.visible_anchor();
                 let mut seen: HashSet<_> = self.items.iter().map(|item| item.id).collect();
                 let added: Vec<_> = page
                     .entries
@@ -1184,25 +1387,31 @@ impl State {
                     .filter(|item| seen.insert(item.id))
                     .collect();
                 if newer {
-                    let amount: f32 = added.iter().map(|item| self.row_height(item)).sum();
                     let mut entries = added;
                     entries.append(&mut self.items);
                     self.items = entries;
-                    self.queue_scroll(ScrollRequest::Offset(self.scroll + amount));
                 } else {
                     self.items.extend(added);
                 }
                 if let Some(nearby) = &mut self.nearby {
                     if newer {
-                        nearby.newer = page.newer_cursor;
+                        nearby.newer = page
+                            .newer_cursor
+                            .filter(|cursor| Some(*cursor) != nearby.newer);
                     } else {
-                        nearby.older = page.older_cursor;
+                        nearby.older = page
+                            .older_cursor
+                            .filter(|cursor| Some(*cursor) != nearby.older);
                     }
+                    nearby.updated |= self.history_revision != page.revision;
                 }
+                self.restore_anchor(viewport);
             }
         }
+        self.history_revision = page.revision;
         self.total = Some(page.total_count);
         self.reconcile_selection();
+        self.complete_pending_move();
         self.prefetch();
         self.refresh_origins();
     }
@@ -1222,6 +1431,7 @@ impl State {
         self.items = previous.items;
         self.cursor = previous.cursor;
         self.total = previous.total;
+        self.history_revision = previous.revision;
         self.selected = previous.selected;
         self.multi = previous.multi;
         self.keyboard_search = previous.keyboard_search;
@@ -1272,6 +1482,58 @@ impl State {
         self.inputs.remove("clipboard-preview-source");
     }
 
+    fn clear_preview_selection(&mut self) {
+        if let Some(preview) = &mut self.preview {
+            preview.selection.clear();
+            preview.selection_region = None;
+        }
+        self.preview_pixels = None;
+        self.inputs.remove("clipboard-preview-source");
+    }
+
+    fn preview_source(&mut self, source: bool) {
+        let Some(preview) = &mut self.preview else {
+            return;
+        };
+        if preview.loading || preview.source_mode == source {
+            return;
+        }
+        self.serial = self.serial.wrapping_add(1);
+        preview.serial = self.serial;
+        preview.source_mode = source;
+        self.clear_preview_selection();
+        self.render_preview();
+    }
+
+    fn preview_format(&mut self, format: &str) {
+        let Some(preview) = &mut self.preview else {
+            return;
+        };
+        preview.format_menu = false;
+        if preview.loading
+            || preview
+                .text
+                .as_ref()
+                .is_some_and(|text| text.format == format)
+        {
+            return;
+        }
+        self.serial = self.serial.wrapping_add(1);
+        let serial = self.serial;
+        let id = preview.item.id;
+        let kind = preview.item.kind;
+        preview.serial = serial;
+        preview.loading = true;
+        preview.error.clear();
+        self.paste_error.clear();
+        self.clear_preview_selection();
+        self.request(
+            Request::Preview(serial, kind),
+            "clipboard_text_preview",
+            json!({"id": id, "format": format}),
+        );
+    }
+
     fn fetch_ocr(&mut self) {
         let Some(preview) = &mut self.preview else {
             return;
@@ -1298,11 +1560,7 @@ impl State {
             return;
         }
         self.host.render_html(
-            format!(
-                "row:{id}:{revision}:{}:{}",
-                self.dark(),
-                self.html_width(false)
-            ),
+            self.html_row_tag(id, revision),
             html,
             self.html_width(false),
             70,
@@ -1316,14 +1574,21 @@ impl State {
     }
 
     fn html_preview_tag(&self, serial: u64) -> String {
-        format!("preview:{serial}:{}:{}", self.dark(), self.html_width(true))
+        format!("preview:{serial}:{}", self.html_epoch)
+    }
+
+    fn html_row_tag(&self, id: u64, revision: i64) -> String {
+        format!("row:{id}:{revision}:{}", self.html_epoch)
     }
 
     fn render_preview(&self) {
         if let Some(preview) = &self.preview
+            && !preview.source_mode
+            && !preview.loading
             && let Some(html) = preview
                 .text
                 .as_ref()
+                .filter(|text| !text.render_limited)
                 .and_then(|value| value.safe_html.clone())
         {
             self.host.render_html(
@@ -1338,9 +1603,21 @@ impl State {
     }
 
     fn invalidate_html(&mut self) {
+        self.html_epoch = self.html_epoch.wrapping_add(1);
         self.rendered_rows.clear();
         self.rendering_rows.clear();
         self.preview_pixels = None;
+        if let Some(preview) = &mut self.preview {
+            preview.selection_region = None;
+            if !preview.source_mode
+                && preview
+                    .text
+                    .as_ref()
+                    .is_some_and(|text| !text.render_limited && text.safe_html.is_some())
+            {
+                preview.selection.clear();
+            }
+        }
         self.prefetch_html();
         self.render_preview();
     }
@@ -1372,12 +1649,8 @@ impl State {
                 let Ok(id) = id.parse::<u64>() else {
                     return;
                 };
-                let revision = fields.next().and_then(|v| v.parse::<i64>().ok());
-                let dark = fields.next().and_then(|v| v.parse::<bool>().ok());
-                let width = fields.next().and_then(|v| v.parse::<u32>().ok());
-                if dark == Some(self.dark())
-                    && width == Some(self.html_width(false))
-                    && self.row_assets.get(&id).map(|v| v.revision) == revision
+                if let Some(row) = self.row_assets.get(&id)
+                    && tag == self.html_row_tag(id, row.revision)
                 {
                     self.rendering_rows.remove(&id);
                     if let Ok(pixels) = result {
@@ -1385,21 +1658,18 @@ impl State {
                     }
                 }
             }
-            (Some("preview"), Some(serial)) => {
-                let serial = serial.parse::<u64>().ok();
-                let dark = fields.next().and_then(|v| v.parse::<bool>().ok());
-                let width = fields.next().and_then(|v| v.parse::<u32>().ok());
-                if dark == Some(self.dark())
-                    && width == Some(self.html_width(true))
-                    && self.preview.as_ref().map(|v| v.serial) == serial
+            (Some("preview"), _) => {
+                if self.preview.as_ref().is_some_and(|preview| {
+                    !preview.source_mode
+                        && !preview.loading
+                        && tag == self.html_preview_tag(preview.serial)
+                }) && let Some(preview) = &mut self.preview
                 {
-                    if let Some(preview) = &mut self.preview {
-                        preview.selection = result
-                            .as_ref()
-                            .ok()
-                            .and_then(|pixels| pixels.selection.clone())
-                            .unwrap_or_default();
-                    }
+                    preview.selection = result
+                        .as_ref()
+                        .ok()
+                        .and_then(|pixels| pixels.selection.clone())
+                        .unwrap_or_default();
                     self.preview_pixels = result.ok();
                 }
             }
@@ -1612,7 +1882,7 @@ impl State {
             color: "#5B5FF0".into(),
             ..LabelDialog::default()
         });
-        self.request(Request::Labels, "clipboard_labels", json!({}));
+        self.query_labels();
     }
 
     fn save_labels(&mut self) {
@@ -1653,8 +1923,12 @@ impl State {
         if !self.label_menu {
             self.label_search.clear();
             self.inputs.remove("clipboard-label-search");
-            self.active_label = 0;
-            self.request(Request::Labels, "clipboard_labels", json!({}));
+            self.active_label = self
+                .labels
+                .iter()
+                .position(|label| Some(&label.id) == self.label.as_ref())
+                .map_or(0, |index| index + 1);
+            self.query_labels();
         }
         self.label_menu = true;
         self.label_menu_pinned |= pinned;
@@ -1686,7 +1960,7 @@ impl State {
         });
         self.menu_pin_ids = self.app_pin_ids.clone();
         self.sync_menu();
-        self.request(Request::Labels, "clipboard_labels", json!({}));
+        self.query_labels();
         self.query_target();
         self.query_menu_pins(id);
         if self.record(id).is_some_and(|item| item.kind == Kind::Files) {
@@ -2188,13 +2462,10 @@ impl State {
             return;
         }
         match request {
-            Request::History { generation, append } if generation == self.generation => {
-                match result {
-                    Ok(value) => self.history_loaded(parsed(value), append),
-                    Err(error) => {
-                        self.loading = false;
-                        self.error = error;
-                    }
+            Request::History(generation, cursor) if generation == self.generation => {
+                match result.and_then(decode_reply) {
+                    Ok(page) => self.history_loaded(page, cursor),
+                    Err(error) => self.history_failed(error),
                 }
             }
             Request::Application => {
@@ -2220,17 +2491,25 @@ impl State {
                     && self.target.as_ref().is_some_and(|v| v.id == app) =>
             {
                 if let Ok(value) = result {
+                    if self.interacting() && self.nearby.is_none() {
+                        self.refresh_dirty = true;
+                        return;
+                    }
+                    let anchor = (self.scroll >= 8.0)
+                        .then(|| self.visible_anchor())
+                        .flatten();
+                    let old_first = self.rows().first().map(|item| item.id);
                     self.app_pins = parsed(value);
                     self.app_pin_ids = self.app_pins.iter().map(|item| item.id).collect();
                     if self.scroll < 8.0
-                        && self
-                            .interaction_until
-                            .is_none_or(|until| Instant::now() >= until)
+                        && (self.selected.is_none() || self.selected == old_first)
+                        && self.multi.is_empty()
                         && self.filter == Filter::All
                         && self.nearby.is_none()
                     {
                         self.selected = self.rows().first().map(|item| item.id);
                     }
+                    self.restore_anchor(anchor);
                     self.reconcile_selection();
                     self.prefetch();
                 }
@@ -2272,9 +2551,9 @@ impl State {
                     }
                 }
             }
-            Request::Labels => {
-                if let Ok(value) = result {
-                    self.labels = parsed(value);
+            Request::Labels(revision) if revision == self.labels_revision => {
+                if let Ok(labels) = result.and_then(decode_reply) {
+                    self.labels_loaded(labels);
                 }
             }
             Request::Pinned => {
@@ -2292,16 +2571,15 @@ impl State {
             }
             Request::Peers => {
                 if let Ok(value) = result {
-                    self.peers = parsed(value["peers"].clone());
+                    self.transfer_state(value);
                 }
             }
-            Request::Timeline(generation, mode) if generation == self.generation => match result {
-                Ok(value) => self.timeline_loaded(mode, parsed(value)),
-                Err(error) => {
-                    self.error = error;
-                    self.loading = false;
+            Request::Timeline(generation, mode, viewport) if generation == self.generation => {
+                match result.and_then(decode_reply) {
+                    Ok(page) => self.timeline_loaded(mode, page, viewport),
+                    Err(error) => self.history_failed(error),
                 }
-            },
+            }
             Request::Origins(generation) if generation == self.generation => {
                 if let Ok(value) = result {
                     self.origins = parsed::<Vec<(u64, u64)>>(value).into_iter().collect();
@@ -2339,7 +2617,12 @@ impl State {
                     match result {
                         Ok(value) => match kind {
                             Kind::Text | Kind::Html => {
-                                preview.text = Some(parsed(value));
+                                match decode_reply(value) {
+                                    Ok(text) => {
+                                        preview.text = Some(text);
+                                    }
+                                    Err(error) => preview.error = error,
+                                }
                                 self.render_preview();
                             }
                             Kind::Image => {
@@ -2358,6 +2641,9 @@ impl State {
                                     .and_then(|row| row.image.clone());
                             }
                             preview.error = error;
+                            if kind.is_text() {
+                                self.render_preview();
+                            }
                         }
                     }
                 }
@@ -2492,13 +2778,15 @@ impl State {
                 let label: Label = parsed(value);
                 if !label.id.is_empty() {
                     if let Some(dialog) = &mut self.labeling {
-                        if dialog.item.is_some() {
+                        if dialog.item.is_some() && !dialog.selected.contains(&label.id) {
                             dialog.selected.push(label.id.clone());
                         }
                         dialog.name.clear();
                         self.inputs.remove("clipboard-new-label");
                     }
+                    self.labels.retain(|existing| existing.id != label.id);
                     self.labels.push(label);
+                    self.query_labels();
                 }
             }
             Completion::LabelDeleted(id) => {
@@ -2507,9 +2795,11 @@ impl State {
                     dialog.selected.retain(|label| *label != id);
                 }
                 if self.label.as_ref() == Some(&id) {
-                    self.label = None;
+                    self.filter_label(None);
+                } else {
+                    self.load(false, true);
                 }
-                self.load(false, true);
+                self.query_labels();
             }
             Completion::Paste {
                 clear_selection,
@@ -2697,6 +2987,11 @@ impl State {
                 .get(self.active_label.saturating_sub(usize::from(all)))
             {
                 self.filter_label(Some(label.id.clone()));
+            }
+            if self.label_menu
+                && let Some(tx) = tx.as_deref_mut()
+            {
+                tx.scroll_into_view(format!("clipboard-label-option-{}", self.active_label));
             }
             return true;
         }
@@ -2920,6 +3215,10 @@ fn translations() -> &'static HashMap<&'static str, HashMap<String, String>> {
 
 fn parsed<T: DeserializeOwned + Default>(value: Value) -> T {
     serde_json::from_value(value).unwrap_or_default()
+}
+
+fn decode_reply<T: DeserializeOwned>(value: Value) -> Result<T, String> {
+    serde_json::from_value(value).map_err(|error| error.to_string())
 }
 
 fn toggle<T: PartialEq>(items: &mut Vec<T>, value: T) {

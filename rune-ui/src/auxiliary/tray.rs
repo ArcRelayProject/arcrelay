@@ -6,7 +6,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    ButtonStyle, Palette, State, app_icon, button, from_rgba, gaze::check_mark, icon, label,
+    ButtonStyle, Palette, State, app_icon, button, c, from_rgba, gaze::check_mark, icon, label,
+    toolbar_button,
 };
 use crate::Host;
 
@@ -245,11 +246,11 @@ impl Tray {
             .as_ref()
             .map_or(0, |state| state.peers.len().min(8)) as u16;
         let mut height = if !has_content {
-            190
+            196
         } else if has_task {
             395
         } else {
-            310 + (peers.max(1) * 56)
+            324 + (peers.max(1) * 72)
         };
         height += list_rows * 53;
         if files > 1 {
@@ -631,24 +632,19 @@ fn status(status: &str) -> &'static str {
 }
 
 fn icon_for_file(file: &File, p: Palette) -> El {
-    let base = el()
-        .size(36.0, 36.0)
-        .shrink_by(0.0)
-        .center()
-        .radius(7.0)
-        .fill(p.accent_soft);
+    let base = el().size(52.0, 40.0).shrink_by(0.0).center();
     if let Some(preview) = &file.preview {
-        return base.pixels_fit(preview, SurfaceFit::Fill);
+        return base.radius(5.0).pixels_fit(preview, SurfaceFit::Fit);
     }
     let kind = match file.kind.as_str() {
         "image" => "FileImage",
         "video" => "FileVideo",
         "audio" => "FileAudio",
-        "archive" => "FileArchive",
+        "archive" => "Archive",
         "directory" => "Folder",
         _ => "File",
     };
-    base.child(icon(kind, 22.0, p.accent))
+    base.child(icon(kind, 32.0, p.secondary))
 }
 
 pub(super) fn view(s: &State, p: Palette) -> El {
@@ -675,21 +671,24 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         .gap(10.0)
         .center_y()
         .shrink_by(0.0)
-        .child(app_icon(26.0))
-        .child(label("ArcRelay", 17.0, 700.0, p.text))
-        .child(el().size(1.0, 18.0).fill(p.strong_border))
+        .child(row().w(38.0).child(app_icon(26.0)))
+        .child(label("ArcRelay", 17.0, 650.0, p.text))
+        .child(
+            row()
+                .px(2.0)
+                .child(el().size(1.0, 18.0).fill(p.strong_border)),
+        )
         .child(label(tr(title), 17.0, 650.0, p.text).grow(1.0))
         .child(
-            button("×", ButtonStyle::Quiet, true, p, |s| s.tray.hide(&s.host))
-                .label(tr("关闭面板")),
+            toolbar_button("", "X", 20.0, true, p, |s| s.tray.hide(&s.host)).label(tr("关闭面板")),
         );
     let mut root = col()
         .w_full()
         .h_full()
         .padding(20.0)
-        .gap(12.0)
+        .gap(if empty { 12.0 } else { 14.0 })
         .radius(14.0)
-        .fill(p.surface)
+        .fill(p.surface.alpha(0.96))
         .border(
             1.0,
             if t.hovering {
@@ -713,7 +712,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 json!({"hovering":hovering}),
             );
         })
-        .child(header);
+        .child(header.pb(if empty { 4.0 } else { 10.0 }));
     let footnote = |key| {
         label(tr(key), 11.0, 400.0, p.secondary)
             .w_full()
@@ -724,14 +723,14 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             .child(
                 row()
                     .w_full()
-                    .h(89.0)
+                    .min_h(86.0)
                     .px(16.0)
                     .gap(16.0)
                     .center_y()
                     .radius(10.0)
-                    .fill(p.accent_soft)
+                    .fill(c(if p.dark { "#24263b" } else { "#f6f6ff" }))
                     .border(1.5, p.accent)
-                    .border_dash(5.0, 3.0)
+                    .border_dash(3.0, 2.0)
                     .hover(p.selected)
                     .on_press(|s: &mut State| s.tray.pick(&s.host))
                     .focusable(true)
@@ -772,7 +771,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             },
             |x| x.total_bytes,
         );
-        let mut content = col().w_full().gap(12.0);
+        let mut content = col().w_full().gap(20.0);
         if terminal {
             let title = task.map_or_else(|| tr("发送结果"), |x| tr(status(&x.status)));
             let message = if complete {
@@ -811,39 +810,45 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             col()
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(4.0)
-                .child(label(tr("待发送文件"), 17.0, 650.0, p.text).wrap())
+                .gap(2.0)
+                .child(label(tr("待发送文件"), 12.0, 600.0, p.secondary).wrap())
                 .child(
                     label(
                         tr("{count} 个文件 · {size}")
                             .replace("{count}", &files.len().to_string())
                             .replace("{size}", &bytes(total)),
-                        12.0,
-                        400.0,
-                        p.secondary,
+                        13.0,
+                        600.0,
+                        p.text,
                     )
                     .wrap(),
                 ),
         );
         if choosing {
-            file_heading = file_heading.child(button(
-                tr("清空"),
-                ButtonStyle::Quiet,
-                t.pending.is_none(),
-                p,
-                |s| {
-                    s.tray.draft.clear();
-                    s.tray.selected_peer.clear();
-                    s.tray.error.clear();
-                    s.tray.files_expanded = false;
-                    s.tray.resize(&s.host);
-                },
-            ));
+            let clear = tr("清空");
+            file_heading = file_heading.child(
+                row()
+                    .h(30.0)
+                    .center()
+                    .radius(7.0)
+                    .label(&clear)
+                    .child(label(clear.clone(), 13.0, 400.0, p.accent))
+                    .disabled(t.pending.is_some())
+                    .focusable(t.pending.is_none())
+                    .hover(p.hover)
+                    .on_press(|s: &mut State| {
+                        s.tray.draft.clear();
+                        s.tray.selected_peer.clear();
+                        s.tray.error.clear();
+                        s.tray.files_expanded = false;
+                        s.tray.resize(&s.host);
+                    }),
+            );
         }
         let mut file_box = col()
             .w_full()
             .padding(12.0)
-            .gap(7.0)
+            .gap(8.0)
             .radius(10.0)
             .fill(p.soft)
             .border(1.0, p.border)
@@ -875,24 +880,24 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 let mut copy = col()
                     .grow(1.0)
                     .min_w(0.0)
-                    .gap(3.0)
-                    .child(label(&file.name, 13.0, 650.0, p.text).w_full().wrap())
-                    .child(label(size, 11.0, 400.0, p.secondary));
+                    .gap(5.0)
+                    .child(label(&file.name, 14.0, 600.0, p.text).w_full().wrap())
+                    .child(label(size, 12.0, 400.0, p.secondary));
                 if let Some(error) = &file.error {
                     copy = copy.child(label(tr(error), 11.0, 500.0, p.danger).w_full().wrap());
                 }
                 let mut item = row()
                     .key(format!("tray-file-{idx}"))
                     .w_full()
-                    .gap(8.0)
+                    .gap(12.0)
                     .center_y()
-                    .padding(6.0)
+                    .py(5.0)
                     .child(icon_for_file(file, p))
                     .child(copy);
                 if choosing {
                     let entry = file.entry;
                     item = item.child(
-                        button("×", ButtonStyle::Quiet, t.pending.is_none(), p, move |s| {
+                        toolbar_button("", "X", 18.0, t.pending.is_none(), p, move |s| {
                             s.tray.draft.retain(|file| file.entry != entry);
                             if s.tray.draft.is_empty() {
                                 s.tray.files_expanded = false;
@@ -916,10 +921,10 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         content = content.child(file_box);
         let mut actions = col()
             .w_full()
-            .gap(7.0)
+            .gap(12.0)
             .shrink_by(0.0)
             .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
-            .pt(10.0);
+            .pt(14.0);
         if choosing {
             content = content.child(device_section(s, p));
             let caption = if t.pending.is_some() {
@@ -933,18 +938,28 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 .child(
                     row()
                         .w_full()
-                        .gap(8.0)
-                        .child(button(
-                            format!("+ {}", tr("添加文件")),
-                            ButtonStyle::Quiet,
-                            t.pending.is_none() && !t.picking,
-                            p,
-                            |s| s.tray.pick(&s.host),
-                        ))
+                        .gap(10.0)
+                        .child(
+                            toolbar_button(
+                                &tr("添加文件"),
+                                "Plus",
+                                18.0,
+                                t.pending.is_none() && !t.picking,
+                                p,
+                                |s| s.tray.pick(&s.host),
+                            )
+                            .h(44.0)
+                            .px(12.0)
+                            .radius(10.0)
+                            .fill(p.surface)
+                            .border(1.0, p.strong_border),
+                        )
                         .child(
                             button(caption, ButtonStyle::Primary, t.can_send(), p, |s| {
                                 s.tray.send(&s.host)
                             })
+                            .h(44.0)
+                            .radius(10.0)
                             .grow(1.0),
                         ),
                 )
@@ -1079,9 +1094,10 @@ pub(super) fn view(s: &State, p: Palette) -> El {
 fn device_section(s: &State, p: Palette) -> El {
     let t = &s.tray;
     let tr = |key: &str| s.settings.tr(key);
-    let mut devices = col().w_full().gap(8.0).child(
+    let mut devices = col().w_full().gap(4.0).child(
         row()
             .w_full()
+            .pb(10.0)
             .gap(8.0)
             .center_y()
             .justify_between()
@@ -1092,7 +1108,7 @@ fn device_section(s: &State, p: Palette) -> El {
                     .child(label(tr("选择一台附近设备"), 12.0, 400.0, p.secondary)),
             )
             .child(
-                button("↻", ButtonStyle::Quiet, !t.refreshing, p, |s| {
+                toolbar_button("", "ArrowClockwise", 20.0, !t.refreshing, p, |s| {
                     s.tray.refreshing = true;
                     s.host
                         .call("tray-refresh", "refresh_transfer_devices", Value::Null);
@@ -1148,18 +1164,32 @@ fn device_section(s: &State, p: Palette) -> El {
         let mut device = row()
             .key(format!("tray-peer-{id}"))
             .w_full()
-            .min_h(55.0)
+            .min_h(68.0)
             .px(12.0)
-            .py(7.0)
+            .py(12.0)
             .center_y()
-            .gap(10.0)
+            .gap(14.0)
             .radius(10.0)
-            .fill(if selected { p.selected } else { p.soft })
-            .border(1.0, if selected { p.accent } else { p.border })
+            .fill(if selected {
+                p.selected
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .border(
+                1.0,
+                if selected {
+                    p.accent.alpha(0.35)
+                } else {
+                    rune::Color::TRANSPARENT
+                },
+            )
+            .role("radio")
+            .checked(selected)
+            .label(&peer.name)
             .child(icon(
                 if mobile { "DeviceMobile" } else { "Laptop" },
                 30.0,
-                p.accent,
+                if selected { p.accent } else { p.text },
             ))
             .child(
                 col()
@@ -1194,10 +1224,10 @@ fn device_section(s: &State, p: Palette) -> El {
                     ),
             )
             .child(if selected {
-                check_mark(18.0, p.accent)
+                check_mark(20.0, p.accent)
             } else {
-                el().size(18.0, 18.0)
-                    .radius(9.0)
+                el().size(20.0, 20.0)
+                    .radius(10.0)
                     .border(1.0, p.strong_border)
             });
         if !busy && t.pending.is_none() {

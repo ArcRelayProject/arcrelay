@@ -12,7 +12,7 @@ use serde_json::json;
 use super::{
     ButtonStyle, Palette, State, button,
     editor::{modal, notice},
-    from_rgba, icon, label, picker,
+    from_rgba, icon, label, picker, toolbar_button,
 };
 use crate::{Host, Preview};
 
@@ -443,8 +443,8 @@ impl ImageEditor {
 
     fn layout(&self, canvas: Point) -> (Point, f32) {
         let (w, h) = self.current_dimensions();
-        let fit = ((canvas[0] - 44.0).max(1.0) / w as f32)
-            .min((canvas[1] - 44.0).max(1.0) / h as f32)
+        let fit = ((canvas[0] - 64.0).max(1.0) / w as f32)
+            .min((canvas[1] - 64.0).max(1.0) / h as f32)
             .min(1.0);
         let scale = self.zoom.unwrap_or(fit).max(0.005);
         let origin = [
@@ -456,7 +456,13 @@ impl ImageEditor {
 
     fn zoom(&mut self, canvas: Point, factor: f32) {
         let (_, scale) = self.layout(canvas);
-        self.zoom = Some((scale * factor).clamp(0.025, 8.0));
+        self.set_zoom(scale, scale * factor);
+    }
+
+    fn set_zoom(&mut self, previous: f32, requested: f32) {
+        let next = requested.clamp(0.1, 4.0);
+        self.pan = self.pan.map(|offset| offset * (next / previous));
+        self.zoom = Some(next);
     }
 
     fn gesture(&mut self, drag: &Drag, host: &Host, frozen: bool) {
@@ -933,7 +939,7 @@ fn canvas(s: &State, p: Palette, size: Point) -> El {
         .on_wheel(move |s: &mut State, event, _| {
             s.editor
                 .image
-                .zoom(size, if event.dy > 0.0 { 0.9 } else { 1.1 });
+                .zoom(size, if event.dy < 0.0 { 0.9 } else { 1.1 });
             true
         });
     if let Some(pixels) = pixels {
@@ -1015,50 +1021,78 @@ pub(super) fn view(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
     let mut toolbar = row()
         .w_full()
         .shrink_by(0.0)
-        .h(59.0)
+        .h(52.0)
         .center_y()
-        .gap(6.0)
+        .gap(8.0)
         .px(24.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], p.border);
     if !frozen {
         toolbar = toolbar
-            .child(button(
-                "↶ 撤销",
-                ButtonStyle::Quiet,
+            .child(toolbar_button(
+                "撤销",
+                "ArrowCounterClockwise",
+                18.0,
                 ready && e.index > 0,
                 p,
                 |s| s.editor.image.travel(false),
             ))
-            .child(button(
-                "↷ 重做",
-                ButtonStyle::Quiet,
+            .child(toolbar_button(
+                "重做",
+                "ArrowClockwise",
+                18.0,
                 ready && e.index + 1 < e.history.len(),
                 p,
                 |s| s.editor.image.travel(true),
             ))
-            .child(el().size(1.0, 24.0).fill(p.border))
-            .child(button("↱ 旋转", ButtonStyle::Quiet, ready, p, |s| {
-                s.editor.image.transform(Transform::Rotate)
-            }))
+            .child(el().size(1.0, 20.0).fill(p.border))
+            .child(toolbar_button(
+                "旋转",
+                "ArrowBendUpRight",
+                18.0,
+                ready,
+                p,
+                |s| s.editor.image.transform(Transform::Rotate),
+            ))
             .child(
-                button("↔", ButtonStyle::Quiet, ready, p, |s| {
+                toolbar_button("", "FlipHorizontal", 18.0, ready, p, |s| {
                     s.editor.image.transform(Transform::FlipH)
                 })
                 .label("水平翻转"),
             )
             .child(
-                button("↕", ButtonStyle::Quiet, ready, p, |s| {
+                toolbar_button("", "FlipVertical", 18.0, ready, p, |s| {
                     s.editor.image.transform(Transform::FlipV)
                 })
                 .label("垂直翻转"),
             )
-            .child(button("重置", ButtonStyle::Quiet, ready, p, |s| {
+            .child(toolbar_button("重置", "", 0.0, ready, p, |s| {
                 s.editor.image.reset_confirm = true
             }));
     }
     toolbar = toolbar.child(el().grow(1.0)).child(
-        button("◉ 按住查看原图", ButtonStyle::Quiet, true, p, |_| {})
-            .on_pressing_change(|s: &mut State, pressed, _| s.editor.image.peek = pressed),
+        toolbar_button("按住查看原图", "Eye", 18.0, true, p, |_| {})
+            .on_pressing_change(|s: &mut State, pressed, _| s.editor.image.peek = pressed)
+            .on_focus_change(|s: &mut State, focused, _| {
+                if !focused {
+                    s.editor.image.peek = false;
+                }
+            })
+            .on_key(|s: &mut State, event, _| {
+                let hold = event.key == Key::Enter
+                    || matches!(&event.key, Key::Text(value) if value == " ");
+                if hold {
+                    s.editor.image.peek = true;
+                }
+                hold
+            })
+            .on_key_up(|s: &mut State, event, _| {
+                let hold = event.key == Key::Enter
+                    || matches!(&event.key, Key::Text(value) if value == " ");
+                if hold {
+                    s.editor.image.peek = false;
+                }
+                hold
+            }),
     );
     let root = col()
         .key("image-editor")
@@ -1066,7 +1100,7 @@ pub(super) fn view(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
         .grow(1.0)
         .min_h(0.0)
         .child(toolbar);
-    let narrow = cx.window_width() < 900.0;
+    let narrow = cx.window_width() <= 800.0;
     let (tool_width, properties_width) = if narrow { (62.0, 175.0) } else { (74.0, 206.0) };
     let viewport = cx.layout("image-viewport");
     let size = viewport.map_or(
@@ -1076,13 +1110,13 @@ pub(super) fn view(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
             } else {
                 (cx.window_width() - tool_width - properties_width).max(210.0)
             },
-            (cx.window_height() - 200.0).max(170.0),
+            (cx.window_height() - 247.0).max(0.0),
         ],
         |[_, _, w, h]| [w.max(1.0), h.max(1.0)],
     );
     let mut workspace = row().w_full().grow(1.0).min_h(0.0);
     if !frozen {
-        let mut tools = col().w_full().gap(4.0).padding(7.0);
+        let mut tools = col().w_full().gap(1.0).px(8.0).py(6.0);
         for (tool, name, glyph) in TOOLS {
             let select = e.tool == tool;
             let text = name.split(" / ").next().unwrap_or(name);
@@ -1105,7 +1139,7 @@ pub(super) fn view(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
                     .label(name)
                     .focusable(ready)
                     .child(icon(glyph, 23.0, ink))
-                    .child(label(text, 10.0, 500.0, ink))
+                    .child(label(text, 10.0, 400.0, ink))
                     .on_press(move |s: &mut State| {
                         s.editor.image.tool = tool;
                         s.editor.image.crop = None;
@@ -1135,15 +1169,15 @@ pub(super) fn view(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
             .child(canvas(s, p, size)),
     );
     if !frozen {
-        workspace = workspace.child(properties(s, p, properties_width).w(properties_width));
+        workspace = workspace.child(properties(s, p, properties_width, size[1]));
     }
     let (_, zoom) = e.layout(size);
     let (w, h) = e.current_dimensions();
     let status = row()
         .w_full()
-        .h(42.0)
+        .h(39.0)
         .shrink_by(0.0)
-        .px(18.0)
+        .px(24.0)
         .center_y()
         .gap(6.0)
         .fill(p.soft)
@@ -1161,28 +1195,36 @@ pub(super) fn view(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
             .grow(1.0),
         )
         .child(
-            button("−", ButtonStyle::Quiet, true, p, move |s| {
+            toolbar_button("", "MagnifyingGlassMinus", 18.0, true, p, move |s| {
                 s.editor.image.zoom(size, 0.8)
             })
             .label("缩小"),
         )
-        .child(button(
-            format!("{:.0}%", zoom * 100.0),
-            ButtonStyle::Quiet,
+        .child(toolbar_button(
+            &format!("{:.0}%", zoom * 100.0),
+            "",
+            0.0,
             true,
             p,
-            |s| s.editor.image.zoom = Some(1.0),
+            move |s| s.editor.image.set_zoom(zoom, 1.0),
         ))
         .child(
-            button("+", ButtonStyle::Quiet, true, p, move |s| {
+            toolbar_button("", "MagnifyingGlassPlus", 18.0, true, p, move |s| {
                 s.editor.image.zoom(size, 1.25)
             })
             .label("放大"),
         )
-        .child(button("适应窗口", ButtonStyle::Quiet, true, p, |s| {
-            s.editor.image.zoom = None;
-            s.editor.image.pan = [0.0, 0.0];
-        }));
+        .child(toolbar_button(
+            "适应窗口",
+            "CornersOut",
+            17.0,
+            true,
+            p,
+            |s| {
+                s.editor.image.zoom = None;
+                s.editor.image.pan = [0.0, 0.0];
+            },
+        ));
     let mut root = root.child(workspace);
     if !e.error.is_empty() {
         root = root.child(notice(error_text(&e.error), p.danger_soft, p.danger));
@@ -1212,13 +1254,15 @@ pub(super) fn view(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
     root
 }
 
-fn properties(s: &State, p: Palette, properties_width: f32) -> El {
+fn properties(s: &State, p: Palette, properties_width: f32, height: f32) -> El {
     let e = &s.editor.image;
     let ready = e.pending.is_none();
     let mut panel = col()
         .w_full()
-        .padding(12.0)
-        .gap(10.0)
+        .min_h(height)
+        .py(20.0)
+        .px(17.0)
+        .gap(17.0)
         .child(label(e.tool.title(), 14.0, 700.0, p.text).w_full().wrap());
     match e.tool {
         Tool::Select => {
@@ -1451,27 +1495,29 @@ fn properties(s: &State, p: Palette, properties_width: f32) -> El {
             );
         }
     }
-    panel = panel.child(
+    panel = panel.child(el().grow(1.0).min_h(0.0)).child(
         col()
             .w_full()
             .gap(6.0)
-            .padding(10.0)
-            .radius(8.0)
-            .fill(p.soft)
-            .child(label("原图会保留", 12.0, 650.0, p.text).w_full().wrap())
+            .child(
+                label("原图会保留", 12.0, 650.0, p.secondary)
+                    .w_full()
+                    .wrap(),
+            )
             .child(
                 label(
                     "保存为新的 PNG 条目。标注会合并到图片，透明背景会保留。",
                     11.0,
                     400.0,
-                    p.secondary,
+                    p.muted,
                 )
+                .font(TextStyle::new(11.0, 400.0).lh(19.8))
                 .w_full()
                 .wrap(),
             ),
     );
     col()
-        .w(184.0)
+        .w(properties_width)
         .h_full()
         .shrink_by(0.0)
         .scroll(ScrollSpec::default())
@@ -1623,5 +1669,24 @@ mod tests {
         draw_mark(&mut image, &cover);
         assert_eq!(image.get_pixel(2, 2).0, [200, 90, 13, 255]);
         assert_eq!(image.get_pixel(0, 0).0, [20, 40, 80, 96]);
+    }
+
+    #[test]
+    fn fit_keeps_reference_inset_and_zoom_preserves_canvas_center() {
+        let mut editor = ImageEditor::default();
+        editor.commit(Document {
+            base: Arc::new(RgbaImage::new(200, 100)),
+            marks: Vec::new(),
+        });
+        let (origin, zoom) = editor.layout([164.0, 160.0]);
+        assert_eq!(zoom, 0.5);
+        assert_eq!(origin, [32.0, 55.0]);
+
+        editor.pan = [12.0, 8.0];
+        editor.zoom([164.0, 160.0], 2.0);
+        assert_eq!(editor.zoom, Some(1.0));
+        assert_eq!(editor.pan, [24.0, 16.0]);
+        editor.zoom([164.0, 160.0], 100.0);
+        assert_eq!(editor.zoom, Some(4.0));
     }
 }

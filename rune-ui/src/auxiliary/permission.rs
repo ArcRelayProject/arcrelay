@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use rune::{Align, El, ScrollSpec, col, el, row};
+use rune::{Align, Color, El, ScrollSpec, Shadow, TextStyle, col, el, row};
 use serde_json::Value;
 
 use super::{ButtonStyle, Palette, State, button, c, gaze::check_mark, guide_icon, icon, label};
@@ -26,6 +26,12 @@ pub(super) struct Permission {
 }
 
 impl Permission {
+    #[cfg(all(test, feature = "headless"))]
+    pub(super) fn open_settings_for_capture(&mut self, host: &Host) {
+        self.open_settings(host);
+        self.reply("permission-open", Ok(Value::Null), host);
+    }
+
     #[cfg(test)]
     pub(super) fn test_elapse_success(&mut self) {
         self.granted_at = self.granted_at.map(|now| now - Duration::from_millis(1600));
@@ -134,6 +140,17 @@ pub(super) fn view(s: &State, dark: bool) -> El {
         .w_full()
         .h_full()
         .fill(bg)
+        .radial_gradient(
+            [1.0, 0.0],
+            309.0,
+            [
+                (
+                    0.0,
+                    choose("#5067e8", "#5869d7").alpha(if dark { 0.16 } else { 0.11 }),
+                ),
+                (1.0, Color::TRANSPARENT),
+            ],
+        )
         .child(el().w_full().h(44.0).shrink_by(0.0).window_drag());
     if state.granted_at.is_some() {
         return root.child(
@@ -156,13 +173,24 @@ pub(super) fn view(s: &State, dark: bool) -> El {
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(4.0)
-                .child(label("ARCRELAY", 10.0, 750.0, muted))
-                .child(label(tr("开启辅助功能"), 23.0, 700.0, ink))
-                .child(label(tr(INTRO), 12.0, 400.0, muted).w_full().wrap()),
+                .child(
+                    label("ARCRELAY", 10.0, 750.0, muted)
+                        .font(TextStyle::new(10.0, 750.0).tracking(1.4).lh(13.0)),
+                )
+                .child(
+                    label(tr("开启辅助功能"), 23.0, 700.0, ink)
+                        .font(TextStyle::new(23.0, 700.0).tracking(-0.8).lh(27.0)),
+                )
+                .child(
+                    label(tr(INTRO), 12.0, 400.0, muted)
+                        .font(TextStyle::new(12.0, 400.0).lh(18.0))
+                        .w_full()
+                        .wrap(),
+                ),
         );
     let ready = row()
         .w_full()
-        .h(39.0)
+        .h(40.0)
         .px(12.0)
         .gap(8.0)
         .center_y()
@@ -182,7 +210,14 @@ pub(super) fn view(s: &State, dark: bool) -> El {
         .gap(12.0)
         .radius(13.0)
         .border(1.0, choose("#edca8d", "#665231"))
-        .fill(choose("#fff8eb", "#29251d"))
+        .fill(choose("#fffdf9", "#302a20"))
+        .linear_gradient(
+            145.0_f32.to_radians(),
+            [
+                (0.0, choose("#fffdf9", "#302a20")),
+                (1.0, choose("#fff8eb", "#29251d")),
+            ],
+        )
         .child(
             el().size(40.0, 40.0)
                 .center()
@@ -212,14 +247,19 @@ pub(super) fn view(s: &State, dark: bool) -> El {
                                 .child(label(tr("尚未开启"), 10.0, 700.0, c("#9a611b"))),
                         ),
                 )
-                .child(label(tr(INTRO), 11.0, 400.0, muted).w_full().wrap()),
+                .child(
+                    label(tr(INTRO), 11.0, 400.0, muted)
+                        .font(TextStyle::new(11.0, 400.0).lh(16.5))
+                        .w_full()
+                        .wrap(),
+                ),
         );
     let mut body = col()
         .w_full()
         .px(24.0)
         .pb(18.0)
         .gap(12.0)
-        .child(header)
+        .child(header.pb(2.0))
         .child(ready)
         .child(permission);
     if state.settings_opened {
@@ -274,9 +314,9 @@ pub(super) fn view(s: &State, dark: bool) -> El {
             .border(1.0, choose("#e0e4eb", "#424955"))
             .child(icon("LockKeyOpen", 29.0, muted))
             .child(label(tr("辅助功能"), 10.0, 650.0, muted).align(Align::Center));
-        body = body.child(col().w_full().padding(12.0).gap(8.0).radius(13.0).fill(card).border(1.0, card_border)
+        body = body.child(col().w_full().padding(12.0).gap(8.0).radius(13.0).fill(card.alpha(if dark { 0.9 } else { 0.78 })).border(1.0, card_border)
             .child(label(tr(DRAG_TITLE), 14.0, 700.0, ink))
-            .child(label(tr("按住左侧应用图标，拖到旁边的系统设置窗口中，然后开启 ArcRelay 的开关。"), 11.0, 400.0, muted).w_full().wrap())
+            .child(label(tr("按住左侧应用图标，拖到旁边的系统设置窗口中，然后开启 ArcRelay 的开关。"), 11.0, 400.0, muted).font(TextStyle::new(11.0, 400.0).lh(16.0)).w_full().wrap())
             .child(row().w_full().center_y().gap(8.0).child(drag).child(label("→", 18.0, 500.0, muted)).child(destination)));
     }
     let mut steps = col()
@@ -348,7 +388,16 @@ pub(super) fn view(s: &State, dark: bool) -> El {
                 .h(21.0)
                 .center_y()
                 .gap(7.0)
-                .child(el().size(7.0, 7.0).radius(3.5).fill(c("#eaa344")))
+                .child(
+                    el().size(7.0, 7.0)
+                        .radius(3.5)
+                        .fill(c("#eaa344"))
+                        .box_shadow(Shadow {
+                            spread: 4.0,
+                            color: c("#eaa344").alpha(0.13),
+                            ..Shadow::default()
+                        }),
+                )
                 .child(label(tr(WAITING), 10.0, 400.0, muted)),
         );
     }
@@ -370,7 +419,13 @@ pub(super) fn view(s: &State, dark: bool) -> El {
             )
             .w_full()
             .h(41.0)
-            .fill(c("#5267df")),
+            .fill(c("#5267df"))
+            .box_shadow(Shadow {
+                y: 6.0,
+                blur: 14.0,
+                color: c("#4052be").alpha(0.20),
+                ..Shadow::default()
+            }),
         )
         .child(
             button(

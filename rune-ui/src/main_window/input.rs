@@ -1,16 +1,40 @@
 use super::*;
+mod workspace;
 
 const TABS: [(&str, &str, &str); 7] = [
     ("overview", "概览", "SquaresFour"),
     ("workspace", "显示器布局", "Monitor"),
-    ("keyboard", "键盘与快捷键", "Keyboard"),
-    ("gaze", "眼动控制", "Camera"),
-    ("diagnostics", "诊断", "Info"),
+    ("keyboard", "键盘行为", "Keyboard"),
+    ("gaze", "眼动", "Camera"),
+    ("diagnostics", "诊断与调试", "Info"),
     ("gestures", "多指手势实验", "Mouse"),
     ("settings", "设置", "Gear"),
 ];
 
 impl State {
+    pub(super) fn accept_input(&mut self, payload: Value) {
+        if payload["configuration"].is_object()
+            && num(&payload, "revision") >= num(self.datum("input"), "revision")
+        {
+            self.store("input", payload);
+        }
+    }
+    fn choose_input_section(&mut self, tab: &'static str) {
+        self.data.remove("input-menu");
+        if self.input_draft.is_object() && self.input_tab != tab {
+            self.ask(
+                self.tr("放弃未保存的更改？"),
+                self.tr("离开后，尚未保存的更改将丢失。"),
+                move |s| {
+                    s.reset_workspace();
+                    s.open_input_tab(tab);
+                },
+            );
+        } else {
+            self.open_input_tab(tab);
+        }
+    }
+
     pub(super) fn input_config(&self) -> &Value {
         if self.input_draft.is_object() {
             &self.input_draft
@@ -49,6 +73,15 @@ impl State {
     pub(super) fn reset_workspace(&mut self) {
         self.preview_generation = self.preview_generation.wrapping_add(1);
         self.input_draft = Value::Null;
+        for key in [
+            "input-drag",
+            "input-pan",
+            "input-zoom",
+            "input-selection",
+            "layout-menu",
+        ] {
+            self.data.remove(key);
+        }
     }
 
     pub(super) fn refresh_gaze(&self) {
@@ -92,12 +125,19 @@ impl State {
         }
     }
 
-    fn save_input(&self) {
+    fn save_input(&mut self) {
         if self.input_draft.is_object() {
+            self.preview_generation = self.preview_generation.wrapping_add(1);
+            let layout = matches!(self.input_tab, "" | "workspace");
+            let draft = workspace::merged_draft(
+                &self.datum("input")["configuration"],
+                &self.input_draft,
+                layout,
+            );
             self.call(
                 "input-saved",
                 "save_input_workspace",
-                json!({"configuration":self.input_draft}),
+                json!({"configuration":draft}),
             );
         }
     }
@@ -111,17 +151,6 @@ impl State {
         }
         self.dialog_value = display;
         self.modal = "input-display";
-    }
-
-    fn drag_display(&mut self, id: &str, x: f32, y: f32, scale: f32) {
-        let rect = &mut self.input_edit()["layout"]["displays"][id]["deskRectUm"];
-        if rect.is_object() && scale > 0.0 {
-            let x = rect["x"].as_i64().unwrap_or(0) + (x / scale).round() as i64;
-            let y = rect["y"].as_i64().unwrap_or(0) + (y / scale).round() as i64;
-            rect["x"] = json!(x);
-            rect["y"] = json!(y);
-            self.preview_workspace("preview_input_workspace");
-        }
     }
 
     pub(super) fn input_keys(&mut self, event: &KeyEvent) -> bool {
@@ -142,28 +171,32 @@ impl State {
 
 pub(super) fn view(s: &State, t: Theme) -> El {
     let tab = if s.input_tab.is_empty() {
-        "overview"
+        "workspace"
     } else {
         s.input_tab
     };
     let config = s.input_config();
     let enabled = flag(config, "inputSharingEnabled");
+    let menu = s.datum("input-menu") == true;
     let controls = row()
-        .gap(8.0)
-        .child(button_icon(
+        .center_y()
+        .gap(10.0)
+        .child(
+            switch(t, s.tr("跨屏输入"), enabled, move |s| {
+                s.call(
+                    "input",
+                    "set_input_sharing_enabled",
+                    json!({"enabled":!enabled}),
+                )
+            })
+            .disabled(!config.is_object()),
+        )
+        .child(icon_button(
             t,
-            s.tr("刷新"),
-            Button::Secondary,
-            "ArrowClockwise",
-            |s| s.refresh(),
-        ))
-        .child(switch(t, s.tr("跨屏输入"), enabled, move |s| {
-            s.call(
-                "input",
-                "set_input_sharing_enabled",
-                json!({"enabled":!enabled}),
-            )
-        }));
+            s.tr("跨屏输入更多选项"),
+            "DotsThree",
+            move |s| s.store("input-menu", json!(!menu)),
+        ));
     let content = match tab {
         "workspace" => workspace(s, t),
         "keyboard" => keyboard(s, t),
@@ -173,31 +206,81 @@ pub(super) fn view(s: &State, t: Theme) -> El {
         "settings" => options(s, t),
         _ => overview(s, t),
     };
-    col()
-        .min_w(0.0)
-        .min_h(0.0)
-        .child(
-            header(
-                t,
-                s.tr("跨屏输入"),
-                s.tr("用同一套鼠标和键盘控制多台设备。"),
-                controls,
-            )
-            .px(28.0)
-            .pt(22.0)
-            .pb(13.0),
-        )
-        .child(
-            row()
-                .gap(6.0)
-                .px(28.0)
-                .pb(10.0)
-                .children(TABS.into_iter().map(|(key, label, _)| {
-                    segment(t, s.tr(label), tab == key, move |s| s.open_input_tab(key))
-                })),
-        )
+    let title = if tab == "workspace" {
+        s.tr("跨屏输入")
+    } else {
+        s.tr(TABS
+            .iter()
+            .find(|(key, _, _)| *key == tab)
+            .map_or("跨屏输入", |(_, title, _)| *title))
+    };
+    let mut header = row().w_full().px(32.).h(82.).center_y().gap(10.);
+    if tab != "workspace" {
+        header = header.child(icon_button(t, s.tr("返回"), "ArrowLeft", |s| {
+            s.choose_input_section("workspace")
+        }));
+    }
+    header = header
+        .child(heading(t, title, if t.short { 25. } else { 28. }).grow(1.))
+        .child(controls);
+    let mut root = col()
+        .min_w(0.)
+        .min_h(0.)
+        .child(header)
         .child(line(t))
-        .child(scroller(col().w_full().px(28.0).pt(15.0).pb(25.0).child(content)).grow(1.0))
+        .child(scroller(col().w_full().px(32.).pt(16.).pb(12.).child(content)).grow(1.));
+    if menu {
+        let mut options = card(t)
+            .w(212.)
+            .padding(6.)
+            .gap(2.)
+            .box_shadow(panel_shadow(t));
+        for (key, label, symbol) in TABS {
+            if key == tab {
+                continue;
+            }
+            options = options.child(button_icon(
+                t,
+                s.tr(label),
+                Button::Quiet,
+                symbol,
+                move |s| s.choose_input_section(key),
+            ));
+        }
+        options = options
+            .child(line(t))
+            .child(button_icon(
+                t,
+                s.tr("管理设备"),
+                Button::Quiet,
+                "Gear",
+                |s| {
+                    s.data.remove("input-menu");
+                    s.modal = "input-peer";
+                },
+            ))
+            .child(button_icon(
+                t,
+                s.tr("刷新"),
+                Button::Quiet,
+                "ArrowClockwise",
+                |s| {
+                    s.data.remove("input-menu");
+                    s.refresh();
+                },
+            ));
+        root = root
+            .child(
+                el().absolute(0., 0.)
+                    .w_full()
+                    .h_full()
+                    .on_press(|s: &mut State| {
+                        s.data.remove("input-menu");
+                    }),
+            )
+            .child(options.absolute(t.width - t.sidebar_width - 240., 61.));
+    }
+    root
 }
 
 fn overview(s: &State, t: Theme) -> El {
@@ -301,80 +384,104 @@ fn overview(s: &State, t: Theme) -> El {
 
 fn workspace(s: &State, t: Theme) -> El {
     let config = s.input_config();
-    let displays: Vec<_> = config["layout"]["displays"]
-        .as_object()
-        .into_iter()
-        .flat_map(|map| map.values())
-        .collect();
-    let mut canvas = col()
+    let menu = s.datum("layout-menu") == true;
+    let test = s.datum("input-edge-mode") == true;
+    let mut root = col()
+        .gap(14.)
         .w_full()
-        .h(325.0)
-        .min_w(0.0)
-        .radius(13.0)
-        .border(1.0, t.border)
-        .fill(t.sunken)
-        .clip_rounded(0.0);
-    if displays.is_empty() {
-        canvas = canvas.items_center().justify_center().child(empty(
-            t,
-            "Monitor",
-            s.tr("没有可用的显示器"),
-            s.tr("连接设备以编辑显示器布局。"),
-        ));
-    } else {
-        let dimension =
-            |display: &Value, key: &str| display["deskRectUm"][key].as_f64().unwrap_or(0.0) as f32;
-        let x_min = displays
-            .iter()
-            .map(|item| dimension(item, "x"))
-            .fold(f32::INFINITY, f32::min);
-        let y_min = displays
-            .iter()
-            .map(|item| dimension(item, "y"))
-            .fold(f32::INFINITY, f32::min);
-        let x_max = displays
-            .iter()
-            .map(|item| dimension(item, "x") + dimension(item, "width"))
-            .fold(f32::NEG_INFINITY, f32::max);
-        let y_max = displays
-            .iter()
-            .map(|item| dimension(item, "y") + dimension(item, "height"))
-            .fold(f32::NEG_INFINITY, f32::max);
-        let scale = (575.0 / (x_max - x_min).max(1.0)).min(235.0 / (y_max - y_min).max(1.0));
-        for display in displays {
-            let id = str_at(display, "displayId").to_owned();
-            let label = str_at(display, "name");
-            let spec = display.clone();
-            let local = display["deviceId"] == s.datum("input")["serviceInstanceId"];
-            let x = 28.0 + (dimension(display, "x") - x_min) * scale;
-            let y = 28.0 + (dimension(display, "y") - y_min) * scale;
-            let w = (dimension(display, "width") * scale).max(74.0);
-            let h = (dimension(display, "height") * scale).max(48.0);
-            canvas = canvas.child(
-                col()
-                    .key(format!("display-{id}"))
-                    .absolute(x, y)
-                    .size(w, h)
-                    .padding(6.0)
-                    .gap(5.0)
-                    .items_center()
-                    .justify_center()
-                    .radius(9.0)
-                    .border(2.0, if local { t.accent } else { t.strong_border })
-                    .fill(if local { t.accent_soft } else { t.raised })
-                    .role("button")
-                    .label(label.to_owned())
-                    .on_double_press(move |s: &mut State| s.edit_display(spec.clone()))
-                    .on_drag(move |s: &mut State, drag: &mut rune::Drag, _: &mut Tx| {
-                        if drag.phase == rune::Phase::Up && !drag.cancelled() {
-                            s.drag_display(&id, drag.dx, drag.dy, scale);
-                        }
-                    })
-                    .child(icon("Monitor", 22.0, t.accent, false))
-                    .child(strong(t, label).max_lines(1)),
-            );
-        }
+        .child(
+            row()
+                .center_y()
+                .gap(10.)
+                .h(36.)
+                .child(heading(t, s.tr("屏幕排列"), 16.).grow(1.))
+                .child(button_icon(
+                    t,
+                    s.tr("添加屏幕"),
+                    Button::Secondary,
+                    "Plus",
+                    |s| s.modal = "input-add",
+                ))
+                .child(icon_button(
+                    t,
+                    s.tr("布局更多选项"),
+                    "DotsThree",
+                    move |s| s.store("layout-menu", json!(!menu)),
+                )),
+        )
+        .child(workspace::canvas(s, t));
+    let mut footer = row()
+        .center_y()
+        .gap(8.)
+        .h(38.)
+        .child(chip(t, "⌘ ⌥ ⇧ Esc"))
+        .child(copy(t, s.tr("返回本机")).grow(1.));
+    if s.input_draft.is_object() {
+        footer = footer
+            .child(button(t, s.tr("取消"), Button::Secondary, |s| {
+                s.reset_workspace()
+            }))
+            .child(button(t, s.tr("保存布局"), Button::Primary, |s| {
+                s.save_input()
+            }));
     }
+    root = root.child(footer);
+    if menu {
+        let options = card(t)
+            .w(196.)
+            .padding(6.)
+            .gap(2.)
+            .box_shadow(panel_shadow(t))
+            .child(
+                button_icon(
+                    t,
+                    s.tr("自动排列"),
+                    Button::Quiet,
+                    "ArrowsOutCardinal",
+                    |s| {
+                        s.data.remove("layout-menu");
+                        s.preview_workspace("arrange_input_workspace");
+                    },
+                )
+                .disabled(!config.is_object()),
+            )
+            .child(button_icon(
+                t,
+                s.tr(if test { "结束测试" } else { "测试边缘" }),
+                Button::Quiet,
+                "TestTube",
+                move |s| {
+                    s.data.remove("layout-menu");
+                    s.data.remove("input-selection");
+                    s.store("input-edge-mode", json!(!test));
+                },
+            ))
+            .child(button_icon(
+                t,
+                s.tr("跨屏通道"),
+                Button::Quiet,
+                "SlidersHorizontal",
+                |s| {
+                    s.data.remove("layout-menu");
+                    s.modal = "input-ports";
+                },
+            ));
+        root = root
+            .child(
+                el().absolute(0., 0.)
+                    .w_full()
+                    .h_full()
+                    .on_press(|s: &mut State| {
+                        s.data.remove("layout-menu");
+                    }),
+            )
+            .child(options.absolute((t.width - t.sidebar_width - 262.).max(0.), 38.));
+    }
+    root
+}
+
+fn ports(s: &State, t: Theme) -> El {
+    let config = s.input_config();
     let mut portals = card(t);
     for portal in list(&config["layout"]["portals"]) {
         let value = portal.clone();
@@ -406,13 +513,7 @@ fn workspace(s: &State, t: Theme) -> El {
                 })),
         ));
     }
-    col().gap(12.0)
-        .child(row().gap(7.0).center_y().child(heading(t,s.tr("显示器布局"),20.0).grow(1.0))
-            .child(button(t,s.tr("自动排列"),Button::Secondary,|s|s.preview_workspace("arrange_input_workspace")).disabled(!config.is_object()))
-            .child(button(t,s.tr("恢复"),Button::Secondary,|s|s.reset_workspace()).disabled(s.input_draft.is_null()))
-            .child(button(t,s.tr("保存布局"),Button::Primary,|s|s.save_input()).disabled(s.input_draft.is_null())))
-        .child(canvas)
-        .child(section(t,s.tr("跨屏通道"),portals.child(item_row(t,s.tr("添加通道"),"",
+    portals.child(item_row(t,s.tr("添加通道"),"",
             button(t,s.tr("添加"),Button::Secondary,|s|{
                 let Some(displays)=s.input_config()["layout"]["displays"].as_object()else{return};
                 let mut ids=displays.keys();
@@ -421,7 +522,7 @@ fn workspace(s: &State, t: Theme) -> El {
                     "sourceEdge":"Right","targetEdge":"Left","sourceSegment":{"startUm":0,"endUm":100000},"targetSegment":{"startUm":0,"endUm":100000},
                     "direction":"Bidirectional","activationPolicy":"Immediate","allowWhileDragging":true,"insetUm":5000,"hysteresisUm":2500,"status":"Active"});
                 s.field("portal-inset","5000");s.field("portal-dwell","400");s.modal="input-portal";
-            }).disabled(config["layout"]["displays"].as_object().is_none_or(|displays|displays.len()<2))))))
+            }).disabled(config["layout"]["displays"].as_object().is_none_or(|displays|displays.len()<2))))
 }
 
 fn keyboard(s: &State, t: Theme) -> El {
@@ -799,6 +900,14 @@ fn options(s: &State, t: Theme) -> El {
 pub(super) fn dialog(s: &State, t: Theme) -> El {
     let mut body = col().gap(8.0);
     let title = match s.modal {
+        "input-add" => {
+            body = workspace::add_dialog(s, t);
+            s.tr("添加屏幕")
+        }
+        "input-ports" => {
+            body = ports(s, t);
+            s.tr("跨屏通道")
+        }
         "input-peer" => {
             body = body.child(overview(s, t));
             s.tr("连接设备")
@@ -830,20 +939,7 @@ pub(super) fn dialog(s: &State, t: Theme) -> El {
                         s.tr("从布局移除"),
                         Button::Danger,
                         move |s| {
-                            let config = s.input_edit();
-                            if let Some(excluded) = config["excludedDisplays"].as_array_mut() {
-                                excluded.push(json!(exclude));
-                            }
-                            if let Some(displays) = config["layout"]["displays"].as_object_mut() {
-                                displays.remove(&exclude);
-                            }
-                            if let Some(portals) = config["layout"]["portals"].as_array_mut() {
-                                portals.retain(|p| {
-                                    p["sourceDisplay"] != exclude && p["targetDisplay"] != exclude
-                                });
-                            }
-                            s.preview_workspace("preview_input_workspace");
-                            s.modal = "";
+                            s.change_member(&exclude, false);
                         },
                     ))
                     .child(button(t, s.tr("保存"), Button::Primary, move |s| {
@@ -908,30 +1004,66 @@ pub(super) fn dialog(s: &State, t: Theme) -> El {
                 );
                 body = body.child(item_row(t, s.tr(label), "", choices));
             }
-            body=body.child(toggle_row(t,s.tr("双向"),"",value["direction"]=="Bidirectional",|s|{
-                s.dialog_value["direction"]=json!(if s.dialog_value["direction"]=="Bidirectional"{"OneWay"}else{"Bidirectional"});
-            })).child(toggle_row(t,s.tr("允许拖动时跨屏"),"",flag(value,"allowWhileDragging"),|s|{
-                s.dialog_value["allowWhileDragging"]=json!(!flag(&s.dialog_value,"allowWhileDragging"));
-            })).child(field(s,t,"portal-inset",s.tr("边缘偏移"),false))
-                .child(item_row(t,s.tr("边缘测试"),compact(s.datum("edge-test")),button(t,s.tr("测试"),Button::Secondary,|s|{
-                    let display=s.dialog_value["sourceDisplay"].clone();
-                    let rect=&s.input_config()["layout"]["displays"][display.as_str().unwrap_or("")]["deskRectUm"];
-                    let (x,y,w,h)=(rect["x"].as_i64().unwrap_or(0),rect["y"].as_i64().unwrap_or(0),rect["width"].as_i64().unwrap_or(0),rect["height"].as_i64().unwrap_or(0));
-                    let (px,py,dx,dy)=match str_at(&s.dialog_value,"sourceEdge"){
-                        "Left"=>(x+1,y+h/2,-100,0),"Top"=>(x+w/2,y+1,0,-100),"Bottom"=>(x+w/2,y+h-1,0,100),_=>(x+w-1,y+h/2,100,0)
-                    };
-                    s.call("edge-test","test_input_edge",json!({"request":{"displayId":display,"pointXUm":px,"pointYUm":py,"deltaXUm":dx,"deltaYUm":dy},"configuration":s.input_config()}));
-                })))
-                .child(row().justify_end().child(button(t,s.tr("保存"),Button::Primary,|s|{
-                    let mut portal=s.dialog_value.clone();
-                    if portal["sourceDisplay"]==portal["targetDisplay"]{return;}
-                    if let Ok(value)=s.field_text("portal-inset").parse::<u32>(){portal["insetUm"]=json!(value);}
-                    if let Some(portals)=s.input_edit()["layout"]["portals"].as_array_mut(){
-                        if let Some(previous)=portals.iter_mut().find(|previous|previous["portalId"]==portal["portalId"]){*previous=portal;}
-                        else{portals.push(portal);}
-                    }
-                    s.preview_workspace("preview_input_workspace");s.modal="";
-                })));
+            body = body
+                .child(toggle_row(
+                    t,
+                    s.tr("双向"),
+                    "",
+                    value["direction"] == "Bidirectional",
+                    |s| {
+                        s.dialog_value["direction"] =
+                            json!(if s.dialog_value["direction"] == "Bidirectional" {
+                                "OneWay"
+                            } else {
+                                "Bidirectional"
+                            });
+                    },
+                ))
+                .child(toggle_row(
+                    t,
+                    s.tr("允许拖动时跨屏"),
+                    "",
+                    flag(value, "allowWhileDragging"),
+                    |s| {
+                        s.dialog_value["allowWhileDragging"] =
+                            json!(!flag(&s.dialog_value, "allowWhileDragging"));
+                    },
+                ))
+                .child(field(s, t, "portal-inset", s.tr("边缘偏移"), false))
+                .child(item_row(
+                    t,
+                    s.tr("边缘测试"),
+                    compact(s.datum("edge-test")),
+                    button(t, s.tr("测试"), Button::Secondary, |s| {
+                        s.probe_edge(&s.dialog_value, false);
+                    }),
+                ))
+                .child(row().justify_end().child(button(
+                    t,
+                    s.tr("保存"),
+                    Button::Primary,
+                    |s| {
+                        let mut portal = s.dialog_value.clone();
+                        if portal["sourceDisplay"] == portal["targetDisplay"] {
+                            return;
+                        }
+                        if let Ok(value) = s.field_text("portal-inset").parse::<u32>() {
+                            portal["insetUm"] = json!(value);
+                        }
+                        if let Some(portals) = s.input_edit()["layout"]["portals"].as_array_mut() {
+                            if let Some(previous) = portals
+                                .iter_mut()
+                                .find(|previous| previous["portalId"] == portal["portalId"])
+                            {
+                                *previous = portal;
+                            } else {
+                                portals.push(portal);
+                            }
+                        }
+                        s.preview_workspace("preview_input_workspace");
+                        s.modal = "";
+                    },
+                )));
             s.tr("跨屏通道")
         }
         _ => {

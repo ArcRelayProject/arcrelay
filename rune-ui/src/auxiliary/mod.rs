@@ -4,6 +4,8 @@ mod hud;
 mod icons;
 mod image_editor;
 mod permission;
+#[cfg(all(test, feature = "headless"))]
+mod reference;
 mod tray;
 
 use std::sync::OnceLock;
@@ -356,6 +358,33 @@ fn button(
         base.hover(hover).on_press(action).focusable(true)
     } else {
         base.disabled(true).opacity(0.48)
+    }
+}
+
+fn toolbar_button(
+    caption: &str,
+    symbol: &str,
+    symbol_size: f32,
+    enabled: bool,
+    p: Palette,
+    action: impl Fn(&mut State) + 'static,
+) -> El {
+    let mut control = row().h(30.0).gap(7.0).center().radius(7.0);
+    if !symbol.is_empty() {
+        control = control.child(icon(symbol, symbol_size, p.secondary));
+    }
+    control = if caption.is_empty() {
+        control.w(30.0)
+    } else {
+        control
+            .px(10.0)
+            .label(caption)
+            .child(label(caption, 12.0, 400.0, p.secondary))
+    };
+    if enabled {
+        control.hover(p.hover).focusable(true).on_press(action)
+    } else {
+        control.disabled(true).opacity(0.45)
     }
 }
 

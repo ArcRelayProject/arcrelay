@@ -138,6 +138,72 @@ fn main_scene(page: &str, theme: &str) -> main_window::State {
     state
 }
 
+#[cfg(feature = "headless")]
+fn captured_main(page: &str, theme: &str, fixture: &std::path::Path) -> main_window::State {
+    let history = page == "automations-history";
+    let page = if page.starts_with("automations-") {
+        "automations"
+    } else {
+        page
+    };
+    if !fixture.is_file() {
+        let mut state = main_scene(page, theme);
+        if let Some(tab) = page.strip_prefix("settings-") {
+            state.capture_settings_tab(tab);
+        }
+        return state;
+    }
+    let data: Value = serde_json::from_slice(&std::fs::read(fixture).unwrap()).unwrap();
+    let (host, rx) = host("main");
+    let mut state = main_window::State::default();
+    state.host = host;
+    state.shown(json!({"page":page}));
+    if let Some(tab) = page.strip_prefix("settings-") {
+        state.capture_settings_tab(tab);
+    }
+    if history {
+        state.open_history("", "");
+    }
+    let mut calls = 0;
+    let mut sample_folder = data["sampleFolder"].as_str();
+    loop {
+        let Ok(request) = rx.try_recv() else {
+            if let Some(path) = sample_folder.take() {
+                state.capture_file_path(path);
+                continue;
+            }
+            break;
+        };
+        calls += 1;
+        assert!(calls < 100, "unexpected {page} startup request loop");
+        if let Request::Call {
+            command, tag, args, ..
+        } = request
+        {
+            let value = match command.as_str() {
+                "list_remote_directory" => data["list_remote_directory"]
+                    .get(args["relativePath"].as_str().unwrap())
+                    .unwrap()
+                    .clone(),
+                "cancel_remote_thumbnails" | "get_remote_file_thumbnail" => Value::Null,
+                "native_agent_preset" => json!("daily"),
+                "list_system_share_requests" => json!([]),
+                "take_pending_tray_navigation"
+                | "take_pending_transfer_request"
+                | "observe_print_jobs"
+                | "observe_action_output" => Value::Null,
+                _ => data
+                    .get(&command)
+                    .unwrap_or_else(|| panic!("{page} fixture missing {command}"))
+                    .clone(),
+            };
+            state.reply(tag, Ok(value));
+        }
+    }
+    assert!(calls >= 3);
+    state
+}
+
 fn auxiliary_scene(label: &str, theme: &str) -> auxiliary::State {
     let mut state = auxiliary::State::default();
     state.label = label.to_owned();
@@ -212,20 +278,35 @@ fn capture_native_scenes() {
     for theme in ["light", "dark"] {
         for surface in [
             "clipboard",
+            "clipboard-selection",
             "actions",
             "notifications",
             "automations",
+            "automations-dashboard",
+            "automations-history",
             "privacy",
             "transfer",
             "files",
             "printers",
             "input",
             "settings",
+            "settings-general",
+            "settings-files",
+            "settings-clipboard",
+            "settings-screenshot",
+            "settings-notifications",
+            "settings-agent",
             "permission-guide",
             "tray-transfer",
             "clipboard-editor-1",
             "gaze-calibration-0",
         ] {
+            if let Ok(filter) = std::env::var("ARCRELAY_CAPTURE_FILTER")
+                && !filter.is_empty()
+                && !filter.split(',').any(|part| surface.starts_with(part))
+            {
+                continue;
+            }
             let stem = format!("{surface}-{theme}");
             let path = output.join(format!("{stem}.png"));
             let args = vec![
@@ -234,11 +315,15 @@ fn capture_native_scenes() {
                 "--tree".into(),
                 output.join(format!("{stem}.json")).display().to_string(),
             ];
-            let fixture = output.join(format!("{stem}-fixture.json"));
+            let fixture = if surface == "clipboard-selection" {
+                output.join(format!("clipboard-{theme}-fixture.json"))
+            } else {
+                output.join(format!("{stem}-fixture.json"))
+            };
             let factory = move |_: &[rune::Display]| {
                 use rune::{AnyWindowSpec, AppSpec, WindowSpec};
                 let win: AnyWindowSpec = match surface {
-                    "clipboard" => WindowSpec::from_app(
+                    "clipboard" | "clipboard-selection" => WindowSpec::from_app(
                         surface,
                         AppSpec::new(
                             surface,
@@ -246,14 +331,21 @@ fn capture_native_scenes() {
                             clipboard::State::default,
                             clipboard::view,
                         )
-                        .with_state(picker(
-                            theme,
-                            if fixture.is_file() {
-                                serde_json::from_slice(&std::fs::read(&fixture).unwrap()).unwrap()
-                            } else {
-                                Value::Null
-                            },
-                        )),
+                        .with_state({
+                            let mut state = picker(
+                                theme,
+                                if fixture.is_file() {
+                                    serde_json::from_slice(&std::fs::read(&fixture).unwrap())
+                                        .unwrap()
+                                } else {
+                                    Value::Null
+                                },
+                            );
+                            if surface == "clipboard-selection" {
+                                state.capture_multi_selection();
+                            }
+                            state
+                        }),
                     )
                     .into(),
                     "permission-guide" | "tray-transfer" | "clipboard-editor-1"
@@ -279,7 +371,7 @@ fn capture_native_scenes() {
                             main_window::State::default,
                             main_window::view,
                         )
-                        .with_state(main_scene(surface, theme)),
+                        .with_state(captured_main(surface, theme, &fixture)),
                     )
                     .into(),
                 };
