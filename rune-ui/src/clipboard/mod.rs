@@ -485,8 +485,15 @@ impl State {
         self.auto_focus_search = value["clipboardAutoFocusSearch"].as_bool();
         let sort = value["clipboardSortBy"].as_str().unwrap_or("updatedAt");
         if self.sort != sort {
+            // The initial history request already uses the host's current sort order.
+            // Only a later change invalidates the active cursor and requires a reload.
+            let changed = !self.sort.is_empty();
             self.sort = sort.to_owned();
-            if self.visible && self.nearby.is_none() && self.filter != Filter::Collections {
+            if changed
+                && self.visible
+                && self.nearby.is_none()
+                && self.filter != Filter::Collections
+            {
                 self.load(false, true);
             }
         }
@@ -3016,6 +3023,33 @@ mod native_tests {
         let mut runtime = Runtime::new(state, view, (540.0, 820.0), Env::new(false, 1.0));
         runtime.frame(0.0);
         (runtime, rx)
+    }
+
+    #[test]
+    fn sort_changes_refresh_the_visible_history_once() {
+        let (mut runtime, commands) = runtime();
+        let queries = || {
+            commands.try_iter().filter(|request| {
+            matches!(request, HostRequest::Call { command, .. } if command == "clipboard_history")
+        }).count()
+        };
+        runtime
+            .state
+            .settings(json!({"clipboardSortBy":"createdAt"}));
+        assert_eq!(queries(), 0);
+        runtime
+            .state
+            .settings(json!({"clipboardSortBy":"updatedAt"}));
+        assert_eq!(queries(), 1);
+        runtime
+            .state
+            .settings(json!({"clipboardSortBy":"updatedAt"}));
+        assert_eq!(queries(), 0);
+        runtime.state.hidden();
+        runtime
+            .state
+            .settings(json!({"clipboardSortBy":"createdAt"}));
+        assert_eq!(queries(), 0);
     }
 
     #[test]

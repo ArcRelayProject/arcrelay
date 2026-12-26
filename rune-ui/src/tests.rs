@@ -17,15 +17,27 @@ fn host(label: &str) -> (Host, mpsc::Receiver<Request>) {
     )
 }
 
-fn picker(theme: &str) -> clipboard::State {
-    let (host, rx) = host("clipboard");
+fn picker(theme: &str, mut fixture: Value) -> clipboard::State {
+    let (mut host, rx) = host("clipboard");
+    let (paint, tasks) = mpsc::channel();
+    host.previews = Some(std::rc::Rc::new(move |task| paint.send(task).unwrap()));
+    let now = chrono::Utc::now().timestamp_millis();
+    // Preserve the ages seen by the browser even if the native test runs later.
+    if let Some(stamp) = fixture["now"].as_i64() {
+        for item in fixture["history"]["entries"].as_array_mut().unwrap() {
+            for field in ["firstCapturedAtMs", "capturedAtMs", "updatedAtMs"] {
+                if let Some(old) = item[field].as_i64() {
+                    item[field] = json!(now - (stamp - old));
+                }
+            }
+        }
+    }
     let mut state = clipboard::State::default();
     state.host = host;
-    state.shown(Value::Null);
+    state.shown(json!({"viewportWidth":538.0,"viewportHeight":650.0,"scale":2.0,"systemDark":theme=="dark"}));
     let mut history = false;
     let mut labels = false;
     let mut settings = false;
-    let now = chrono::Utc::now().timestamp_millis();
     let mut count = 0;
     while let Ok(request) = rx.try_recv() {
         count += 1;
@@ -40,17 +52,35 @@ fn picker(theme: &str) -> clipboard::State {
             continue;
         };
         assert_eq!(window, "clipboard");
+        if command == "clipboard_history" {
+            assert!(
+                !history,
+                "initial settings must not repeat the history query"
+            );
+            history = true;
+        }
         let value = match command.as_str() {
             "get_app_settings" => {
                 settings = true;
                 json!({"theme":theme,"language":"zhCn","clipboardSortBy":"updatedAt","clipboardAutoFocusSearch":true})
+            }
+            "clipboard_labels" if !fixture.is_null() => {
+                labels = true;
+                fixture["labels"].take()
+            }
+            "clipboard_history" if !fixture.is_null() => fixture["history"].clone(),
+            "clipboard_thumbnail" | "clipboard_html_preview" if !fixture.is_null() => {
+                let id = args["id"].as_u64().unwrap().to_string();
+                fixture["rows"]
+                    .get_mut(&id)
+                    .map(Value::take)
+                    .unwrap_or_default()
             }
             "clipboard_labels" => {
                 labels = true;
                 json!([{"id":"work","name":"工作","color":"#3B82F6"}])
             }
             "clipboard_history" => {
-                history = true;
                 assert!(args["cursor"].is_null());
                 assert_eq!(args["favoriteOnly"], false);
                 assert_eq!(args["search"], "");
@@ -82,6 +112,18 @@ fn picker(theme: &str) -> clipboard::State {
         state.reply(tag, Ok(value));
     }
     assert!(history && labels && settings);
+    let mut painted = false;
+    while let Ok(task) = tasks.try_recv() {
+        if let crate::Paint::Render(tag, layout) = task {
+            let mut document = crate::preview::Document::new(layout).unwrap();
+            state.rendered(tag, Ok(document.paint()));
+            painted = true;
+        }
+    }
+    if !fixture.is_null() {
+        assert!(painted, "the browser HTML fixture did not reach Blitz");
+    }
+    state.host.previews = None;
     state
 }
 
@@ -113,7 +155,12 @@ fn render_window_states_without_tokio() {
         system_dark: false,
         scale: 1.,
     };
-    let mut picker = Runtime::new(picker("light"), clipboard::view, (540., 820.), env);
+    let mut picker = Runtime::new(
+        picker("light", Value::Null),
+        clipboard::view,
+        (540., 820.),
+        env,
+    );
     picker.frame(0.);
     picker.state.hidden();
     picker.frame(1. / 60.);
@@ -187,6 +234,7 @@ fn capture_native_scenes() {
                 "--tree".into(),
                 output.join(format!("{stem}.json")).display().to_string(),
             ];
+            let fixture = output.join(format!("{stem}-fixture.json"));
             let factory = move |_: &[rune::Display]| {
                 use rune::{AnyWindowSpec, AppSpec, WindowSpec};
                 let win: AnyWindowSpec = match surface {
@@ -198,7 +246,14 @@ fn capture_native_scenes() {
                             clipboard::State::default,
                             clipboard::view,
                         )
-                        .with_state(picker(theme)),
+                        .with_state(picker(
+                            theme,
+                            if fixture.is_file() {
+                                serde_json::from_slice(&std::fs::read(&fixture).unwrap()).unwrap()
+                            } else {
+                                Value::Null
+                            },
+                        )),
                     )
                     .into(),
                     "permission-guide" | "tray-transfer" | "clipboard-editor-1"

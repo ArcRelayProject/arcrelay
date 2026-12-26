@@ -1192,7 +1192,8 @@ fn row_content(s: &State, p: Palette, item: &Item, height: f32) -> El {
         Kind::Text if code_like(&item.preview) => row()
             .grow(1.0)
             .min_w(0.0)
-            .padding(10.0)
+            .px(14.0)
+            .py(10.0)
             .fill(color("#262931"))
             .child(
                 label(&item.preview, 12.0, 400.0, color("#e7e9ef"))

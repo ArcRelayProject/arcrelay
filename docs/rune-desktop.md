@@ -31,6 +31,13 @@ ARCRELAY_RUNE_AUX_SCREENSHOTS=/tmp/arcrelay-aux \
 cargo test --locked -p arcrelay-rune-ui --features headless --lib capture_
 ```
 
+To compare the picker, actions and device settings against Svelte, run the following from the desktop repository with Playwright Chromium installed. Run the native capture command above again using the same directory. The picker test reads the browser mock's entries, labels, thumbnails and HTML, and preserves relative timestamps. Each reference ends in `-svelte.png` and the native capture has the same stem without that suffix. Use a clean directory for independent mock captures.
+
+```sh
+ARCRELAY_RUNE_SCREENSHOTS=/tmp/arcrelay-scenes \
+npx playwright test --config playwright.visual.config.ts rune-reference.spec.ts
+```
+
 The opt-in window test requires an interactive desktop. It opens real windows, answers commands with synthetic data and measures through the first drawn frame. The first interval includes process initialization. Later intervals measure a warm UI. Neither timing includes the real clipboard database or global shortcut path.
 
 ```sh
