@@ -240,7 +240,7 @@ fn register_screenshot_shortcut(app: &AppHandle, settings: &AppSettings) -> Resu
                 return;
             }
             let state = app.state::<DesktopState>();
-            if !state.settings.snapshot().enhanced_screenshot_enabled {
+            if !state.screenshot.is_enabled() {
                 return;
             }
             let screenshot = state.screenshot.clone();

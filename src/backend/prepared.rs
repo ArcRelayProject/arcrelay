@@ -86,6 +86,7 @@ impl PreparedBackend {
             &config_dir,
             saved_settings.enhanced_screenshot_enabled,
         ));
+        screenshot.prewarm();
         let action_service = Arc::new(Mutex::new(
             ActionService::new(
                 JsonStore::new(config_dir.clone()),

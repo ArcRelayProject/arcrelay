@@ -163,6 +163,11 @@ macOS uses universal Intel/Apple Silicon components; Windows x86_64 uses native
 binaries. Windows 11 ARM64 uses x64 emulation and validates both executable
 protocols on the ARM64 runner; there is no native ARM64 Sniptra artifact.
 
+When enhanced screenshots are enabled, ArcRelay checks the bundled component in the
+background. If it advertises `capture_worker_command`, ArcRelay keeps one process waiting
+for an area capture. Disabling the feature closes the pipe. Older components and missing
+workers use `one-shot`. Replacing the executable invalidates the cached capability check.
+
 Community source builds can omit Sniptra. To embed an official component, run
 `node scripts/sniptra-release.mjs resolve sniptra-lock.json`, then
 `node scripts/sniptra-release.mjs download sniptra-lock.json TARGET`; outside

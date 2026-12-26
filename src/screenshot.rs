@@ -1,8 +1,10 @@
+mod worker;
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -13,6 +15,13 @@ use crate::settings::{AppSettings, ScreenshotFormat};
 const INTEGRATION_PROTOCOL_VERSION: u32 = 1;
 const EXECUTABLE_OVERRIDE_ENV: &str = "ARCRELAY_SNIPTRA_PATH";
 const PROFILE_DIRECTORY_ENV: &str = "SNIPTRA_PROFILE_DIR";
+const REGION_ARGS: [&str; 4] = ["capture", "--mode", "area", "--copy"];
+
+#[derive(Clone, Copy)]
+enum Interactive {
+    Region,
+    Settings,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartOutcome {
@@ -26,6 +35,8 @@ struct IntegrationInfo {
     version: String,
     protocol_version: u32,
     one_shot_command: String,
+    #[serde(default)]
+    capture_worker_command: Option<String>,
     profile_directory_environment: String,
 }
 
@@ -33,6 +44,7 @@ struct IntegrationInfo {
 pub struct ScreenshotService {
     enabled: AtomicBool,
     running: AtomicBool,
+    warm: Mutex<worker::Standby>,
     profile_directory: PathBuf,
 }
 
@@ -41,6 +53,7 @@ impl ScreenshotService {
         Self {
             enabled: AtomicBool::new(enabled),
             running: AtomicBool::new(false),
+            warm: Mutex::default(),
             profile_directory: config_directory.join("sniptra"),
         }
     }
@@ -49,8 +62,14 @@ impl ScreenshotService {
         self.enabled.load(Ordering::SeqCst)
     }
 
-    pub fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::SeqCst);
+    pub fn set_enabled(self: &Arc<Self>, enabled: bool) {
+        if self.enabled.swap(enabled, Ordering::SeqCst) != enabled {
+            if enabled {
+                self.prewarm();
+            } else {
+                self.standby().worker.take();
+            }
+        }
     }
 
     pub fn sync_preferences(&self, settings: &AppSettings) -> Result<(), String> {
@@ -96,13 +115,15 @@ impl ScreenshotService {
     }
 
     pub fn ensure_available(&self) -> Result<String, String> {
-        let executable = resolve_executable();
-        if !executable.is_file() {
-            return Err(format!(
-                "Sniptra integration component not found: {}",
-                executable.display()
-            ));
+        let binary = worker::Binary::resolve()?;
+        self.inspect(&binary).map(|info| info.version.clone())
+    }
+
+    fn inspect(&self, binary: &worker::Binary) -> Result<Arc<IntegrationInfo>, String> {
+        if let Some(info) = self.standby().cached(binary) {
+            return Ok(info);
         }
+        let executable = &binary.path;
         let mut command = Command::new(executable);
         command.arg("integration-info");
         let output =
@@ -127,15 +148,17 @@ impl ScreenshotService {
                 "incompatible Sniptra integration protocol (version {INTEGRATION_PROTOCOL_VERSION} required)"
             ));
         }
-        Ok(info.version)
+        let info = Arc::new(info);
+        self.standby().metadata = Some((binary.clone(), info.clone()));
+        Ok(info)
     }
 
     pub fn capture_region(self: &Arc<Self>) -> Result<StartOutcome, String> {
-        self.spawn_interactive(region_arguments())
+        self.spawn_interactive(Interactive::Region)
     }
 
     pub fn open_settings(self: &Arc<Self>) -> Result<StartOutcome, String> {
-        self.spawn_interactive(settings_arguments())
+        self.spawn_interactive(Interactive::Settings)
     }
 
     pub fn capture_fullscreen(self: &Arc<Self>, path: &Path) -> Result<(), String> {
@@ -151,10 +174,7 @@ impl ScreenshotService {
         }
     }
 
-    fn spawn_interactive(
-        self: &Arc<Self>,
-        arguments: Vec<OsString>,
-    ) -> Result<StartOutcome, String> {
+    fn spawn_interactive(self: &Arc<Self>, action: Interactive) -> Result<StartOutcome, String> {
         let guard = match self.acquire() {
             Ok(guard) => guard,
             Err(error) if error == "SNIPTRA_ALREADY_RUNNING" => {
@@ -162,10 +182,14 @@ impl ScreenshotService {
             }
             Err(error) => return Err(error),
         };
-        let mut child = self
-            .command(arguments)
-            .spawn()
-            .map_err(|error| format!("failed to start Sniptra: {error}"))?;
+        let mut child = match action {
+            Interactive::Region => match self.dispatch_prepared() {
+                Some(child) => Ok(child),
+                None => self.command(region_arguments()).spawn(),
+            },
+            Interactive::Settings => self.command(settings_arguments()).spawn(),
+        }
+        .map_err(|error| format!("failed to start Sniptra: {error}"))?;
         let pid = child.id();
         std::thread::spawn(move || {
             match child.wait() {
@@ -173,7 +197,11 @@ impl ScreenshotService {
                 Ok(status) => tracing::warn!(?status, "Sniptra process exited unsuccessfully"),
                 Err(error) => tracing::warn!(%error, "Failed to wait for Sniptra process"),
             }
+            let service = guard.service.clone();
             drop(guard);
+            if matches!(action, Interactive::Region) {
+                service.prepare_capture();
+            }
         });
         Ok(StartOutcome::Started(pid))
     }
@@ -193,7 +221,11 @@ impl ScreenshotService {
         // sidecars beside the executable. Caching a missing development
         // fallback at startup makes the newly installed sidecar unreachable
         // until the resident process is restarted.
-        let mut command = Command::new(resolve_executable());
+        self.command_for(&resolve_executable(), arguments)
+    }
+
+    fn command_for(&self, path: &Path, arguments: Vec<OsString>) -> Command {
+        let mut command = Command::new(path);
         command
             .args(arguments)
             .env(PROFILE_DIRECTORY_ENV, &self.profile_directory)
@@ -281,8 +313,8 @@ impl Drop for RunningGuard {
 }
 
 fn region_arguments() -> Vec<OsString> {
-    ["one-shot", "capture", "--mode", "area", "--copy"]
-        .into_iter()
+    std::iter::once("one-shot")
+        .chain(REGION_ARGS)
         .map(OsString::from)
         .collect()
 }
