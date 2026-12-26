@@ -11,27 +11,73 @@ type Scene = {
   width: number;
   height: number;
   snapshot: { kind: "text" | "image"; text: string | null } | null;
+  gazeFlow: Record<string, unknown> | null;
 };
 
-test.use({ colorScheme: "light", locale: "zh-CN", deviceScaleFactor: 2 });
+test.use({ colorScheme: "light", locale: "zh-CN", deviceScaleFactor: 2, reducedMotion: "reduce" });
 
 // Use capture_auxiliary_reference_states to generate matching Rune screenshots
 // and a manifest, then run this spec with the same directory and a Vite origin.
-test("captures the original Svelte auxiliary scenes with matching editor data", async ({
-  page,
-}) => {
+test("captures the original Svelte auxiliary scenes with matching Rune data", async ({ page }) => {
   test.skip(!directory || !origin, "Auxiliary reference output and Vite origin not configured");
   if (!directory || !origin) return;
   const output = join(directory, "svelte");
   await mkdir(output, { recursive: true });
   const scenes: Scene[] = JSON.parse(await readFile(join(directory, "scenes.json"), "utf8"));
-  expect(scenes).toHaveLength(6);
+  expect(scenes).toHaveLength(10);
+  const gazeScenes = Object.fromEntries(
+    scenes.filter((scene) => scene.gazeFlow).map((scene) => [scene.id, scene.gazeFlow]),
+  );
+  await page.addInitScript((flows) => {
+    const id = new URL(location.href).searchParams.get("referenceScene") ?? "";
+    if (location.pathname !== "/gaze-calibration.html" || !flows[id]) return;
+    const callbacks = new Map<number, (event: unknown) => void>();
+    let handler = 0;
+    const update = (payload: unknown) =>
+      callbacks.get(handler)?.({
+        id: handler,
+        event: "gaze-calibration-flow",
+        payload,
+      });
+    Object.assign(window, {
+      __TAURI_INTERNALS__: {
+        metadata: {
+          currentWindow: { label: "gaze-calibration-0" },
+          currentWebview: { label: "gaze-calibration-0" },
+        },
+        transformCallback(callback: (event: unknown) => void) {
+          const id = callbacks.size + 1;
+          callbacks.set(id, callback);
+          return id;
+        },
+        async invoke(command: string, args: Record<string, unknown>) {
+          if (command === "plugin:event|listen" && args.event === "gaze-calibration-flow") {
+            handler = Number(args.handler);
+            update(flows[id]);
+            return handler;
+          }
+          if (command === "request_gaze_calibration_cancel") {
+            document.documentElement.dataset.referenceCancel = JSON.stringify(args);
+          }
+        },
+      },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: {
+        unregisterListener(_event: string, id: number) {
+          callbacks.delete(id);
+        },
+      },
+    });
+    window.addEventListener("reference-gaze-flow", (event) => {
+      update((event as CustomEvent).detail);
+    });
+  }, gazeScenes);
   for (const scene of scenes) {
     await test.step(scene.id, async () => {
       const url = new URL(scene.path, origin);
       url.searchParams.set("visual", "1");
       url.searchParams.set("lang", "zhCn");
       url.searchParams.set("theme", "light");
+      if (scene.gazeFlow) url.searchParams.set("referenceScene", scene.id);
       await page.setViewportSize({ width: scene.width, height: scene.height });
       await page.unrouteAll({ behavior: "wait" });
       if (scene.snapshot) {
@@ -52,7 +98,7 @@ test("captures the original Svelte auxiliary scenes with matching editor data", 
         );
       }
       await page.goto(url.href);
-      if (!scene.snapshot) {
+      if (!scene.snapshot && !scene.gazeFlow) {
         await expect(page.locator("html")).toHaveAttribute("data-visual-ready", "true");
       }
       if (scene.id.startsWith("tray-")) {
@@ -67,11 +113,18 @@ test("captures the original Svelte auxiliary scenes with matching editor data", 
         "permission-settings": ".drag-guide",
         "tray-hover": ".tray-panel",
         "tray-choose": ".tray-panel",
+        "gaze-waiting": ".waiting",
+        "gaze-calibrating": ".target",
+        "gaze-paused": ".pause-card",
+        "gaze-transition": ".transition-card",
       }[scene.id]!;
       await expect(page.locator(selector)).toBeVisible();
       await page.evaluate(async () => {
         await document.fonts.ready;
       });
+      if (scene.gazeFlow) {
+        await expect(page.locator("body")).toHaveCSS("margin-top", "0px");
+      }
       if (scene.snapshot?.kind === "text") {
         await expect(page.locator(selector)).toContainText("把文件发送到附近设备");
       }
@@ -108,6 +161,16 @@ test("captures the original Svelte auxiliary scenes with matching editor data", 
           ".panel-actions",
           ".device-section",
           ".drop-target",
+          ".brand",
+          ".screen-label",
+          ".progress-track",
+          ".target",
+          ".instruction",
+          ".counter",
+          ".pause-card",
+          ".transition-card",
+          ".monitor-flow",
+          ".waiting",
         ];
         return Object.fromEntries(
           selectors.flatMap((selector) => {
@@ -136,6 +199,28 @@ test("captures the original Svelte auxiliary scenes with matching editor data", 
         await page.getByText("办公室 MacBook Pro", { exact: true }).click();
         await expect(page.getByRole("radio", { name: /办公室 MacBook Pro/ })).toBeChecked();
         await expect(page.getByRole("button", { name: "发送到 办公室 MacBook Pro" })).toBeEnabled();
+      } else if (scene.id === "gaze-calibrating" && scene.gazeFlow) {
+        const flow = scene.gazeFlow;
+        await page.evaluate(
+          (detail) => {
+            window.dispatchEvent(new CustomEvent("reference-gaze-flow", { detail }));
+          },
+          { ...flow, stage: "paused" },
+        );
+        await expect(page.locator(".pause-card")).toBeVisible();
+        await page.evaluate((detail) => {
+          window.dispatchEvent(new CustomEvent("reference-gaze-flow", { detail }));
+        }, flow);
+        await expect(page.locator(".pause-card")).toHaveCount(0);
+        await expect(page.locator(".counter")).toHaveText("8 / 15");
+        await page.keyboard.press("Escape");
+        await expect(page.locator("html")).toHaveAttribute(
+          "data-reference-cancel",
+          JSON.stringify({
+            sessionId: flow.sessionId,
+            sourceDeviceId: flow.sourceDeviceId,
+          }),
+        );
       }
     });
   }

@@ -262,7 +262,7 @@ impl State {
         self.call("action-output", "get_action_output", args);
     }
 
-    fn edit_action(&mut self, action: Option<Value>) {
+    pub(super) fn edit_action(&mut self, action: Option<Value>) {
         let action = action.unwrap_or_else(|| {
             json!({
                 "id":uuid::Uuid::new_v4().to_string(), "revision":0, "name":"",
@@ -1369,7 +1369,9 @@ pub(super) fn notifications(s: &State, t: Theme) -> El {
 
 pub(super) fn dialog(s: &State, t: Theme) -> El {
     let cancel = |s: &mut State| {
-        s.modal = "";
+        if !s.return_to_automation(false) {
+            s.modal = "";
+        }
         s.data.remove("shortcut-capture");
         s.data.remove("action-pending");
     };

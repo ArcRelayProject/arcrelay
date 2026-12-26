@@ -50,6 +50,25 @@ fn tray(hovering: bool) -> State {
     state
 }
 
+fn gaze_flow(stage: &str) -> Value {
+    let transition = stage == "transition";
+    json!({
+        "sessionId":"reference-gaze",
+        "sourceDeviceId":"reference-source",
+        "targetDeviceId":"reference-target",
+        "stage": if stage == "waiting" { "calibrating" } else { stage },
+        "screenIndex": if transition || stage == "waiting" { 1 } else { 0 },
+        "nextScreenIndex": transition.then_some(0),
+        "screenName":"Studio Display",
+        "nextScreenName": transition.then_some("Dell U2723QE"),
+        "u":0.72,
+        "v":0.36,
+        "dwellProgress":0.68,
+        "current":7,
+        "total":15,
+    })
+}
+
 #[test]
 fn capture_auxiliary_reference_states() {
     use base64::Engine;
@@ -104,10 +123,39 @@ fn capture_auxiliary_reference_states() {
             (440, 520),
             "/tray-transfer.html?state=choose",
         ),
+        (
+            "gaze-waiting",
+            "gaze-calibration-0",
+            (1180, 760),
+            "/gaze-calibration.html?screen=0",
+        ),
+        (
+            "gaze-calibrating",
+            "gaze-calibration-0",
+            (1180, 760),
+            "/gaze-calibration.html?screen=0",
+        ),
+        (
+            "gaze-paused",
+            "gaze-calibration-0",
+            (1180, 760),
+            "/gaze-calibration.html?screen=0",
+        ),
+        (
+            "gaze-transition",
+            "gaze-calibration-0",
+            (1180, 760),
+            "/gaze-calibration.html?screen=0",
+        ),
     ];
-    let manifest = scenes.iter().enumerate().map(|(i, (id, _, (width, height), path))| {
-        json!({"id":id,"width":width,"height":height,"path":path,"snapshot":snapshots.get(i)})
-    }).collect::<Vec<_>>();
+    let manifest = scenes
+        .iter()
+        .enumerate()
+        .map(|(i, (id, _, (width, height), path))| {
+            json!({"id":id,"width":width,"height":height,"path":path,"snapshot":snapshots.get(i),
+            "gazeFlow":id.strip_prefix("gaze-").map(gaze_flow)})
+        })
+        .collect::<Vec<_>>();
     std::fs::write(
         output.join("scenes.json"),
         serde_json::to_vec(&manifest).unwrap(),
@@ -116,7 +164,7 @@ fn capture_auxiliary_reference_states() {
 
     for (index, (id, label, (width, height), _)) in scenes.into_iter().enumerate() {
         let path = native.join(format!("{id}.png"));
-        let args = vec![
+        let mut args = vec![
             "--snap".to_owned(),
             path.display().to_string(),
             "--tree".into(),
@@ -126,6 +174,9 @@ fn capture_auxiliary_reference_states() {
             "--scale".into(),
             "2".into(),
         ];
+        if id.starts_with("gaze-") {
+            args.extend(["--prefer".into(), "reduce-motion".into()]);
+        }
         let snapshot = snapshots.get(index).cloned();
         let windows = move |_: &[rune::Display]| {
             let mut s = if label == "tray-transfer" {
@@ -135,6 +186,9 @@ fn capture_auxiliary_reference_states() {
             };
             if let Some(snapshot) = &snapshot {
                 s.reply("editor-snapshot".into(), Ok(snapshot.clone()));
+            }
+            if let Some(stage) = id.strip_prefix("gaze-") {
+                s.event("gaze-calibration-flow", gaze_flow(stage));
             }
             if label == "permission-guide" {
                 s.reply(

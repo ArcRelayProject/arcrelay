@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 // Never read the system clipboard. Use the same browser-only mock as the visual tests.
@@ -161,6 +161,54 @@ for (const theme of ["light", "dark"]) {
         animations: "disabled",
         caret: "hide",
       });
+      if (scene === "automations-dashboard") {
+        await page
+          .locator(".au-inspector")
+          .getByRole("button", { name: "编辑", exact: true })
+          .click();
+        const editor = page.locator(".au-editor-main");
+        await expect(editor).toBeVisible();
+        await expect(editor.getByRole("textbox", { name: "自动化名称", exact: true })).toHaveValue(
+          "会议模式",
+        );
+        const extra = await page.evaluate(async () => {
+          const file = "/src/bridge.mock.ts";
+          const { bridge } = await import(file);
+          const rules = await bridge.listAutomations();
+          return {
+            list_installed_apps: await bridge.listInstalledApps(false),
+            check_automation: await bridge.checkAutomation(rules[0]),
+          };
+        });
+        const original = JSON.parse(
+          await readFile(join(output, scene + "-" + theme + "-fixture.json"), "utf8"),
+        );
+        for (const step of ["edit", "trigger", "conditions", "check"]) {
+          if (step === "trigger") await editor.locator(".au-section-toggle").nth(0).click();
+          if (step === "conditions") await editor.locator(".au-section-toggle").nth(1).click();
+          if (step === "check") {
+            await page
+              .locator(".au-sticky-footer")
+              .getByRole("button", { name: "保存", exact: true })
+              .click();
+            await expect(page.locator(".au-check-grid")).toBeVisible();
+          }
+          // Compare the same viewport regardless of automatic focus scrolling.
+          if (step !== "check") {
+            await editor.evaluate((element) => element.scrollTo({ top: 0, behavior: "instant" }));
+          }
+          const stem = "automations-" + step + "-" + theme;
+          await writeFile(
+            join(output, stem + "-fixture.json"),
+            JSON.stringify({ ...original, ...extra }),
+          );
+          await page.screenshot({
+            path: join(output, stem + "-svelte.png"),
+            animations: "disabled",
+            caret: "hide",
+          });
+        }
+      }
       if (scene === "clipboard") {
         for (const id of [102, 103]) {
           await page

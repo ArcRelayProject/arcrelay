@@ -120,6 +120,12 @@ impl State {
         if !self.destination(&payload) {
             self.refresh();
         }
+        if self.page == Page::Automations
+            && self.modal == "automation-editor"
+            && self.datum("automation-section") == 1
+        {
+            automations::criteria::resume(self);
+        }
         self.call("navigation", "take_pending_tray_navigation", Value::Null);
         self.call(
             "pending-transfer",
@@ -141,6 +147,7 @@ impl State {
             self.call("quiet", "observe_action_output", json!({"actionId":null}));
         }
         if self.page == Page::Automations {
+            automations::criteria::leave(self);
             self.host.input_timer(None);
         }
         if self.page == Page::Input {
@@ -181,21 +188,56 @@ impl State {
                 self.navigate(Page::Settings);
             }
             Some("files") => {
-                self.navigate(Page::Files);
-                if let Some(peer) = payload.get("peerId").and_then(Value::as_str) {
-                    self.open_file_peer(peer.to_owned());
-                }
+                self.navigate_files(payload.get("peerId").and_then(Value::as_str));
             }
             Some(key) if key.starts_with("files:") => {
-                self.navigate(Page::Files);
-                self.open_file_peer(key["files:".len()..].to_owned());
+                self.navigate_files(Some(&key["files:".len()..]));
             }
             _ => return false,
         }
         true
     }
 
+    fn navigate_files(&mut self, peer: Option<&str>) {
+        self.navigate(Page::Files);
+        let Some(peer) = peer.map(str::to_owned) else {
+            return;
+        };
+        if self.page == Page::Files {
+            self.open_file_peer(peer);
+        } else if let Some(confirm) = self.confirm.as_mut() {
+            let leave = confirm.action.clone();
+            confirm.action = Rc::new(move |s| {
+                leave(s);
+                if s.page == Page::Files {
+                    s.open_file_peer(peer.clone());
+                }
+            });
+        }
+    }
+
     fn navigate(&mut self, page: Page) {
+        if self.page == Page::Input && page != self.page && self.input_draft.is_object() {
+            self.ask(
+                self.tr("放弃未保存的更改？"),
+                self.tr("离开后，尚未保存的更改将丢失。"),
+                move |s| {
+                    s.reset_workspace();
+                    s.navigate(page);
+                },
+            );
+            return;
+        }
+        if self.page == Page::Automations
+            && page != self.page
+            && (matches!(self.modal, "automation-editor" | "automation-check")
+                || self.datum("automation-action-editor").is_object()
+                || flag(&self.dialog_value, "fromEditor")
+                || flag(self.datum("automation-trial"), "fromEditor"))
+        {
+            self.request_automation_leave(page);
+            return;
+        }
         if page != self.page {
             if self.page == Page::Printers {
                 self.call("quiet", "observe_print_jobs", json!({"enabled":false}));
@@ -210,6 +252,7 @@ impl State {
                 self.discard_transfer_undo();
             }
             if self.page == Page::Automations {
+                automations::criteria::leave(self);
                 self.host.input_timer(None);
             }
             if self.page == Page::Input {
@@ -410,6 +453,9 @@ impl State {
             "gaze-calibration-cancel" if payload == self.calibration.session => {
                 self.cancel_calibration()
             }
+            "tick" if self.open && self.page == Page::Automations => {
+                automations::criteria::tick(self)
+            }
             "tick" if self.open && self.page == Page::Transfer => self.transfer_undo_tick(),
             "tick" if self.open && self.page == Page::Files => self.file_search_tick(),
             "tick" if self.open && self.page == Page::Input && self.input_tab == "gaze" => {
@@ -439,6 +485,9 @@ impl State {
     }
 
     pub fn reply(&mut self, tag: String, result: Result<Value, String>) {
+        if tag.starts_with("automation-criteria:") {
+            return automations::criteria::reply(self, &tag, result);
+        }
         if tag.starts_with("automation-preflight:") {
             if self.modal == "automation-check"
                 && self.datum("automation-preflight") == tag.as_str()
@@ -560,7 +609,9 @@ impl State {
                 } else {
                     self.call("desktop", "get_bootstrap_state", Value::Null);
                 }
-                self.modal = "";
+                if !self.return_to_automation(true) {
+                    self.modal = "";
+                }
             }
             "print-jobs" => self.apply_print_jobs(value),
             "refresh-notifications" | "notifications" => {
@@ -600,7 +651,6 @@ impl State {
                 self.fill_meeting_apps();
                 self.data.remove("meeting-discovery");
             }
-            "automation-calibration" => self.bluetooth_calibration(value),
             "automation-template-action" => self.apply_desktop(value),
             "automations" | "automation_capabilities" => {
                 self.store(tag, value);
@@ -738,6 +788,9 @@ impl State {
                 self.cancel_trial();
                 return true;
             }
+            if self.automation_back() {
+                return true;
+            }
             if settings::capture::escape(self) {
                 return true;
             }
@@ -766,7 +819,7 @@ impl State {
                 }
             }
         }
-        if event.is_command('k') {
+        if event.is_command('k') && self.modal.is_empty() && self.confirm.is_none() {
             tx.focus(
                 match self.page {
                     Page::Actions => "action-search",
@@ -835,11 +888,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         "clipboard-sensitive" => Some(settings::capture::dialog(s, t)),
         tag if tag.starts_with("sharing-") => Some(settings::sharing::dialog(s, t)),
         "privacy-apps" | "mcp-create" | "mcp-config" | "connect" => Some(settings::dialog(s, t)),
-        "automation-editor"
-        | "automation-trial"
-        | "automation-check"
-        | "automation-templates"
-        | "automation-workday" => Some(automations::dialog(s, t)),
+        "automation-editor" => automations::criteria::calibration(s, t),
+        "automation-trial" | "automation-workday" => Some(automations::dialog(s, t)),
         "input-ports" | "input-add" | "input-profile" | "input-portal" | "input-display"
         | "input-peer" => Some(input::dialog(s, t)),
         _ => None,

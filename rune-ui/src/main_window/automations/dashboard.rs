@@ -1,6 +1,6 @@
 use super::*;
 
-fn summary(s: &State, rule: &Value) -> String {
+pub(super) fn summary(s: &State, rule: &Value) -> String {
     list(&rule["steps"])
         .iter()
         .map(|step| step_label(s, step))

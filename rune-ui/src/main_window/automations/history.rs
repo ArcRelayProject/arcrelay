@@ -319,7 +319,7 @@ fn clear_filters(s: &mut State) {
     s.field(QUERY, "");
 }
 
-fn go_back(s: &mut State) {
+pub(super) fn go_back(s: &mut State) {
     let editor = flag(&s.dialog_value, "fromEditor");
     s.dialog_value = Value::Null;
     s.selected_activity.clear();

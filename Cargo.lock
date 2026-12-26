@@ -573,6 +573,7 @@ dependencies = [
  "blitz-paint",
  "blitz-traits",
  "chrono",
+ "chrono-tz",
  "image",
  "rune",
  "rune-kit",

@@ -141,6 +141,9 @@ fn main_scene(page: &str, theme: &str) -> main_window::State {
 #[cfg(feature = "headless")]
 fn captured_main(page: &str, theme: &str, fixture: &std::path::Path) -> main_window::State {
     let history = page == "automations-history";
+    let mut rule_editor = page
+        .strip_prefix("automations-")
+        .filter(|v| matches!(*v, "edit" | "trigger" | "conditions" | "check"));
     let page = if page.starts_with("automations-") {
         "automations"
     } else {
@@ -168,6 +171,10 @@ fn captured_main(page: &str, theme: &str, fixture: &std::path::Path) -> main_win
     let mut sample_folder = data["sampleFolder"].as_str();
     loop {
         let Ok(request) = rx.try_recv() else {
+            if let Some(scene) = rule_editor.take() {
+                state.capture_rule_editor(scene);
+                continue;
+            }
             if let Some(path) = sample_folder.take() {
                 state.capture_file_path(path);
                 continue;
@@ -284,6 +291,10 @@ fn capture_native_scenes() {
             "automations",
             "automations-dashboard",
             "automations-history",
+            "automations-edit",
+            "automations-trigger",
+            "automations-conditions",
+            "automations-check",
             "privacy",
             "transfer",
             "files",
