@@ -7,7 +7,7 @@
     "dev": "vite --config frontend/vite.config.ts",
     "build": "svelte-check --tsconfig frontend/tsconfig.json && vite build --config frontend/vite.config.ts && vite build --config frontend/vite.web-files.config.ts",
     "build:web-files": "vite build --config frontend/vite.web-files.config.ts",
-    "build:tauri": "npm run prepare:sniptra && npm run prepare:system-share && npm run build",
+    "build:tauri": "npm run prepare:sniptra && npm run prepare:system-share && npm run build:web-files",
     "bundle": "tauri build",
     "bundle:official": "tauri build --config tauri.ci.conf.json",
     "prepare:sniptra": "node scripts/prepare-sniptra-sidecars.mjs",

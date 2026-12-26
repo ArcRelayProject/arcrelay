@@ -28,6 +28,8 @@ pub type RemoteFileProgressCallback =
 pub type RemoteFileStreamReceiver = mpsc::Receiver<Result<Vec<u8>, String>>;
 
 /// File operations require a session capability, independent of clipboard replication.
+// async_trait adds #[must_use] to every boxed Future.
+#[allow(clippy::double_must_use)]
 #[async_trait::async_trait]
 pub trait RemoteFileSession: Send + Sync {
     async fn remote_file_devices(&self) -> Vec<RemoteFileDeviceView>;

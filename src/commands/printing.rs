@@ -267,7 +267,7 @@ pub async fn suspend_printer_share(
 #[arcrelay_desktop_ipc::command]
 pub async fn observe_print_jobs(
     app: AppHandle,
-    window: tauri::WebviewWindow,
+    window: crate::native_ui::NativeWindow,
     state: State<'_, DesktopState>,
     enabled: bool,
 ) -> Result<(), String> {

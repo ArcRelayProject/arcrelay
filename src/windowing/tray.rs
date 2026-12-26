@@ -409,7 +409,7 @@ pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
     }
 
     // Run in Tauri's long-lived runtime; constructors above need no Tokio context.
-    // Observe backend changes even when the main webview has never been created.
+    // Observe backend changes even when the main window has never been created.
     let app = app.handle().clone();
     tauri::async_runtime::spawn(async move {
         let mut previous = state;
@@ -442,7 +442,9 @@ pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
 pub(super) fn navigate(app: &AppHandle, destination: &str) -> Result<(), String> {
     PENDING_NAVIGATION.set(destination);
     ensure_main_window(app).map_err(|e| e.to_string())?;
-    app.emit_to("main", "tray-navigation-pending", ())
+    crate::native_ui::window(app, "main")
+        .ok_or("missing main window")?
+        .emit("tray-navigation-pending", ())
         .map_err(|e| e.to_string())
 }
 

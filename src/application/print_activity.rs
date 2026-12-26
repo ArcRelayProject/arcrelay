@@ -1,5 +1,5 @@
 use std::{collections::HashMap, sync::Mutex};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
 #[derive(Default)]
 pub struct PrintActivityObservers {
@@ -29,7 +29,7 @@ impl PrintActivityObservers {
             let mut previous = serde_json::Value::Null;
             let mut reported_error = String::new();
             loop {
-                let Some(window) = app.get_webview_window(&window_label) else {
+                let Some(window) = crate::native_ui::window(&app, &window_label) else {
                     break;
                 };
                 if window.is_visible().unwrap_or(false) {

@@ -260,26 +260,26 @@ pub async fn prepare_remote_drag(
 #[arcrelay_desktop_ipc::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn start_remote_file_promise_drag(
-    app: AppHandle,
-    window: tauri::WebviewWindow,
-    state: State<'_, DesktopState>,
+    window: crate::native_ui::NativeWindow,
     peer_id: String,
     share_id: String,
     relative_path: String,
     kind: RemoteFileKind,
     size: u64,
 ) -> Result<(), String> {
-    service::start_remote_file_promise_drag(
-        app,
-        window,
-        state.inner(),
-        peer_id,
-        share_id,
-        relative_path,
-        kind,
-        size,
-    )
-    .await
+    if window.label() != "main" {
+        return Err("remote file drags require the files window".into());
+    }
+    // Do not start a download until the drop target actually requests the data.
+    window
+        .emit(
+            "remote-drag-ready",
+            serde_json::json!({
+                "peerId":peer_id,"shareId":share_id,"relativePath":relative_path,
+                "kind":kind,"size":size
+            }),
+        )
+        .map_err(|e| e.to_string())
 }
 
 #[arcrelay_desktop_ipc::command]

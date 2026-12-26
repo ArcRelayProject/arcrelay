@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::AppHandle;
 use tauri_plugin_notification::NotificationExt;
 
 use crate::notification::HostNotification;
@@ -195,8 +195,7 @@ pub fn show(
     };
     if preferences.only_when_inactive && crate::windowing::main_window_active() {
         if notification.category.requires_foreground_feedback() {
-            let window = app
-                .get_webview_window("main")
+            let window = crate::native_ui::window(app, "main")
                 .ok_or_else(|| "main window is active but unavailable for feedback".to_string())?;
             window
                 .emit(
@@ -322,7 +321,7 @@ fn show_actionable(
                             *pending = Some(transfer_id.clone());
                         }
                         crate::windowing::request_main_window(app.clone());
-                        if let Some(window) = app.get_webview_window("main") {
+                        if let Some(window) = crate::native_ui::window(&app, "main") {
                             let _ = window.emit("open-transfer-request", transfer_id);
                         }
                     }

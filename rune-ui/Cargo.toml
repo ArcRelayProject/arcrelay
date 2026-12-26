@@ -1,0 +1,37 @@
+[package]
+name = "arcrelay-rune-ui"
+version = "0.3.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = [
+    "desktop-shell", "accessibility", "cpu-boot", "embedded-fonts", "icons",
+    "png", "jpeg", "webp", "svg", "svg-raster", "metal-backend", "metal-wgsl-compiler",
+    "text-edit", "virtual-list", "wgsl-compiler", "x11", "dbus", "macos-standard-menus",
+] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = ["code-editor", "extra-widgets"] }
+anyrender = "0.16"
+anyrender_vello_cpu = "0.20"
+blitz-dom = { version = "=0.3.0-beta.8", default-features = false, features = ["system-fonts", "complex-scripts"] }
+blitz-html = { version = "=0.3.0-beta.8", default-features = false }
+blitz-paint = { version = "=0.3.0-beta.8", default-features = false }
+blitz-traits = { version = "=0.3.0-beta.8", default-features = false }
+base64 = "0.22"
+chrono = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+sys-locale = "0.3"
+unicode-segmentation = "1"
+
+[features]
+headless = ["rune/devtools"]
+
+# Desktop window creation needs the process main thread.
+[[test]]
+name = "native_windows"
+path = "tests/native_windows.rs"
+harness = false

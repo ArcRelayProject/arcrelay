@@ -7,9 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager};
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-use tauri::{WebviewUrl, WebviewWindowBuilder};
+use tauri::AppHandle;
 use tokio::sync::Notify;
 
 pub const PRIVACY_ACTION_ID: &str = "builtin-privacy-mode";
@@ -437,7 +435,7 @@ impl PrivacyManager {
     }
 
     fn emit_snapshot_to(&self, app: &AppHandle) {
-        if let Some(window) = app.get_webview_window("main") {
+        if let Some(window) = crate::native_ui::window(app, "main") {
             let _ = window.emit("privacy-state", self.snapshot());
         }
     }

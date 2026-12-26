@@ -17,10 +17,7 @@ use base64::Engine as _;
 use futures_util::StreamExt;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use tauri::{
-    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, State, WebviewUrl,
-    WebviewWindowBuilder,
-};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{watch, Mutex, OnceCell};
 
@@ -1493,16 +1490,18 @@ mod profile_tests {
 }
 
 fn close_gaze_calibration_windows_inner(app: &AppHandle) {
-    for (label, window) in app.webview_windows() {
+    for label in crate::native_ui::visible_labels(app) {
         if label.starts_with(GAZE_CALIBRATION_WINDOW_PREFIX) {
-            let _ = window.close();
+            if let Some(w) = crate::native_ui::window(app, &label) {
+                let _ = w.destroy();
+            }
         }
     }
 }
 
 fn gaze_calibration_windows_exist(app: &AppHandle) -> bool {
-    app.webview_windows()
-        .keys()
+    crate::native_ui::visible_labels(app)
+        .iter()
         .any(|label| label.starts_with(GAZE_CALIBRATION_WINDOW_PREFIX))
 }
 
@@ -1525,30 +1524,14 @@ pub fn open_gaze_calibration_windows(
             .cloned()
             .unwrap_or_else(|| format!("屏幕 {}", index + 1));
         let label = format!("{GAZE_CALIBRATION_WINDOW_PREFIX}{index}");
-        let url = WebviewUrl::App(format!("gaze-calibration.html?screen={index}").into());
-        let window = WebviewWindowBuilder::new(&app, &label, url)
-            .title("ArcRelay 眼动标定")
-            .inner_size(800.0, 600.0)
-            .decorations(false)
-            .resizable(false)
-            .always_on_top(true)
-            .skip_taskbar(true)
-            .visible(false)
-            .build()
-            .map_err(|error| format!("failed to create calibration overlay for {name}: {error}"))?;
-        window
-            .set_position(Position::Physical(PhysicalPosition::new(
-                position.x, position.y,
-            )))
-            .map_err(|error| {
-                format!("failed to position calibration overlay for {name}: {error}")
-            })?;
-        window
-            .set_size(Size::Physical(PhysicalSize::new(size.width, size.height)))
-            .map_err(|error| format!("failed to resize calibration overlay for {name}: {error}"))?;
-        window
-            .show()
-            .map_err(|error| format!("failed to show calibration overlay for {name}: {error}"))?;
+        crate::native_ui::show(
+            &app,
+            &label,
+            serde_json::json!({
+                "physicalOrigin":[position.x,position.y],"physicalSize":[size.width,size.height]
+            }),
+        )
+        .map_err(|error| format!("failed to show calibration overlay for {name}: {error}"))?;
         screens.push(GazeCalibrationScreenView {
             index,
             name,
@@ -1560,7 +1543,9 @@ pub fn open_gaze_calibration_windows(
         });
     }
 
-    if let Some(window) = app.get_webview_window(&format!("{GAZE_CALIBRATION_WINDOW_PREFIX}0")) {
+    if let Some(window) =
+        crate::native_ui::window(&app, &format!("{GAZE_CALIBRATION_WINDOW_PREFIX}0"))
+    {
         let _ = window.set_focus();
     }
     Ok(screens)
@@ -1568,7 +1553,7 @@ pub fn open_gaze_calibration_windows(
 
 #[tauri::command]
 pub fn focus_gaze_calibration_screen(app: AppHandle, index: usize) -> Result<(), String> {
-    app.get_webview_window(&format!("{GAZE_CALIBRATION_WINDOW_PREFIX}{index}"))
+    crate::native_ui::window(&app, &format!("{GAZE_CALIBRATION_WINDOW_PREFIX}{index}"))
         .ok_or_else(|| format!("calibration display {} is unavailable", index + 1))?
         .set_focus()
         .map_err(|error| error.to_string())
@@ -1577,8 +1562,7 @@ pub fn focus_gaze_calibration_screen(app: AppHandle, index: usize) -> Result<(),
 #[tauri::command]
 pub fn close_gaze_calibration_windows(app: AppHandle) -> Result<(), String> {
     close_gaze_calibration_windows_inner(&app);
-    if let Some(main) = app.get_webview_window("main") {
-        let _ = main.show();
+    if let Some(main) = crate::native_ui::window(&app, "main") {
         let _ = main.set_focus();
     }
     Ok(())
@@ -1626,7 +1610,7 @@ pub fn apply_gaze_calibration_overlay_event(
     app.emit("gaze-calibration-flow", &payload)
         .map_err(|error| error.to_string())?;
 
-    // A freshly-created webview can miss the event emitted in the same run-loop
+    // A newly created window can miss the event emitted in the same run-loop
     // turn. Replay the first frame once after its frontend listener is mounted.
     if opened_windows {
         let app = app.clone();

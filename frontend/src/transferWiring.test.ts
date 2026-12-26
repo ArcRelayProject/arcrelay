@@ -31,7 +31,8 @@ test("the metadata command is registered and uses a local blocking worker only",
   assert.ok(command);
   assert.match(command, /spawn_blocking\(move \|\| draft::inspect_paths\(paths\)\)/);
   assert.doesNotMatch(command, /backend|transfer_service|send_transfer/);
-  assert.match(source("../../src/main.rs"), /commands::inspect_transfer_files,/);
+  assert.match(source("../../src/native_commands.txt"), /^commands::inspect_transfer_files$/m);
+  assert.match(source("../../rune-ui/src/main_window/transfer.rs"), /"inspect_transfer_files"/);
   assert.match(source("./bridge.transfers.ts"), /invoke\("inspect_transfer_files", \{ paths \}\)/);
 });
 

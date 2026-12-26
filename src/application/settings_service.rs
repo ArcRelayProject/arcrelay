@@ -164,7 +164,7 @@ pub async fn update(
             tracing::warn!(
                 enabled = next.clipboard_enabled,
                 %error,
-                "could not synchronize clipboard WebView lifecycle"
+                "could not synchronize clipboard window lifecycle"
             );
         }
     }

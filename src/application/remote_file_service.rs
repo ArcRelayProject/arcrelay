@@ -2,7 +2,7 @@ use crate::backend::DesktopState;
 use crate::remote_files::LocalSharedDirectory;
 use arcrelay_files::FileError;
 use arcrelay_protocol::remote_files::{
-    RemoteFileDirectoryPage, RemoteFileEntry, RemoteFileKind, RemoteFileRequest, RemoteFileShare,
+    RemoteFileDirectoryPage, RemoteFileEntry, RemoteFileRequest, RemoteFileShare,
     RemoteFileSortDirection, RemoteFileSortKey, DEFAULT_REMOTE_DIRECTORY_PAGE_SIZE,
 };
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -18,17 +18,8 @@ use tauri_plugin_dialog::DialogExt;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
-#[cfg(target_os = "macos")]
-#[path = "../commands/remote_file_drag_macos.rs"]
-mod remote_file_drag_macos;
-
-#[cfg(target_os = "windows")]
-#[path = "../commands/remote_file_drag_windows.rs"]
-mod remote_file_drag_windows;
-
-#[cfg(target_os = "linux")]
-#[path = "../commands/remote_file_drag_linux.rs"]
-mod remote_file_drag_linux;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+use arcrelay_protocol::remote_files::RemoteFileKind;
 
 const MAX_EDITABLE_REMOTE_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const REMOTE_EDIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
@@ -899,69 +890,6 @@ pub async fn prepare_remote_drag(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn start_remote_file_promise_drag(
-    app: AppHandle,
-    window: tauri::WebviewWindow,
-    state: &DesktopState,
-    peer_id: String,
-    share_id: String,
-    relative_path: String,
-    kind: RemoteFileKind,
-    size: u64,
-) -> Result<(), String> {
-    #[cfg(not(target_os = "windows"))]
-    let _ = size;
-
-    #[cfg(target_os = "macos")]
-    {
-        clean_stale_remote_drag_files_once();
-        let icon_path = create_remote_drag_promise_preview(kind).await?;
-        remote_file_drag_macos::start_remote_file_promise_drag(
-            app,
-            window,
-            state.remote_file_sessions(),
-            peer_id,
-            share_id,
-            relative_path,
-            kind,
-            icon_path,
-        )
-        .await
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        remote_file_drag_windows::start_remote_file_promise_drag(
-            app,
-            window,
-            state.remote_file_sessions(),
-            peer_id,
-            share_id,
-            relative_path,
-            kind,
-            size,
-        )
-        .await
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        clean_stale_remote_drag_files_once();
-        let icon_path = create_remote_drag_promise_preview(kind).await?;
-        remote_file_drag_linux::start_remote_file_promise_drag(
-            app,
-            window,
-            state.remote_file_sessions(),
-            peer_id,
-            share_id,
-            relative_path,
-            icon_path,
-        )
-        .await
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 pub async fn get_remote_file_thumbnail(
     app: AppHandle,
     state: &DesktopState,
@@ -1061,20 +989,6 @@ async fn create_remote_drag_preview(source: PathBuf) -> Result<PathBuf, String> 
     Ok(destination)
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-async fn create_remote_drag_promise_preview(kind: RemoteFileKind) -> Result<PathBuf, String> {
-    let directory = remote_drag_preview_directory();
-    tokio::fs::create_dir_all(&directory)
-        .await
-        .map_err(|error| error.to_string())?;
-    let destination = directory.join(format!("promise-{}.png", uuid::Uuid::new_v4()));
-    let output = destination.clone();
-    tokio::task::spawn_blocking(move || build_remote_drag_promise_preview(kind, &output))
-        .await
-        .map_err(|error| error.to_string())??;
-    Ok(destination)
-}
-
 fn remote_drag_base_directory() -> PathBuf {
     std::env::temp_dir().join("ArcRelay").join("remote-drag")
 }
@@ -1117,7 +1031,7 @@ fn build_remote_drag_preview(source: &Path, destination: &Path) -> Result<(), St
         .map_err(|error| error.to_string())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 fn build_remote_drag_promise_preview(
     kind: RemoteFileKind,
     destination: &Path,

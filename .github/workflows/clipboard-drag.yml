@@ -9,6 +9,10 @@ on:
       - Cargo.lock
       - build.rs
       - tauri*.json
+      - rune-ui/**
+      - rust-toolchain.toml
+      - src/native_ui.rs
+      - src/native_commands.txt
       - src/clipboard_drag/**
       - src/commands/clipboard*.rs
       - src/commands.rs
@@ -33,6 +37,10 @@ on:
       - Cargo.lock
       - build.rs
       - tauri*.json
+      - rune-ui/**
+      - rust-toolchain.toml
+      - src/native_ui.rs
+      - src/native_commands.txt
       - src/clipboard_drag/**
       - src/commands/clipboard*.rs
       - src/commands.rs
@@ -97,6 +105,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Compile every native target
         run: cargo check --locked --all-targets
+      - name: Exercise Rune surfaces and Blitz rendering
+        run: cargo test --locked -p arcrelay-rune-ui --lib
       - name: Run clipboard drag tests
         if: runner.os != 'Linux'
         run: cargo test --locked --bin arcrelay-desktop clipboard_drag -- --nocapture

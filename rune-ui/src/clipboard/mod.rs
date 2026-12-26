@@ -1,0 +1,3234 @@
+mod collection_view;
+mod collections;
+mod icons;
+mod model;
+mod view;
+
+pub use view::view;
+
+use crate::{Host, Preview as Rendered};
+use model::{
+    Action, Application, Drag, Filter, Item, Kind, Label, LabelDialog, Menu, MenuEntry, MenuPage,
+    Ocr, Page, Peer, Preview, RowPreview, Shortcut, Timeline,
+};
+use rune::{Key, KeyEvent, Tx};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+const PAGE: usize = 60;
+const SEARCH_KEY: &str = "clipboard-search";
+const LIST_KEY: &str = "clipboard-list";
+const SEARCH_WAKE: rune::WakeKey = rune::WakeKey::new(1);
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(125);
+
+#[derive(Debug)]
+enum Request {
+    History { generation: u64, append: bool },
+    Application,
+    Pins(u64, String),
+    MenuPins(u64, String),
+    MenuSync(bool),
+    Settings,
+    Labels,
+    Pinned,
+    SetPinned(bool),
+    Peers,
+    Timeline(u64, TimelineRequest),
+    Row(u64, i64, Kind),
+    Origins(u64),
+    Preview(u64, Kind),
+    Ocr(u64),
+    DragPrepare(u64),
+    DragStart(u64),
+    Navigation,
+    SearchFocus(u64),
+    NavigationRelease(u64),
+    OtherEditing,
+    Collection(collections::Reply),
+    Action(Completion),
+    Ignore,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TimelineRequest {
+    Around,
+    Refresh,
+    Older,
+    Newer,
+}
+
+#[derive(Debug)]
+enum Completion {
+    Reload,
+    CopyAndHide,
+    ClosePreview,
+    Editor,
+    LabelsSaved,
+    LabelCreated,
+    LabelDeleted(String),
+    Paste {
+        clear_selection: bool,
+        close_preview: bool,
+    },
+    Continuous,
+    DeleteSelected,
+    ErrorOnly,
+}
+
+#[derive(Debug)]
+struct SearchSnapshot {
+    search: String,
+    filter: Filter,
+    label: Option<String>,
+    items: Vec<Item>,
+    cursor: Value,
+    total: Option<u64>,
+    selected: Option<u64>,
+    multi: Vec<u64>,
+    scroll: f32,
+    keyboard_search: bool,
+}
+
+#[derive(Debug)]
+struct Nearby {
+    snapshot: SearchSnapshot,
+    anchor: Value,
+    newer: Value,
+    older: Value,
+    sort: String,
+    updated: bool,
+}
+
+#[derive(Default)]
+pub struct State {
+    pub host: Host,
+    requests: HashMap<u64, Request>,
+    serial: u64,
+    generation: u64,
+    visible: bool,
+    search: String,
+    search_due: Option<Instant>,
+    filter: Filter,
+    label: Option<String>,
+    items: Vec<Item>,
+    app_pins: Vec<Item>,
+    app_pin_ids: HashSet<u64>,
+    menu_pin_ids: HashSet<u64>,
+    origins: HashMap<u64, u64>,
+    cursor: Value,
+    total: Option<u64>,
+    loading: bool,
+    refresh_dirty: bool,
+    refresh_limit: usize,
+    preserve_anchor: Option<(u64, f32)>,
+    interaction_until: Option<Instant>,
+    last_target_query: Option<Instant>,
+    target: Option<Application>,
+    peers: Vec<Peer>,
+    selected: Option<u64>,
+    multi: Vec<u64>,
+    keyboard_search: bool,
+    focus_search_pending: bool,
+    focus_epoch: u64,
+    focus_request: u64,
+    editing_release_at: Option<Instant>,
+    scroll: f32,
+    viewport_height: f32,
+    viewport_width: f32,
+    scroll_request: Option<ScrollRequest>,
+    scroll_epoch: u64,
+    scale: f32,
+    row_assets: HashMap<u64, RowPreview>,
+    preview: Option<Preview>,
+    preview_pixels: Option<Rendered>,
+    rendered_rows: HashMap<u64, Rendered>,
+    rendering_rows: HashSet<u64>,
+    editing_html: Option<u64>,
+    pending_delete: bool,
+    labeling: Option<LabelDialog>,
+    labels: Vec<Label>,
+    label_menu: bool,
+    label_menu_pinned: bool,
+    label_menu_close: Option<Instant>,
+    label_search: String,
+    active_label: usize,
+    menu: Option<Menu>,
+    menu_host_open: bool,
+    menu_host_pending: Option<bool>,
+    menu_action_wait: Option<(u64, Action)>,
+    nearby: Option<Nearby>,
+    timeline_target: Option<u64>,
+    pending_snapshot: Option<SearchSnapshot>,
+    sort: String,
+    language: String,
+    theme: String,
+    system_dark: bool,
+    settings_revision: u64,
+    auto_focus_search: Option<bool>,
+    error: String,
+    paste_error: String,
+    notice: String,
+    notice_until: Option<Instant>,
+    pasting: bool,
+    ocr_pasting: bool,
+    pinned: bool,
+    drag: Option<Drag>,
+    drag_error: String,
+    suppress_click_until: Option<Instant>,
+    navigation_generation: u64,
+    collection: collections::State,
+    inputs: HashMap<String, rune::TextEdit>,
+    native_drag: Option<rune::DragItem>,
+    native_drag_active: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ScrollRequest {
+    Offset(f32),
+    Reveal(u64),
+    Center(u64),
+    Page(i32),
+}
+
+impl State {
+    pub fn shown(&mut self, payload: Value) {
+        self.visible = true;
+        self.reset_session();
+        self.keyboard_search = self.auto_search();
+        if self.keyboard_search {
+            self.queue_search_focus();
+        }
+        self.system_dark = payload["systemDark"].as_bool().unwrap_or(self.system_dark);
+        if let Some(width) = payload["viewportWidth"]
+            .as_f64()
+            .filter(|width| *width > 0.0)
+        {
+            self.viewport_width = width as f32;
+        }
+        if let Some(height) = payload["viewportHeight"]
+            .as_f64()
+            .filter(|height| *height > 0.0)
+        {
+            self.viewport_height = height as f32;
+        }
+        if let Some(scale) = payload["scale"].as_f64().filter(|scale| *scale > 0.0) {
+            self.scale = scale as f32;
+        }
+        self.request(Request::Settings, "get_app_settings", json!({}));
+        self.request(Request::Labels, "clipboard_labels", json!({}));
+        self.request(Request::Pinned, "get_clipboard_window_pinned", json!({}));
+        self.request(Request::Peers, "get_transfer_state", json!({}));
+        self.query_target();
+        self.load(false, false);
+    }
+
+    pub fn hidden(&mut self) {
+        self.visible = false;
+        self.reset_session();
+        self.requests
+            .retain(|_, request| matches!(request, Request::DragPrepare(_) | Request::MenuSync(_)));
+        self.navigation_generation = 0;
+        if cfg!(target_os = "windows") {
+            self.request(
+                Request::Ignore,
+                "set_clipboard_navigation_ready",
+                json!({"ready": false}),
+            );
+        }
+    }
+
+    fn reset_session(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.menu_action_wait = None;
+        self.close_menu();
+        self.cancel_drag();
+        self.search.clear();
+        self.focus_request = self.focus_request.wrapping_add(1);
+        self.focus_search_pending = false;
+        self.editing_release_at = None;
+        self.search_due = None;
+        self.filter = Filter::All;
+        self.label = None;
+        self.items.clear();
+        self.app_pins.clear();
+        self.app_pin_ids.clear();
+        self.menu_pin_ids.clear();
+        self.origins.clear();
+        self.target = None;
+        self.cursor = Value::Null;
+        self.total = None;
+        self.loading = false;
+        self.selected = None;
+        self.multi.clear();
+        self.nearby = None;
+        self.timeline_target = None;
+        self.pending_snapshot = None;
+        self.row_assets.clear();
+        self.rendered_rows.clear();
+        self.rendering_rows.clear();
+        self.close_preview();
+        self.editing_html = None;
+        self.pending_delete = false;
+        self.labeling = None;
+        self.label_menu = false;
+        self.label_menu_pinned = false;
+        self.label_menu_close = None;
+        self.label_search.clear();
+        self.error.clear();
+        self.paste_error.clear();
+        self.drag_error.clear();
+        self.notice.clear();
+        self.notice_until = None;
+        self.pasting = false;
+        self.ocr_pasting = false;
+        self.refresh_dirty = false;
+        self.interaction_until = None;
+        self.collection.reset_session();
+        self.inputs.clear();
+        self.queue_scroll(ScrollRequest::Offset(0.0));
+    }
+
+    pub fn event(&mut self, name: &str, payload: Value) {
+        match name {
+            "clipboard-window-shown" => {
+                if !self.visible {
+                    self.shown(payload);
+                }
+            }
+            "clipboard-window-hidden" => self.hidden(),
+            "close-requested" => self.host.hide(),
+            "clipboard-changed" => {
+                if self.filter == Filter::Collections {
+                    self.refresh_collections();
+                } else {
+                    if let Some(nearby) = &mut self.nearby {
+                        nearby.updated = true;
+                    }
+                    self.refresh_dirty = true;
+                }
+            }
+            "clipboard-ocr-changed" => {
+                if !self.search.trim().is_empty() {
+                    self.refresh_dirty = true;
+                }
+                if self
+                    .preview
+                    .as_ref()
+                    .is_some_and(|p| Some(p.item.id) == payload.as_u64() && p.ocr_visible)
+                {
+                    self.fetch_ocr();
+                }
+            }
+            "clipboard-window-pin-changed" => {
+                if let Some(value) = payload.as_bool() {
+                    self.pinned = value;
+                }
+            }
+            "app-settings-changed" => self.settings(payload),
+            "system-theme-changed" => {
+                self.system_dark = payload.as_bool().unwrap_or(self.system_dark);
+                self.invalidate_html();
+            }
+            "clipboard-continuous-paste-error" => {
+                self.paste_error = payload.as_str().unwrap_or_default().to_owned();
+            }
+            "native-drag" => self.native_drag_ready(payload),
+            "clipboard-drag-ended" => {
+                let token = payload["token"].as_str();
+                if token.is_some() && self.drag.as_ref().and_then(|d| d.token.as_deref()) == token {
+                    self.drag = None;
+                    self.suppress_click();
+                    if payload["outcome"] == "failed" {
+                        self.drag_error = payload["error"]
+                            .as_str()
+                            .unwrap_or_else(|| self.tr("拖放失败", "Drag failed"))
+                            .to_owned();
+                    }
+                }
+            }
+            "clipboard-navigation-key" => {
+                let key: Shortcut = parsed(payload);
+                if self.visible && key.generation == self.navigation_generation {
+                    self.handle_shortcut(key, None, false);
+                }
+            }
+            "clipboard-navigation-paused" => {
+                self.navigation_generation = 0;
+                self.focus_request = self.focus_request.wrapping_add(1);
+                self.focus_search_pending = false;
+                self.keyboard_search = false;
+                self.close_menu();
+            }
+            "transfer-state-changed" => self.peers = parsed(payload["peers"].clone()),
+            "tick" if self.visible => self.tick(),
+            _ => {}
+        }
+    }
+
+    pub fn poll(&mut self, _: f64, tx: &mut Tx) -> bool {
+        if !self.visible {
+            return false;
+        }
+        let now = Instant::now();
+        let changed = self.apply_search(now);
+        if let Some(delay) = self
+            .search_due
+            .and_then(|due| due.checked_duration_since(now))
+        {
+            tx.wake_after_key(SEARCH_WAKE, delay);
+        }
+        changed
+    }
+
+    fn apply_search(&mut self, now: Instant) -> bool {
+        if self.search_due.is_some_and(|due| now >= due) {
+            self.search_due = None;
+            if self.filter != Filter::Collections {
+                self.load(false, false);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn tick(&mut self) {
+        let now = Instant::now();
+        if self.editing_release_at.is_some_and(|due| now >= due) {
+            self.editing_release_at = None;
+            if !self.keyboard_search {
+                self.request(
+                    Request::NavigationRelease(self.focus_request),
+                    "set_clipboard_window_editing",
+                    json!({"editing": false}),
+                );
+            }
+        }
+        self.apply_search(now);
+        if self.notice_until.is_some_and(|due| now >= due) {
+            self.notice.clear();
+            self.notice_until = None;
+        }
+        if self.label_menu_close.is_some_and(|due| now >= due) {
+            self.label_menu = false;
+            self.label_menu_close = None;
+        }
+        if self.refresh_dirty && !self.loading && !self.interacting() {
+            self.refresh_dirty = false;
+            if self.filter == Filter::Collections {
+                self.refresh_collections();
+            } else {
+                self.load(false, true);
+            }
+        }
+        if self
+            .last_target_query
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(750))
+            && !self.interacting()
+        {
+            self.query_target();
+        }
+        self.collection_tick();
+    }
+
+    fn interacting(&self) -> bool {
+        self.pasting
+            || self.drag_busy()
+            || self.menu.is_some()
+            || self.labeling.is_some()
+            || self.collection.draft.is_some()
+            || self.collection.capture.is_some()
+            || self
+                .interaction_until
+                .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn dark(&self) -> bool {
+        self.theme == "dark"
+            || ((self.theme == "system" || self.theme.is_empty()) && self.system_dark)
+    }
+
+    fn tr<'a>(&self, zh: &'a str, en: &'a str) -> &'a str {
+        if self
+            .language
+            .get(..2)
+            .is_none_or(|language| language.eq_ignore_ascii_case("zh"))
+        {
+            return zh;
+        }
+        translations()
+            .get(
+                self.language
+                    .get(..2)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .as_str(),
+            )
+            .and_then(|catalog| catalog.get(zh))
+            .map(String::as_str)
+            .unwrap_or(en)
+    }
+
+    fn settings(&mut self, value: Value) {
+        let revision = value["revision"].as_u64().unwrap_or_default();
+        if revision < self.settings_revision {
+            return;
+        }
+        self.settings_revision = revision;
+        let dark_before = self.dark();
+        self.theme = value["theme"].as_str().unwrap_or("system").to_owned();
+        self.language = value["language"].as_str().unwrap_or("system").to_owned();
+        if self.language == "system" {
+            self.language = sys_locale::get_locale().unwrap_or_else(|| "en".into());
+        }
+        self.auto_focus_search = value["clipboardAutoFocusSearch"].as_bool();
+        let sort = value["clipboardSortBy"].as_str().unwrap_or("updatedAt");
+        if self.sort != sort {
+            self.sort = sort.to_owned();
+            if self.visible && self.nearby.is_none() && self.filter != Filter::Collections {
+                self.load(false, true);
+            }
+        }
+        if self.dark() != dark_before {
+            self.invalidate_html();
+        }
+    }
+
+    fn query_target(&mut self) {
+        if !self
+            .requests
+            .values()
+            .any(|r| matches!(r, Request::Application))
+        {
+            self.last_target_query = Some(Instant::now());
+            self.request(
+                Request::Application,
+                "clipboard_target_application",
+                json!({}),
+            );
+        }
+    }
+
+    fn request(&mut self, request: Request, command: &str, args: Value) {
+        self.serial = self.serial.wrapping_add(1);
+        self.requests.insert(self.serial, request);
+        self.host.call(self.serial.to_string(), command, args);
+    }
+
+    fn action(&mut self, command: &str, args: Value, completion: Completion) {
+        self.request(Request::Action(completion), command, args);
+    }
+
+    fn load(&mut self, append: bool, preserve: bool) {
+        if !self.visible || self.filter == Filter::Collections {
+            return;
+        }
+        if self.drag_busy() || self.collection.capture.is_some() {
+            self.refresh_dirty = true;
+            return;
+        }
+        if self.nearby.is_some() {
+            if !append {
+                self.load_timeline(TimelineRequest::Refresh, None);
+            }
+            return;
+        }
+        if append && (self.loading || self.cursor.is_null()) {
+            return;
+        }
+        if !append {
+            self.generation = self.generation.wrapping_add(1);
+            self.refresh_limit = if preserve {
+                self.items.len().max(PAGE)
+            } else {
+                PAGE
+            };
+            self.preserve_anchor = (preserve && self.scroll > 0.0)
+                .then(|| self.visible_anchor())
+                .flatten();
+            if !preserve {
+                self.queue_scroll(ScrollRequest::Offset(0.0));
+                self.selected = None;
+                self.multi.clear();
+                self.app_pins.clear();
+            }
+        }
+        self.loading = true;
+        let cursor = if append {
+            self.cursor.clone()
+        } else {
+            Value::Null
+        };
+        self.request_history(cursor, append);
+        if !append {
+            self.query_pins();
+        }
+    }
+
+    fn request_history(&mut self, cursor: Value, append: bool) {
+        self.request(Request::History { generation: self.generation, append }, "clipboard_history", json!({
+            "search": self.search, "kind": self.filter.kind(), "favoriteOnly": self.filter == Filter::Favorites,
+            "labelIds": self.label.iter().collect::<Vec<_>>(), "cursor": cursor, "limit": PAGE
+        }));
+    }
+
+    fn query_pins(&mut self) {
+        if let Some(target) = self.target.clone() {
+            self.request(Request::Pins(self.generation, target.id.clone()), "clipboard_app_pins", json!({
+                "appId": target.id, "search": self.search, "labelIds": self.label.iter().collect::<Vec<_>>()
+            }));
+        }
+    }
+
+    fn refresh_origins(&mut self) {
+        let ids: Vec<_> = self
+            .rows()
+            .into_iter()
+            .take(500)
+            .map(|item| item.id)
+            .collect();
+        if !ids.is_empty() {
+            self.request(
+                Request::Origins(self.generation),
+                "clipboard_edit_origins",
+                json!({ "ids": ids }),
+            );
+        }
+    }
+
+    fn history_loaded(&mut self, page: Page, append: bool) {
+        self.cursor = page.next_cursor;
+        self.total = page.total_count.or(self.total);
+        if !append {
+            self.items.clear();
+        }
+        let mut seen: HashSet<_> = self.items.iter().map(|item| item.id).collect();
+        self.items
+            .extend(page.entries.into_iter().filter(|item| seen.insert(item.id)));
+        if self.items.len() < self.refresh_limit && !self.cursor.is_null() {
+            self.request_history(self.cursor.clone(), true);
+            return;
+        }
+        self.loading = false;
+        self.error.clear();
+        if let Some((id, offset)) = self.preserve_anchor.take()
+            && let Some(top) = self.row_start(id)
+        {
+            self.queue_scroll(ScrollRequest::Offset(top - offset));
+        }
+        self.reconcile_selection();
+        self.refresh_origins();
+        self.prefetch();
+        if cfg!(target_os = "windows") && self.navigation_generation == 0 {
+            self.request(
+                Request::Navigation,
+                "set_clipboard_navigation_ready",
+                json!({ "ready": true }),
+            );
+        }
+    }
+
+    fn reconcile_selection(&mut self) {
+        let rows = self.rows();
+        let first = rows.first().map(|item| item.id);
+        let ids: HashSet<_> = rows.iter().map(|item| item.id).collect();
+        self.multi.retain(|id| ids.contains(id));
+        if self.multi.is_empty() && self.selected.is_none_or(|id| !ids.contains(&id)) {
+            self.selected = first;
+        }
+    }
+
+    fn rows(&self) -> Vec<&Item> {
+        if self.filter != Filter::All || self.nearby.is_some() || self.app_pins.is_empty() {
+            return self.items.iter().collect();
+        }
+        let mut seen = HashSet::new();
+        self.app_pins
+            .iter()
+            .chain(&self.items)
+            .filter(|item| seen.insert(item.id))
+            .collect()
+    }
+
+    fn record(&self, id: u64) -> Option<&Item> {
+        self.items
+            .iter()
+            .chain(&self.app_pins)
+            .find(|item| item.id == id)
+    }
+
+    fn query(&mut self, query: String) {
+        if query == self.search {
+            return;
+        }
+        self.nearby = None;
+        self.clear_selection();
+        self.search = query;
+        self.generation = self.generation.wrapping_add(1);
+        self.loading = false;
+        self.search_due = Some(Instant::now() + SEARCH_DEBOUNCE);
+    }
+
+    fn set_filter(&mut self, filter: Filter) {
+        if self.filter == filter {
+            return;
+        }
+        self.nearby = None;
+        self.search_due = None;
+        self.filter = filter;
+        self.app_pins.clear();
+        self.items.clear();
+        self.selected = None;
+        self.multi.clear();
+        self.close_preview();
+        if filter == Filter::Collections {
+            self.label = None;
+            self.label_menu = false;
+            self.refresh_collections();
+            self.collection_pins();
+        } else {
+            self.load(false, false);
+        }
+    }
+
+    fn filter_label(&mut self, label: Option<String>) {
+        self.nearby = None;
+        self.label = label;
+        self.label_menu = false;
+        self.label_menu_pinned = false;
+        self.label_menu_close = None;
+        self.load(false, false);
+    }
+
+    fn defer_refresh(&mut self) {
+        self.interaction_until = Some(Instant::now() + Duration::from_millis(450));
+    }
+
+    fn select(&mut self, id: u64, force_multi: bool) {
+        if self.click_suppressed() {
+            return;
+        }
+        self.defer_refresh();
+        self.search_focus(false);
+        if cfg!(target_os = "windows")
+            && self.navigation_generation == 0
+            && !self.requests.values().any(|request| {
+                matches!(request, Request::Navigation | Request::NavigationRelease(_))
+            })
+        {
+            self.request(
+                Request::Navigation,
+                "activate_clipboard_navigation",
+                json!({}),
+            );
+        }
+        if force_multi || !self.multi.is_empty() {
+            toggle(&mut self.multi, id);
+            self.selected = self.multi.is_empty().then_some(id);
+        } else {
+            self.selected = Some(id);
+        }
+    }
+
+    fn clear_selection(&mut self) {
+        let first = self
+            .rows()
+            .into_iter()
+            .find(|item| self.multi.contains(&item.id))
+            .map(|item| item.id);
+        self.multi.clear();
+        self.selected = first
+            .or(self.selected)
+            .or_else(|| self.rows().first().map(|item| item.id));
+    }
+
+    fn select_all(&mut self) {
+        let mut seen: HashSet<_> = self.multi.iter().copied().collect();
+        let ids: Vec<_> = self
+            .rows()
+            .into_iter()
+            .filter_map(|item| seen.insert(item.id).then_some(item.id))
+            .collect();
+        self.multi.extend(ids);
+        self.selected = None;
+    }
+
+    fn auto_search(&self) -> bool {
+        !cfg!(target_os = "windows") && self.auto_focus_search.unwrap_or(true)
+    }
+
+    fn queue_search_focus(&mut self) {
+        self.focus_search_pending = true;
+        self.focus_epoch = self.focus_epoch.wrapping_add(1);
+    }
+
+    fn focus_search(&mut self, tx: Option<&mut Tx>, select: bool) {
+        if cfg!(target_os = "windows") && !self.keyboard_search {
+            self.focus_request = self.focus_request.wrapping_add(1);
+            self.request(
+                Request::SearchFocus(self.focus_request),
+                "set_clipboard_window_editing",
+                json!({"editing": true}),
+            );
+        } else {
+            self.search_focus(true);
+            if let Some(tx) = tx {
+                tx.focus(SEARCH_KEY, true);
+                if select {
+                    tx.select_all_text(SEARCH_KEY);
+                }
+            } else {
+                self.queue_search_focus();
+            }
+        }
+    }
+
+    fn input_focus(&mut self, search: bool, focused: bool) {
+        if search {
+            if focused {
+                self.editing_release_at = None;
+                self.search_focus(true);
+            } else if cfg!(target_os = "windows") && self.keyboard_search {
+                self.keyboard_search = false;
+                self.editing_release_at = Some(Instant::now() + Duration::from_millis(80));
+            }
+        } else if cfg!(target_os = "windows") {
+            if focused {
+                self.keyboard_search = false;
+                self.editing_release_at = None;
+                self.request(
+                    Request::OtherEditing,
+                    "set_clipboard_window_editing",
+                    json!({ "editing": true }),
+                );
+            } else {
+                self.editing_release_at = Some(Instant::now() + Duration::from_millis(80));
+            }
+        }
+    }
+
+    fn search_focus(&mut self, focused: bool) {
+        if self.keyboard_search != focused {
+            if !focused {
+                self.focus_request = self.focus_request.wrapping_add(1);
+            }
+            self.keyboard_search = focused;
+            if cfg!(target_os = "windows") {
+                let request = if focused {
+                    Request::SearchFocus(self.focus_request)
+                } else {
+                    Request::NavigationRelease(self.focus_request)
+                };
+                self.request(
+                    request,
+                    "set_clipboard_window_editing",
+                    json!({ "editing": focused }),
+                );
+            }
+        }
+    }
+
+    fn move_selection(&mut self, delta: i32) {
+        let rows = self.rows();
+        let current = self
+            .selected
+            .and_then(|selected| rows.iter().position(|item| item.id == selected));
+        let index = current.map_or(0, |i| (i as i32 + delta).max(0) as usize);
+        let id = rows.get(index).or_else(|| rows.last()).map(|row| row.id);
+        let near_bottom = rows.len().saturating_sub(index) <= 4;
+        let near_top = index <= 3;
+        if let Some(id) = id {
+            self.multi.clear();
+            self.selected = Some(id);
+            self.defer_refresh();
+            self.queue_scroll(ScrollRequest::Reveal(id));
+        }
+        if near_bottom {
+            self.load_older();
+        }
+        if near_top && delta < 0 && self.nearby.is_some() {
+            self.load_timeline(TimelineRequest::Newer, None);
+        }
+    }
+
+    fn queue_scroll(&mut self, request: ScrollRequest) {
+        self.scroll_epoch = self.scroll_epoch.wrapping_add(1);
+        self.scroll_request = Some(request);
+        if let ScrollRequest::Offset(offset) = request {
+            self.scroll = offset;
+        }
+    }
+
+    fn list_width(&self) -> f32 {
+        if self.viewport_width > 0.0 {
+            self.viewport_width
+        } else {
+            540.0
+        }
+    }
+
+    fn list_height(&self) -> f32 {
+        if self.viewport_height > 0.0 {
+            self.viewport_height
+        } else {
+            650.0
+        }
+    }
+
+    fn row_height(&self, item: &Item) -> f32 {
+        let content = if item.sensitive {
+            if item.kind == Kind::Image {
+                104.0
+            } else {
+                58.0
+            }
+        } else {
+            match item.kind {
+                Kind::Image => 104.0,
+                Kind::Html => 90.0,
+                Kind::Files => match item.item_count {
+                    0 => 55.0,
+                    1 => 70.0,
+                    2 => 95.0,
+                    _ => 121.0,
+                },
+                Kind::Text if code_like(&item.preview) => 72.0,
+                Kind::Text => {
+                    let usable = (self.list_width() - 66.0).max(150.0);
+                    let approximate: f32 = item
+                        .preview
+                        .chars()
+                        .map(|ch| if ch.is_ascii() { 7.0 } else { 14.0 })
+                        .sum();
+                    if approximate > usable { 59.0 } else { 40.0 }
+                }
+            }
+        };
+        content + 44.0
+    }
+
+    fn viewport_changed(&mut self, width: f32, height: f32, scale: f32, system_dark: bool) {
+        let rerender =
+            (self.list_width() - width).abs() >= 0.5 || (self.scale - scale).abs() > 0.05;
+        let dark = self.dark();
+        self.viewport_width = width;
+        self.viewport_height = height;
+        self.scale = scale;
+        self.system_dark = system_dark;
+        if rerender || self.dark() != dark {
+            self.invalidate_html();
+        }
+        self.prefetch();
+    }
+
+    fn scrolled(&mut self, offset: f32) {
+        self.scroll = offset.max(0.0);
+        self.prefetch();
+        let height = self.list_height();
+        let end: f32 = self.rows().iter().map(|row| self.row_height(row)).sum();
+        if offset + height * 1.75 >= end {
+            self.load_older();
+        }
+        if offset < height * 0.75 && self.nearby.is_some() {
+            self.load_timeline(TimelineRequest::Newer, None);
+        }
+    }
+
+    fn quick_ids(&self) -> Vec<u64> {
+        let mut y = 8.0;
+        let height = self.list_height();
+        let mut ids = Vec::new();
+        for item in self.rows() {
+            let row_height = self.row_height(item);
+            let visible = (y + row_height - 8.0).min(self.scroll + height) - y.max(self.scroll);
+            if visible >= (row_height - 8.0).min(height) * 0.5 {
+                ids.push(item.id);
+                if ids.len() >= 9 {
+                    break;
+                }
+            }
+            y += row_height;
+            if y >= self.scroll + height {
+                break;
+            }
+        }
+        ids
+    }
+
+    fn prefetch(&mut self) {
+        let mut offset = 8.0;
+        let span = self.list_height().max(320.0);
+        let ids: Vec<_> = self
+            .rows()
+            .into_iter()
+            .filter_map(|item| {
+                let height = self.row_height(item);
+                let visible = offset + height >= self.scroll - span * 0.5
+                    && offset <= self.scroll + span * 1.75;
+                offset += height;
+                if visible && !item.sensitive && item.kind != Kind::Text {
+                    Some((item.id, item.updated_at_ms, item.kind))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (id, revision, kind) in ids {
+            if self
+                .row_assets
+                .get(&id)
+                .is_some_and(|cached| cached.revision == revision)
+            {
+                continue;
+            }
+            self.row_assets.insert(
+                id,
+                RowPreview {
+                    revision,
+                    ..RowPreview::default()
+                },
+            );
+            self.rendered_rows.remove(&id);
+            self.rendering_rows.remove(&id);
+            let command = match kind {
+                Kind::Html => "clipboard_html_preview",
+                Kind::Image => "clipboard_thumbnail",
+                Kind::Files => "clipboard_file_names",
+                Kind::Text => continue,
+            };
+            self.request(
+                Request::Row(id, revision, kind),
+                command,
+                json!({ "id": id }),
+            );
+        }
+        self.prefetch_html();
+        if self.row_assets.len() > 144 {
+            let mut offset = 8.0;
+            let live: HashSet<_> = self
+                .rows()
+                .into_iter()
+                .filter_map(|item| {
+                    let top = offset;
+                    offset += self.row_height(item);
+                    (offset >= self.scroll - span * 2.0 && top <= self.scroll + span * 3.0)
+                        .then_some(item.id)
+                })
+                .collect();
+            self.row_assets.retain(|id, _| live.contains(id));
+            self.rendered_rows.retain(|id, _| live.contains(id));
+            self.rendering_rows.retain(|id| live.contains(id));
+        }
+    }
+
+    fn visible_anchor(&self) -> Option<(u64, f32)> {
+        let mut y = 8.0;
+        for item in self.rows() {
+            let end = y + self.row_height(item);
+            if end > self.scroll {
+                return Some((item.id, y - self.scroll));
+            }
+            y = end;
+        }
+        None
+    }
+
+    fn row_start(&self, id: u64) -> Option<f32> {
+        let mut y = 8.0;
+        for item in self.rows() {
+            if item.id == id {
+                return Some(y);
+            }
+            y += self.row_height(item);
+        }
+        None
+    }
+
+    fn load_older(&mut self) {
+        if self.nearby.is_some() {
+            self.load_timeline(TimelineRequest::Older, None);
+        } else {
+            self.load(true, true);
+        }
+    }
+
+    fn snapshot(&self) -> SearchSnapshot {
+        SearchSnapshot {
+            search: self.search.clone(),
+            filter: self.filter,
+            label: self.label.clone(),
+            items: self.items.clone(),
+            cursor: self.cursor.clone(),
+            total: self.total,
+            selected: self.selected,
+            multi: self.multi.clone(),
+            scroll: self.scroll,
+            keyboard_search: self.keyboard_search,
+        }
+    }
+
+    fn load_timeline(&mut self, mode: TimelineRequest, target: Option<u64>) {
+        if self.drag_busy() {
+            return;
+        }
+        let (sort, position) = match mode {
+            TimelineRequest::Around => {
+                let Some(id) = target else {
+                    return;
+                };
+                if self.nearby.is_none() {
+                    self.pending_snapshot = Some(self.snapshot());
+                }
+                (self.sort.clone(), json!({"type": "around", "id": id}))
+            }
+            _ => {
+                let Some(nearby) = &self.nearby else {
+                    return;
+                };
+                if self.loading {
+                    return;
+                }
+                let position = match mode {
+                    TimelineRequest::Refresh => {
+                        json!({"type": "around", "id": nearby.anchor["id"]})
+                    }
+                    TimelineRequest::Older if !nearby.older.is_null() => {
+                        json!({"type": "older", "cursor": nearby.older})
+                    }
+                    TimelineRequest::Newer if !nearby.newer.is_null() => {
+                        json!({"type": "newer", "cursor": nearby.newer})
+                    }
+                    _ => return,
+                };
+                (nearby.sort.clone(), position)
+            }
+        };
+        self.generation = self.generation.wrapping_add(1);
+        self.loading = true;
+        self.error.clear();
+        self.request(Request::Timeline(self.generation, mode), "clipboard_timeline",
+            json!({"position": position, "sortBy": if sort.is_empty() { "updatedAt" } else { &sort }, "limit": if matches!(mode, TimelineRequest::Around | TimelineRequest::Refresh) { 30 } else { PAGE }}));
+    }
+
+    fn timeline_loaded(&mut self, mode: TimelineRequest, page: Timeline) {
+        self.loading = false;
+        let anchor = page.anchor["id"].as_u64();
+        match mode {
+            TimelineRequest::Around => {
+                if anchor.is_none() {
+                    self.error = self
+                        .tr(
+                            "这条记录已被删除或清理，无法查看附近记录。",
+                            "This record is unavailable.",
+                        )
+                        .into();
+                    self.pending_snapshot = None;
+                    return;
+                }
+                let snapshot = self
+                    .pending_snapshot
+                    .take()
+                    .or_else(|| self.nearby.take().map(|n| n.snapshot));
+                if let Some(snapshot) = snapshot {
+                    self.nearby = Some(Nearby {
+                        snapshot,
+                        sort: self.sort.clone(),
+                        anchor: page.anchor,
+                        newer: page.newer_cursor,
+                        older: page.older_cursor,
+                        updated: false,
+                    });
+                }
+                self.search.clear();
+                self.inputs.remove(SEARCH_KEY);
+                self.filter = Filter::All;
+                self.label = None;
+                self.multi.clear();
+                self.items = page.entries;
+                self.selected = anchor;
+                self.timeline_target = anchor;
+                self.keyboard_search = false;
+                if let Some(id) = anchor {
+                    self.queue_scroll(ScrollRequest::Center(id));
+                }
+            }
+            TimelineRequest::Refresh => {
+                if anchor.is_none() {
+                    self.return_to_search();
+                    return;
+                }
+                self.items = page.entries;
+                if let Some(nearby) = &mut self.nearby {
+                    nearby.newer = page.newer_cursor;
+                    nearby.older = page.older_cursor;
+                    nearby.updated = false;
+                }
+                if let Some(id) = anchor {
+                    self.queue_scroll(ScrollRequest::Center(id));
+                }
+            }
+            TimelineRequest::Newer | TimelineRequest::Older => {
+                let newer = matches!(mode, TimelineRequest::Newer);
+                let mut seen: HashSet<_> = self.items.iter().map(|item| item.id).collect();
+                let added: Vec<_> = page
+                    .entries
+                    .into_iter()
+                    .filter(|item| seen.insert(item.id))
+                    .collect();
+                if newer {
+                    let amount: f32 = added.iter().map(|item| self.row_height(item)).sum();
+                    let mut entries = added;
+                    entries.append(&mut self.items);
+                    self.items = entries;
+                    self.queue_scroll(ScrollRequest::Offset(self.scroll + amount));
+                } else {
+                    self.items.extend(added);
+                }
+                if let Some(nearby) = &mut self.nearby {
+                    if newer {
+                        nearby.newer = page.newer_cursor;
+                    } else {
+                        nearby.older = page.older_cursor;
+                    }
+                }
+            }
+        }
+        self.total = Some(page.total_count);
+        self.reconcile_selection();
+        self.prefetch();
+        self.refresh_origins();
+    }
+
+    fn return_to_search(&mut self) {
+        let Some(nearby) = self.nearby.take() else {
+            return;
+        };
+        self.generation = self.generation.wrapping_add(1);
+        self.loading = false;
+        let previous = nearby.snapshot;
+        self.timeline_target = None;
+        self.search = previous.search;
+        self.inputs.remove(SEARCH_KEY);
+        self.filter = previous.filter;
+        self.label = previous.label;
+        self.items = previous.items;
+        self.cursor = previous.cursor;
+        self.total = previous.total;
+        self.selected = previous.selected;
+        self.multi = previous.multi;
+        self.keyboard_search = previous.keyboard_search;
+        if previous.keyboard_search {
+            self.queue_search_focus();
+        }
+        self.queue_scroll(ScrollRequest::Offset(previous.scroll));
+        self.prefetch();
+        self.query_pins();
+        self.refresh_dirty = true;
+    }
+
+    fn open_preview(&mut self, id: u64) {
+        let Some(item) = self.record(id).cloned() else {
+            return;
+        };
+        self.serial = self.serial.wrapping_add(1);
+        let serial = self.serial;
+        self.paste_error.clear();
+        self.preview_pixels = None;
+        let kind = item.kind;
+        let sensitive = item.sensitive;
+        self.preview = Some(Preview::new(item, serial));
+        if sensitive {
+            return;
+        }
+        let command = match kind {
+            Kind::Text | Kind::Html => "clipboard_text_preview",
+            Kind::Image => "clipboard_image_preview",
+            Kind::Files => "clipboard_file_names",
+        };
+        self.request(
+            Request::Preview(serial, kind),
+            command,
+            json!({"id": id, "format": null}),
+        );
+        if kind == Kind::Image {
+            if let Some(preview) = &mut self.preview {
+                preview.ocr_visible = true;
+            }
+            self.fetch_ocr();
+        }
+    }
+
+    fn close_preview(&mut self) {
+        self.preview = None;
+        self.preview_pixels = None;
+        self.inputs.remove("clipboard-preview-source");
+    }
+
+    fn fetch_ocr(&mut self) {
+        let Some(preview) = &mut self.preview else {
+            return;
+        };
+        let serial = preview.serial;
+        if self
+            .requests
+            .values()
+            .any(|request| matches!(request, Request::Ocr(id) if *id == serial))
+        {
+            return;
+        }
+        preview.ocr_error = false;
+        let id = preview.item.id;
+        self.request(
+            Request::Ocr(serial),
+            "clipboard_image_ocr",
+            json!({ "id": id }),
+        );
+    }
+
+    fn render_row(&mut self, id: u64, revision: i64, html: String) {
+        if !self.rendering_rows.insert(id) {
+            return;
+        }
+        self.host.render_html(
+            format!(
+                "row:{id}:{revision}:{}:{}",
+                self.dark(),
+                self.html_width(false)
+            ),
+            html,
+            self.html_width(false),
+            70,
+            self.dark(),
+            self.scale.max(1.0),
+        );
+    }
+
+    fn html_width(&self, dialog: bool) -> u32 {
+        (self.list_width().max(280.0) - if dialog { 58.0 } else { 50.0 }).max(100.0) as u32
+    }
+
+    fn html_preview_tag(&self, serial: u64) -> String {
+        format!("preview:{serial}:{}:{}", self.dark(), self.html_width(true))
+    }
+
+    fn render_preview(&self) {
+        if let Some(preview) = &self.preview
+            && let Some(html) = preview
+                .text
+                .as_ref()
+                .and_then(|value| value.safe_html.clone())
+        {
+            self.host.render_html(
+                self.html_preview_tag(preview.serial),
+                html,
+                self.html_width(true),
+                1800,
+                self.dark(),
+                self.scale.max(1.0),
+            );
+        }
+    }
+
+    fn invalidate_html(&mut self) {
+        self.rendered_rows.clear();
+        self.rendering_rows.clear();
+        self.preview_pixels = None;
+        self.prefetch_html();
+        self.render_preview();
+    }
+
+    fn prefetch_html(&mut self) {
+        let rows: Vec<_> = self
+            .quick_ids()
+            .into_iter()
+            .filter_map(|id| {
+                if self.rendered_rows.contains_key(&id) || self.rendering_rows.contains(&id) {
+                    return None;
+                }
+                let row = self.row_assets.get(&id)?;
+                Some((id, row.revision, row.html.clone()?))
+            })
+            .collect();
+        for (id, revision, html) in rows {
+            self.render_row(id, revision, html);
+        }
+    }
+
+    pub fn rendered(&mut self, tag: String, result: Result<crate::Preview, String>) {
+        if !self.visible {
+            return;
+        }
+        let mut fields = tag.split(':');
+        match (fields.next(), fields.next()) {
+            (Some("row"), Some(id)) => {
+                let Ok(id) = id.parse::<u64>() else {
+                    return;
+                };
+                let revision = fields.next().and_then(|v| v.parse::<i64>().ok());
+                let dark = fields.next().and_then(|v| v.parse::<bool>().ok());
+                let width = fields.next().and_then(|v| v.parse::<u32>().ok());
+                if dark == Some(self.dark())
+                    && width == Some(self.html_width(false))
+                    && self.row_assets.get(&id).map(|v| v.revision) == revision
+                {
+                    self.rendering_rows.remove(&id);
+                    if let Ok(pixels) = result {
+                        self.rendered_rows.insert(id, pixels);
+                    }
+                }
+            }
+            (Some("preview"), Some(serial)) => {
+                let serial = serial.parse::<u64>().ok();
+                let dark = fields.next().and_then(|v| v.parse::<bool>().ok());
+                let width = fields.next().and_then(|v| v.parse::<u32>().ok());
+                if dark == Some(self.dark())
+                    && width == Some(self.html_width(true))
+                    && self.preview.as_ref().map(|v| v.serial) == serial
+                {
+                    if let Some(preview) = &mut self.preview {
+                        preview.selection = result
+                            .as_ref()
+                            .ok()
+                            .and_then(|pixels| pixels.selection.clone())
+                            .unwrap_or_default();
+                    }
+                    self.preview_pixels = result.ok();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn edit(&mut self, id: u64, confirmed: bool) {
+        let Some(item) = self.record(id) else {
+            return;
+        };
+        if !item.available || item.kind == Kind::Files {
+            self.error = self
+                .tr("此条目暂不支持编辑。", "This item cannot be edited.")
+                .into();
+            return;
+        }
+        let plain_copy = item.kind == Kind::Html;
+        if plain_copy && !confirmed {
+            self.editing_html = Some(id);
+        } else {
+            self.action(
+                "clipboard_editor_open",
+                json!({ "id": id, "plainCopy": plain_copy }),
+                Completion::Editor,
+            );
+        }
+    }
+
+    fn paste_item(&mut self, id: u64, mode: &str) {
+        if self.pasting || self.drag_busy() || self.click_suppressed() {
+            return;
+        }
+        let Some(item) = self.record(id) else {
+            return;
+        };
+        if !item.available {
+            return;
+        }
+        if item.kind == Kind::Files && mode == "plain_text" {
+            self.paste_error = self
+                .tr(
+                    "文件条目不能粘贴为文本",
+                    "File items cannot be pasted as text.",
+                )
+                .into();
+            return;
+        }
+        let close_preview = item.kind == Kind::Files || item.kind.is_text();
+        self.ocr_pasting = item.kind == Kind::Image && mode == "plain_text";
+        self.pasting = true;
+        self.paste_error.clear();
+        self.action(
+            "clipboard_paste_record_as",
+            json!({ "id": id, "mode": mode }),
+            Completion::Paste {
+                clear_selection: false,
+                close_preview,
+            },
+        );
+    }
+
+    fn paste_selected(&mut self, plain: bool) {
+        if self.multi.is_empty() {
+            if let Some(id) = self.selected {
+                self.paste_item(id, if plain { "plain_text" } else { "source" });
+            }
+            return;
+        }
+        if self.pasting || self.drag_busy() {
+            return;
+        }
+        let (available, combined) = self.multi_availability();
+        if !available {
+            self.paste_error = self
+                .tr(
+                    "多选粘贴仅支持可用的文本和图片",
+                    "Multi-item paste supports available text and images.",
+                )
+                .into();
+            return;
+        }
+        self.pasting = true;
+        self.paste_error.clear();
+        self.action(
+            "clipboard_paste_records",
+            json!({ "ids": self.multi, "sequential": !combined }),
+            Completion::Paste {
+                clear_selection: true,
+                close_preview: false,
+            },
+        );
+    }
+
+    fn multi_availability(&self) -> (bool, bool) {
+        let records: HashMap<_, _> = self
+            .rows()
+            .into_iter()
+            .map(|item| (item.id, item))
+            .collect();
+        let available = !self.multi.is_empty()
+            && self.multi.iter().all(|id| {
+                records
+                    .get(id)
+                    .is_some_and(|item| item.available && item.kind != Kind::Files)
+            });
+        let combined = available && self.multi.iter().all(|id| records[id].kind.is_text());
+        (available, combined)
+    }
+
+    fn continuous(&mut self) {
+        if self.pasting || self.multi.is_empty() || self.drag_busy() {
+            return;
+        }
+        let records: HashMap<_, _> = self
+            .rows()
+            .into_iter()
+            .map(|item| (item.id, item))
+            .collect();
+        let items: Vec<_> = self
+            .multi
+            .iter()
+            .filter_map(|id| records.get(id))
+            .map(|item| json!({ "id": item.id, "preview": item.preview }))
+            .collect();
+        if items.len() != self.multi.len() {
+            return;
+        }
+        self.pasting = true;
+        self.paste_error.clear();
+        self.action(
+            "clipboard_start_continuous_paste",
+            json!({ "items": items }),
+            Completion::Continuous,
+        );
+    }
+
+    fn paste_text(&mut self, content: String) {
+        if self.pasting || self.drag_busy() || content.is_empty() {
+            return;
+        }
+        self.pasting = true;
+        self.paste_error.clear();
+        self.action(
+            "clipboard_paste_text",
+            json!({ "content": content }),
+            Completion::Paste {
+                clear_selection: false,
+                close_preview: true,
+            },
+        );
+    }
+
+    fn copy_text(&mut self, content: String) {
+        if content.is_empty() {
+            return;
+        }
+        self.action(
+            "clipboard_copy_text",
+            json!({ "content": content }),
+            Completion::ClosePreview,
+        );
+    }
+
+    fn delete_selected(&mut self) {
+        if self.multi.is_empty() || self.pasting {
+            return;
+        }
+        self.pending_delete = false;
+        self.pasting = true;
+        self.action(
+            "clipboard_delete_records",
+            json!({ "ids": self.multi }),
+            Completion::DeleteSelected,
+        );
+    }
+
+    fn favorite(&mut self, id: u64) {
+        if let Some(item) = self.record(id) {
+            self.action(
+                "clipboard_set_favorite",
+                json!({ "id": id, "favorite": !item.favorite }),
+                Completion::Reload,
+            );
+        }
+    }
+
+    fn toggle_pinned(&mut self) {
+        self.pinned = !self.pinned;
+        self.request(
+            Request::SetPinned(self.pinned),
+            "set_clipboard_window_pinned",
+            json!({"pinned": self.pinned}),
+        );
+    }
+
+    fn open_labels(&mut self, item: Option<u64>) {
+        let selected = item
+            .and_then(|id| self.record(id))
+            .map(|item| item.labels.iter().map(|label| label.id.clone()).collect())
+            .unwrap_or_default();
+        self.label_menu = false;
+        self.label_menu_pinned = false;
+        self.inputs.remove("clipboard-new-label");
+        self.inputs.remove("clipboard-label-color");
+        self.labeling = Some(LabelDialog {
+            item,
+            selected,
+            name: String::new(),
+            color: "#5B5FF0".into(),
+            ..LabelDialog::default()
+        });
+        self.request(Request::Labels, "clipboard_labels", json!({}));
+    }
+
+    fn save_labels(&mut self) {
+        let Some(dialog) = &self.labeling else {
+            return;
+        };
+        if let Some(id) = dialog.item {
+            self.action(
+                "clipboard_set_labels",
+                json!({ "id": id, "labelIds": dialog.selected }),
+                Completion::LabelsSaved,
+            );
+        } else {
+            self.labeling = None;
+        }
+    }
+
+    fn create_label(&mut self) {
+        let Some(dialog) = &self.labeling else {
+            return;
+        };
+        if !dialog.name.trim().is_empty() {
+            self.action(
+                "clipboard_create_label",
+                json!({ "name": dialog.name.trim(), "color": dialog.color }),
+                Completion::LabelCreated,
+            );
+        }
+    }
+
+    fn open_label_menu(&mut self, pinned: bool) {
+        self.label_menu_close = None;
+        if self.label_menu && pinned && self.label_menu_pinned {
+            self.label_menu_pinned = false;
+            self.label_menu = false;
+            return;
+        }
+        if !self.label_menu {
+            self.label_search.clear();
+            self.inputs.remove("clipboard-label-search");
+            self.active_label = 0;
+            self.request(Request::Labels, "clipboard_labels", json!({}));
+        }
+        self.label_menu = true;
+        self.label_menu_pinned |= pinned;
+    }
+
+    fn matching_labels(&self) -> Vec<&Label> {
+        let query = self.label_search.trim().to_lowercase();
+        self.labels
+            .iter()
+            .filter(|label| label.name.to_lowercase().contains(&query))
+            .collect()
+    }
+
+    fn open_menu(&mut self, id: u64, x: f32, y: f32) {
+        if self.record(id).is_none() {
+            return;
+        }
+        self.menu_action_wait = None;
+        self.defer_refresh();
+        self.selected = Some(id);
+        self.search_focus(false);
+        self.menu = Some(Menu {
+            id,
+            x,
+            y,
+            page: MenuPage::Root,
+            active: 0,
+            parent_active: 0,
+        });
+        self.menu_pin_ids = self.app_pin_ids.clone();
+        self.sync_menu();
+        self.request(Request::Labels, "clipboard_labels", json!({}));
+        self.query_target();
+        self.query_menu_pins(id);
+        if self.record(id).is_some_and(|item| item.kind == Kind::Files) {
+            self.request(Request::Peers, "get_transfer_state", json!({}));
+        }
+    }
+
+    fn query_menu_pins(&mut self, id: u64) {
+        if let Some(target) = self.target.clone() {
+            self.request(
+                Request::MenuPins(id, target.id.clone()),
+                "clipboard_app_pins",
+                json!({ "appId": target.id, "search": "", "labelIds": [] }),
+            );
+        }
+    }
+
+    fn close_menu(&mut self) {
+        self.menu = None;
+        self.sync_menu();
+    }
+
+    fn sync_menu(&mut self) {
+        if self.menu_host_pending.is_some() {
+            return;
+        }
+        let desired = self.menu.is_some();
+        if desired != self.menu_host_open {
+            self.menu_host_pending = Some(desired);
+            self.request(
+                Request::MenuSync(desired),
+                "set_clipboard_context_menu_open",
+                json!({ "open": desired }),
+            );
+        } else if !desired && let Some((id, action)) = self.menu_action_wait.take() {
+            self.execute_menu_action(id, action);
+        }
+    }
+
+    fn menu_back(&mut self) {
+        if let Some(menu) = &mut self.menu {
+            menu.page = MenuPage::Root;
+            menu.active = menu.parent_active;
+        }
+    }
+
+    fn menu_entries(&self, page: MenuPage, item: &Item) -> Vec<MenuEntry> {
+        let action = MenuEntry::action;
+        let paste = |label, mode, enabled| {
+            MenuEntry::action(label, "", Action::Paste(mode)).enabled(enabled)
+        };
+        let separator = MenuEntry::separator;
+        match page {
+            MenuPage::Paste => {
+                let mut entries = vec![
+                    paste(
+                        self.tr("原格式", "Original Format"),
+                        "source",
+                        item.available,
+                    ),
+                    paste(
+                        if item.kind == Kind::Image {
+                            self.tr("识别文字（OCR）", "Recognize Text (OCR)")
+                        } else {
+                            self.tr("纯文本", "Plain Text")
+                        },
+                        "plain_text",
+                        item.available && item.kind != Kind::Files,
+                    ),
+                ];
+                if item.kind.is_text() {
+                    entries.extend([
+                        separator(),
+                        action(
+                            self.tr("模拟键盘输入", "Type as Keystrokes"),
+                            "",
+                            Action::Type,
+                        )
+                        .enabled(item.available),
+                    ]);
+                }
+                if item.kind == Kind::Image {
+                    entries.extend([
+                        separator(),
+                        paste("JPG", "image_jpg", item.available),
+                        paste("PNG", "image_png", item.available),
+                    ]);
+                }
+                if item.kind == Kind::Html {
+                    entries.push(paste(
+                        self.tr("带格式文本", "Rich Text"),
+                        "rich_text",
+                        item.available,
+                    ));
+                }
+                if matches!(item.text_syntax.as_str(), Some("json" | "yaml")) {
+                    entries.extend([
+                        separator(),
+                        paste(
+                            self.tr("压缩 JSON", "Compact JSON"),
+                            "json_compact",
+                            item.available,
+                        ),
+                        paste(
+                            self.tr("格式化 JSON", "Formatted JSON"),
+                            "json_formatted",
+                            item.available,
+                        ),
+                    ]);
+                    if item.text_syntax == "json" {
+                        entries.push(paste("YAML", "yaml", item.available));
+                    }
+                }
+                entries
+            }
+            MenuPage::Labels => {
+                let mut entries: Vec<_> = self
+                    .labels
+                    .iter()
+                    .map(|label| {
+                        let attached = item.labels.iter().any(|current| current.id == label.id);
+                        let mut entry = action(
+                            label.name.as_str(),
+                            "",
+                            Action::SetLabel(label.id.clone(), !attached),
+                        );
+                        entry.checked = attached;
+                        entry
+                    })
+                    .collect();
+                if !entries.is_empty() {
+                    entries.push(separator());
+                }
+                entries.push(action(
+                    self.tr("新建或管理标签…", "New or Manage Labels…"),
+                    "",
+                    Action::ManageLabels,
+                ));
+                entries
+            }
+            MenuPage::Send => {
+                let mut entries: Vec<_> = self
+                    .peers
+                    .iter()
+                    .filter(|peer| peer.paired)
+                    .map(|peer| action(peer.name.as_str(), "", Action::Send(peer.id.clone())))
+                    .collect();
+                if entries.is_empty() {
+                    entries.push(
+                        action(
+                            self.tr("没有可用的附近设备", "No nearby devices"),
+                            "",
+                            Action::Delete,
+                        )
+                        .enabled(false),
+                    );
+                }
+                entries
+            }
+            MenuPage::Root => {
+                let mut entries = vec![
+                    action(
+                        self.tr("插入到当前应用", "Insert into Current App"),
+                        "menu-insert",
+                        Action::Paste("source"),
+                    )
+                    .enabled(item.available),
+                    action(
+                        self.tr("粘贴为", "Paste As"),
+                        "",
+                        Action::Submenu(MenuPage::Paste),
+                    ),
+                    action(
+                        self.tr("复制到剪贴板", "Copy to Clipboard"),
+                        "copy",
+                        Action::Copy,
+                    )
+                    .enabled(item.available),
+                ];
+                if item.kind.is_text() {
+                    entries.push(separator());
+                    entries.push(
+                        action(
+                            self.tr("添加到集合…", "Add to Collection…"),
+                            "collection",
+                            Action::Collect,
+                        )
+                        .enabled(item.available),
+                    );
+                    entries.push(action(
+                        self.tr("预览与选择…", "Preview and Select…"),
+                        "",
+                        Action::Preview,
+                    ));
+                }
+                let edit = match item.kind {
+                    Kind::Html => self.tr("编辑纯文本副本…", "Edit Plain Text Copy…"),
+                    Kind::Image => self.tr("编辑图片…", "Edit Image…"),
+                    Kind::Files => self.tr("文件暂不支持编辑", "Files Cannot Be Edited"),
+                    Kind::Text => self.tr("编辑文本…", "Edit Text…"),
+                };
+                entries.push(
+                    action(edit, "edit", Action::Edit)
+                        .enabled(item.available && item.kind != Kind::Files),
+                );
+                if self.origins.contains_key(&item.id) {
+                    entries.push(action(
+                        self.tr("查看原记录", "View Original"),
+                        "",
+                        Action::Original,
+                    ));
+                }
+                if !self.search.trim().is_empty() && self.search_due.is_none() && !self.loading {
+                    entries.push(action(
+                        self.tr("查看附近记录", "View Nearby Records"),
+                        "",
+                        Action::Nearby,
+                    ));
+                }
+                let pin = self.target.as_ref().map_or_else(
+                    || self.tr("在当前应用中置顶", "Pin in Current App").to_owned(),
+                    |app| {
+                        if self.menu_pin_ids.contains(&item.id) {
+                            if self.tr("zh", "en") == "zh" {
+                                format!("取消在 {} 中置顶", app.name)
+                            } else {
+                                format!("Unpin in {}", app.name)
+                            }
+                        } else if self.tr("zh", "en") == "zh" {
+                            format!("在 {} 中置顶", app.name)
+                        } else {
+                            format!("Pin in {}", app.name)
+                        }
+                    },
+                );
+                entries.push(separator());
+                entries.push(
+                    MenuEntry::action(pin, "pin", Action::Pin).enabled(self.target.is_some()),
+                );
+                entries.push(action(
+                    if item.favorite {
+                        self.tr("取消收藏", "Remove Favorite")
+                    } else {
+                        self.tr("收藏", "Favorite")
+                    },
+                    "star",
+                    Action::Favorite,
+                ));
+                entries.push(action(
+                    self.tr("添加到标签", "Add to Label"),
+                    "label",
+                    Action::Submenu(MenuPage::Labels),
+                ));
+                if item.kind == Kind::Files {
+                    entries.push(action(
+                        self.tr("发送到", "Send To"),
+                        "",
+                        Action::Submenu(MenuPage::Send),
+                    ));
+                }
+                entries.push(separator());
+                let mut delete = action(
+                    self.tr("删除记录", "Delete Record"),
+                    "delete",
+                    Action::Delete,
+                );
+                delete.destructive = true;
+                entries.push(delete);
+                entries
+            }
+        }
+    }
+
+    fn menu_action(&mut self, action: Action) {
+        let Some(id) = self.menu.as_ref().map(|menu| menu.id) else {
+            return;
+        };
+        if let Action::Submenu(page) = action {
+            if let Some(menu) = &mut self.menu {
+                menu.parent_active = menu.active;
+                menu.page = page;
+                menu.active = 0;
+            }
+            return;
+        }
+        self.menu_action_wait = Some((id, action));
+        self.close_menu();
+    }
+
+    fn execute_menu_action(&mut self, id: u64, action: Action) {
+        match action {
+            Action::Submenu(_) => {}
+            Action::Paste(mode) => self.paste_item(id, mode),
+            Action::Type if !self.pasting => {
+                self.pasting = true;
+                self.paste_error.clear();
+                self.action(
+                    "clipboard_type_record_as_keys",
+                    json!({"id": id}),
+                    Completion::Paste {
+                        clear_selection: false,
+                        close_preview: false,
+                    },
+                );
+            }
+            Action::Type => {}
+            Action::Copy => self.action(
+                "clipboard_copy_record",
+                json!({"id": id}),
+                Completion::ErrorOnly,
+            ),
+            Action::Collect => self.capture_collection(vec![id], true),
+            Action::Preview => self.open_preview(id),
+            Action::Edit => self.edit(id, false),
+            Action::Original => {
+                if let Some(id) = self.origins.get(&id).copied() {
+                    self.load_timeline(TimelineRequest::Around, Some(id));
+                }
+            }
+            Action::Nearby => self.load_timeline(TimelineRequest::Around, Some(id)),
+            Action::Pin => {
+                if let Some(target) = &self.target {
+                    self.action(
+                        "clipboard_set_app_pin",
+                        json!({
+                            "id": id, "appId": target.id, "pinned": !self.menu_pin_ids.contains(&id)
+                        }),
+                        Completion::Reload,
+                    );
+                }
+            }
+            Action::Favorite => self.favorite(id),
+            Action::ManageLabels => self.open_labels(Some(id)),
+            Action::SetLabel(label, attached) => self.action(
+                "clipboard_set_label_membership",
+                json!({"id": id, "labelId": label, "attached": attached}),
+                Completion::Reload,
+            ),
+            Action::Send(peer) => self.action(
+                "clipboard_send_files",
+                json!({"id": id, "peerId": peer}),
+                Completion::ErrorOnly,
+            ),
+            Action::Delete => self.action(
+                "clipboard_delete_record",
+                json!({"id": id}),
+                Completion::Reload,
+            ),
+        }
+    }
+
+    fn begin_drag(&mut self, id: u64, mode: &'static str, text: Option<String>) {
+        if self.pasting || self.drag_busy() || !self.record(id).is_some_and(|item| item.available) {
+            return;
+        }
+        self.serial = self.serial.wrapping_add(1);
+        let serial = self.serial;
+        let ids = if text.is_none() && self.preview.is_none() && self.multi.contains(&id) {
+            self.multi.clone()
+        } else {
+            vec![id]
+        };
+        let selection = text.map(|text| json!({ "id": id, "text": text }));
+        let args = json!({"ids": ids, "mode": mode, "selection": selection});
+        self.drag = Some(Drag {
+            serial,
+            pending: true,
+            ..Drag::default()
+        });
+        self.defer_refresh();
+        self.suppress_click();
+        self.request(Request::DragPrepare(serial), "clipboard_prepare_drag", args);
+    }
+
+    pub fn event_tx(&mut self, name: &str, payload: Value, tx: &mut Tx) {
+        if name == "clipboard-navigation-key" {
+            let key: Shortcut = parsed(payload);
+            if self.visible && key.generation == self.navigation_generation {
+                self.handle_shortcut(key, Some(tx), false);
+            }
+        } else if name == "clipboard-navigation-paused" {
+            self.event(name, payload);
+            tx.blur();
+        } else if name == "native-drag" {
+            self.native_drag_ready(payload);
+            if let Some(item) = self.native_drag.take() {
+                self.native_drag_active = true;
+                tx.handoff_drag_out(item);
+            }
+        } else {
+            self.event(name, payload);
+        }
+    }
+
+    fn cancel_drag(&mut self) {
+        self.native_drag = None;
+        self.native_drag_active = false;
+        if let Some(drag) = self.drag.take() {
+            if drag.pending || drag.token.is_some() {
+                self.suppress_click();
+            }
+            if let Some(token) = drag.token {
+                self.request(
+                    Request::Ignore,
+                    "clipboard_cancel_drag",
+                    json!({ "token": token }),
+                );
+            }
+        }
+    }
+
+    fn native_drag_ready(&mut self, payload: Value) {
+        use base64::Engine as _;
+        let Some(token) = payload["token"].as_str() else {
+            return;
+        };
+        if !self.visible || self.drag.as_ref().and_then(|drag| drag.token.as_deref()) != Some(token)
+        {
+            self.request(
+                Request::Ignore,
+                "native_drag_completed",
+                json!({"token": token, "dropped": false}),
+            );
+            return;
+        }
+        let mut item = rune::DragItem::new();
+        for path in payload["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            item = item.file(path);
+        }
+        if let Some(text) = payload["text"].as_str() {
+            item = item.text(text);
+        }
+        if let Some(html) = payload["html"].as_str() {
+            item = item.data("text/html", html.as_bytes().to_vec());
+        }
+        if let Some(encoded) = payload["preview"].as_str()
+            && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded)
+        {
+            item = item.image(rune::DragImage::png(bytes));
+        }
+        if item.is_empty() {
+            self.request(
+                Request::Ignore,
+                "native_drag_completed",
+                json!({"token": token, "dropped": false}),
+            );
+        } else {
+            self.native_drag = Some(item);
+        }
+    }
+
+    fn native_drag_finished(&mut self, outcome: rune::DragOutcome) {
+        self.native_drag_active = false;
+        self.native_drag = None;
+        if let Some(token) = self.drag.take().and_then(|drag| drag.token) {
+            let dropped = matches!(
+                outcome,
+                rune::DragOutcome::Copied | rune::DragOutcome::Moved | rune::DragOutcome::Linked
+            );
+            self.request(
+                Request::Ignore,
+                "native_drag_completed",
+                json!({"token": token, "dropped": dropped}),
+            );
+            self.suppress_click();
+        }
+    }
+
+    fn drag_busy(&self) -> bool {
+        self.drag
+            .as_ref()
+            .is_some_and(|drag| drag.pending || drag.token.is_some())
+    }
+
+    fn suppress_click(&mut self) {
+        self.suppress_click_until = Some(Instant::now() + Duration::from_millis(600));
+    }
+
+    fn click_suppressed(&self) -> bool {
+        self.suppress_click_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    pub fn reply(&mut self, tag: String, result: Result<Value, String>) {
+        let Some(request) = tag.parse().ok().and_then(|key| self.requests.remove(&key)) else {
+            return;
+        };
+        if !self.visible
+            && !matches!(
+                &request,
+                Request::DragPrepare(_) | Request::Ignore | Request::MenuSync(_)
+            )
+        {
+            return;
+        }
+        match request {
+            Request::History { generation, append } if generation == self.generation => {
+                match result {
+                    Ok(value) => self.history_loaded(parsed(value), append),
+                    Err(error) => {
+                        self.loading = false;
+                        self.error = error;
+                    }
+                }
+            }
+            Request::Application => {
+                if let Ok(value) = result {
+                    let target: Option<Application> = parsed(value);
+                    if target.as_ref().map(|v| &v.id) != self.target.as_ref().map(|v| &v.id) {
+                        self.target = target;
+                        self.app_pins.clear();
+                        self.app_pin_ids.clear();
+                        self.menu_pin_ids.clear();
+                        self.query_pins();
+                        if let Some(id) = self.menu.as_ref().map(|menu| menu.id) {
+                            self.query_menu_pins(id);
+                        }
+                        if self.filter == Filter::Collections {
+                            self.collection_pins();
+                        }
+                    }
+                }
+            }
+            Request::Pins(generation, app)
+                if generation == self.generation
+                    && self.target.as_ref().is_some_and(|v| v.id == app) =>
+            {
+                if let Ok(value) = result {
+                    self.app_pins = parsed(value);
+                    self.app_pin_ids = self.app_pins.iter().map(|item| item.id).collect();
+                    if self.scroll < 8.0
+                        && self
+                            .interaction_until
+                            .is_none_or(|until| Instant::now() >= until)
+                        && self.filter == Filter::All
+                        && self.nearby.is_none()
+                    {
+                        self.selected = self.rows().first().map(|item| item.id);
+                    }
+                    self.reconcile_selection();
+                    self.prefetch();
+                }
+            }
+            Request::MenuPins(id, app)
+                if self.menu.as_ref().is_some_and(|menu| menu.id == id)
+                    && self.target.as_ref().is_some_and(|target| target.id == app) =>
+            {
+                if let Ok(value) = result {
+                    self.menu_pin_ids = parsed::<Vec<Item>>(value)
+                        .iter()
+                        .map(|item| item.id)
+                        .collect();
+                }
+            }
+            Request::MenuSync(open) => {
+                self.menu_host_pending = None;
+                match result {
+                    Ok(_) => {
+                        self.menu_host_open = open;
+                        self.sync_menu();
+                    }
+                    Err(error) => {
+                        self.menu = None;
+                        self.menu_action_wait = None;
+                        self.menu_host_open = false;
+                        self.error = error;
+                    }
+                }
+            }
+            Request::Settings => {
+                if let Ok(value) = result {
+                    self.settings(value);
+                    if self.search.is_empty() {
+                        self.keyboard_search = self.auto_search();
+                        if self.keyboard_search {
+                            self.queue_search_focus();
+                        }
+                    }
+                }
+            }
+            Request::Labels => {
+                if let Ok(value) = result {
+                    self.labels = parsed(value);
+                }
+            }
+            Request::Pinned => {
+                if let Ok(value) = result {
+                    self.pinned = value.as_bool().unwrap_or(false);
+                }
+            }
+            Request::SetPinned(expected) => {
+                if let Err(error) = result {
+                    if self.pinned == expected {
+                        self.pinned = !expected;
+                    }
+                    self.error = error;
+                }
+            }
+            Request::Peers => {
+                if let Ok(value) = result {
+                    self.peers = parsed(value["peers"].clone());
+                }
+            }
+            Request::Timeline(generation, mode) if generation == self.generation => match result {
+                Ok(value) => self.timeline_loaded(mode, parsed(value)),
+                Err(error) => {
+                    self.error = error;
+                    self.loading = false;
+                }
+            },
+            Request::Origins(generation) if generation == self.generation => {
+                if let Ok(value) = result {
+                    self.origins = parsed::<Vec<(u64, u64)>>(value).into_iter().collect();
+                }
+            }
+            Request::Row(id, revision, kind) => {
+                if let Some(row) = self.row_assets.get_mut(&id)
+                    && row.revision == revision
+                {
+                    if let Ok(value) = result {
+                        match kind {
+                            Kind::Html => {
+                                row.html = value.as_str().map(str::to_owned);
+                                if let Some(html) = row.html.clone() {
+                                    self.render_row(id, revision, html);
+                                }
+                            }
+                            Kind::Image => row.image = decode_image(&value),
+                            Kind::Files => {
+                                row.files = parsed(value);
+                                row.file_error = false;
+                            }
+                            Kind::Text => {}
+                        }
+                    } else if kind == Kind::Files {
+                        row.file_error = true;
+                    }
+                }
+            }
+            Request::Preview(serial, kind) => {
+                if let Some(preview) = &mut self.preview
+                    && preview.serial == serial
+                {
+                    preview.loading = false;
+                    match result {
+                        Ok(value) => match kind {
+                            Kind::Text | Kind::Html => {
+                                preview.text = Some(parsed(value));
+                                self.render_preview();
+                            }
+                            Kind::Image => {
+                                preview.image = decode_image(&value);
+                                if preview.image.is_none() {
+                                    preview.error = "Image preview unavailable".into();
+                                }
+                            }
+                            Kind::Files => preview.files = parsed(value),
+                        },
+                        Err(error) => {
+                            if kind == Kind::Image {
+                                preview.image = self
+                                    .row_assets
+                                    .get(&preview.item.id)
+                                    .and_then(|row| row.image.clone());
+                            }
+                            preview.error = error;
+                        }
+                    }
+                }
+            }
+            Request::Ocr(serial) => {
+                if let Some(preview) = &mut self.preview
+                    && preview.serial == serial
+                {
+                    match result {
+                        Ok(value) => preview.ocr = parsed::<Option<Ocr>>(value),
+                        Err(_) => preview.ocr_error = true,
+                    }
+                }
+            }
+            Request::DragPrepare(serial) => {
+                let current =
+                    self.drag.as_ref().is_some_and(|drag| drag.serial == serial) && self.visible;
+                match result {
+                    Ok(value) => {
+                        if let Some(token) = value["token"].as_str() {
+                            if current {
+                                if let Some(drag) = &mut self.drag {
+                                    drag.token = Some(token.to_owned());
+                                }
+                                self.request(
+                                    Request::DragStart(serial),
+                                    "clipboard_start_drag",
+                                    json!({"token": token}),
+                                );
+                            } else {
+                                self.request(
+                                    Request::Ignore,
+                                    "clipboard_cancel_drag",
+                                    json!({"token": token}),
+                                );
+                            }
+                        } else if current {
+                            self.drag = None;
+                        }
+                    }
+                    Err(error) if current => {
+                        self.drag = None;
+                        self.drag_error = error;
+                    }
+                    Err(_) => {}
+                }
+            }
+            Request::DragStart(serial) => {
+                if self.drag.as_ref().is_some_and(|drag| drag.serial == serial)
+                    && let Err(error) = result
+                {
+                    self.cancel_drag();
+                    self.drag_error = error;
+                }
+            }
+            Request::SearchFocus(serial) if serial == self.focus_request => match result {
+                Ok(_) => {
+                    self.keyboard_search = true;
+                    self.queue_search_focus();
+                }
+                Err(error) => {
+                    self.keyboard_search = false;
+                    self.error = error;
+                }
+            },
+            Request::NavigationRelease(serial)
+                if serial == self.focus_request && !self.keyboard_search =>
+            {
+                match result {
+                    Ok(value) => {
+                        self.navigation_generation = value.as_u64().unwrap_or_default();
+                        self.request(
+                            Request::Navigation,
+                            "activate_clipboard_navigation",
+                            json!({}),
+                        );
+                    }
+                    Err(error) => self.error = error,
+                }
+            }
+            Request::Navigation | Request::OtherEditing => match result {
+                Ok(value) => self.navigation_generation = value.as_u64().unwrap_or_default(),
+                Err(error) => self.error = error,
+            },
+            Request::Collection(reply) => self.collection_reply(reply, result),
+            Request::Action(completion) => self.complete(completion, result),
+            _ => {}
+        }
+    }
+
+    fn complete(&mut self, completion: Completion, result: Result<Value, String>) {
+        match completion {
+            Completion::Paste { .. } | Completion::Continuous | Completion::DeleteSelected => {
+                self.pasting = false;
+                self.ocr_pasting = false;
+            }
+            _ => {}
+        }
+        let value = match result {
+            Ok(value) => value,
+            Err(error) => {
+                if matches!(
+                    completion,
+                    Completion::Paste { .. } | Completion::Continuous
+                ) {
+                    self.paste_error = error.clone();
+                } else if self.labeling.is_none() {
+                    self.error = error.clone();
+                }
+                if let Some(preview) = &mut self.preview {
+                    preview.error = error.clone();
+                }
+                if self.labeling.is_some() {
+                    self.paste_error = error;
+                }
+                return;
+            }
+        };
+        match completion {
+            Completion::Reload => self.load(false, true),
+            Completion::CopyAndHide => self.host.hide(),
+            Completion::ClosePreview => self.close_preview(),
+            Completion::Editor => {
+                self.editing_html = None;
+                self.close_preview();
+            }
+            Completion::LabelsSaved => {
+                self.labeling = None;
+                self.load(false, true);
+            }
+            Completion::LabelCreated => {
+                let label: Label = parsed(value);
+                if !label.id.is_empty() {
+                    if let Some(dialog) = &mut self.labeling {
+                        if dialog.item.is_some() {
+                            dialog.selected.push(label.id.clone());
+                        }
+                        dialog.name.clear();
+                        self.inputs.remove("clipboard-new-label");
+                    }
+                    self.labels.push(label);
+                }
+            }
+            Completion::LabelDeleted(id) => {
+                self.labels.retain(|label| label.id != id);
+                if let Some(dialog) = &mut self.labeling {
+                    dialog.selected.retain(|label| *label != id);
+                }
+                if self.label.as_ref() == Some(&id) {
+                    self.label = None;
+                }
+                self.load(false, true);
+            }
+            Completion::Paste {
+                clear_selection,
+                close_preview,
+            } => {
+                if clear_selection {
+                    self.clear_selection();
+                }
+                if close_preview {
+                    self.close_preview();
+                }
+            }
+            Completion::Continuous => self.clear_selection(),
+            Completion::DeleteSelected => {
+                self.clear_selection();
+                self.load(false, true);
+            }
+            Completion::ErrorOnly => {}
+        }
+    }
+
+    pub fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let key = match &ev.key {
+            Key::Escape => "Escape".into(),
+            Key::Enter => "Enter".into(),
+            Key::Tab => "Tab".into(),
+            Key::Up => "ArrowUp".into(),
+            Key::Down => "ArrowDown".into(),
+            Key::Left => "ArrowLeft".into(),
+            Key::Right => "ArrowRight".into(),
+            Key::PageUp => "PageUp".into(),
+            Key::PageDown => "PageDown".into(),
+            Key::Home => "Home".into(),
+            Key::End => "End".into(),
+            Key::ContextMenu => "ContextMenu".into(),
+            Key::Text(text) => text.clone(),
+            Key::Command(key) => key.to_string(),
+            _ => return false,
+        };
+        let code = match tx.physical_key() {
+            Some(key) => format!("{key:?}"),
+            None => String::new(),
+        };
+        let other_text = tx.text_focused() && tx.focused() != Some(SEARCH_KEY);
+        let shortcut = Shortcut {
+            key,
+            code,
+            ctrl_key: ev.mods.ctrl,
+            meta_key: ev.mods.cmd,
+            alt_key: ev.mods.alt,
+            shift_key: ev.mods.shift,
+            repeat: tx.key_repeat(),
+            generation: 0,
+        };
+        self.handle_shortcut(shortcut, Some(tx), other_text)
+    }
+
+    fn handle_shortcut(&mut self, ev: Shortcut, mut tx: Option<&mut Tx>, other_text: bool) -> bool {
+        let key = ev.key.as_str();
+        let primary = ev.ctrl_key || ev.meta_key;
+        let plain = !primary && !ev.alt_key && !ev.shift_key;
+        let base = if let Some(letter) = ev.code.strip_prefix("Key") {
+            letter.to_ascii_lowercase()
+        } else {
+            key.to_ascii_lowercase()
+        };
+        if self.menu.is_some() {
+            return self.menu_key(key);
+        }
+        if key == "Escape" {
+            if let Some(preview) = &mut self.preview
+                && preview.item.kind == Kind::Image
+                && !preview.selection.is_empty()
+            {
+                preview.selection.clear();
+                preview.ocr_range = None;
+                return true;
+            }
+            if self.drag_busy() {
+                self.cancel_drag();
+            } else if (self.filter == Filter::Collections || self.collection.capture.is_some())
+                && self.collection_close_page()
+            {
+                return true;
+            } else if !self.multi.is_empty() {
+                self.clear_selection();
+            } else if self.editing_html.is_some() {
+                self.editing_html = None;
+            } else if self.pending_delete {
+                self.pending_delete = false;
+            } else if self.preview.is_some() {
+                self.close_preview();
+            } else if let Some(dialog) = &mut self.labeling {
+                if dialog.color_picker {
+                    dialog.color_picker = false;
+                    self.inputs.remove("clipboard-label-color");
+                } else {
+                    self.labeling = None;
+                }
+            } else if self.label_menu {
+                self.label_menu = false;
+                self.label_menu_pinned = false;
+            } else if self.nearby.is_some() {
+                self.return_to_search();
+            } else {
+                self.host.hide();
+            }
+            return true;
+        }
+        if self.preview.is_some() {
+            if primary && !ev.shift_key && !ev.alt_key && !other_text {
+                if base == "a"
+                    && let Some((width, height)) = self
+                        .preview_pixels
+                        .as_ref()
+                        .map(|frame| (frame.width, frame.height))
+                    && let Some(preview) = &mut self.preview
+                    && !preview.source_mode
+                    && preview.item.kind.is_text()
+                {
+                    let serial = preview.serial;
+                    preview.selection_region = Some([0.0, 0.0, width, height]);
+                    self.host.select_html_all(self.html_preview_tag(serial));
+                    return true;
+                }
+                if base == "c"
+                    && let Some(content) = self
+                        .preview
+                        .as_ref()
+                        .filter(|preview| {
+                            preview.item.kind.is_text() && !preview.selection.is_empty()
+                        })
+                        .map(|preview| preview.selection.clone())
+                {
+                    self.action(
+                        "clipboard_copy_text",
+                        json!({"content": content}),
+                        Completion::ErrorOnly,
+                    );
+                    return true;
+                }
+            }
+            if let Some(preview) = &mut self.preview
+                && preview.item.kind == Kind::Image
+            {
+                if primary
+                    && !ev.alt_key
+                    && base == "a"
+                    && let Some(ocr) = &preview.ocr
+                {
+                    preview.selection = ocr.text.clone();
+                    preview.ocr_range = Some((0, ocr.characters().len()));
+                    return true;
+                }
+                if primary && !ev.alt_key && base == "c" && !preview.selection.is_empty() {
+                    let text = preview.selection.clone();
+                    self.copy_text(text);
+                    return true;
+                }
+                if plain && key == "Enter" && !preview.selection.is_empty() {
+                    let text = preview.selection.clone();
+                    self.paste_text(text);
+                    return true;
+                }
+            }
+            if plain && (key == " " || ev.code == "Space") {
+                if !ev.repeat {
+                    self.close_preview();
+                }
+                return true;
+            }
+            return false;
+        }
+        if self.label_menu && matches!(key, "ArrowUp" | "ArrowDown" | "Enter") {
+            let all = self.label_search.trim().is_empty();
+            let count = self.matching_labels().len() + usize::from(all);
+            if key == "ArrowDown" {
+                self.active_label = (self.active_label + 1).min(count.saturating_sub(1));
+            } else if key == "ArrowUp" {
+                self.active_label = self.active_label.saturating_sub(1);
+            } else if all && self.active_label == 0 {
+                self.filter_label(None);
+            } else if let Some(label) = self
+                .matching_labels()
+                .get(self.active_label.saturating_sub(usize::from(all)))
+            {
+                self.filter_label(Some(label.id.clone()));
+            }
+            return true;
+        }
+        if self.labeling.is_some()
+            || self.editing_html.is_some()
+            || self.pending_delete
+            || self.drag_busy()
+        {
+            return false;
+        }
+        if self.filter == Filter::Collections || self.collection.capture.is_some() {
+            return if other_text {
+                false
+            } else {
+                self.collection_key(&ev)
+            };
+        }
+        if other_text {
+            return false;
+        }
+        if primary && !ev.alt_key && !ev.shift_key && base == "f" {
+            if self.keyboard_search {
+                self.search_focus(false);
+                if let Some(id) = self.selected
+                    && let Some(tx) = tx.as_deref_mut()
+                {
+                    tx.focus(format!("clipboard-row-{id}"), false);
+                }
+            } else {
+                self.focus_search(tx, true);
+            }
+            return true;
+        }
+        if primary && !ev.alt_key && !ev.shift_key && base == "k" {
+            self.open_keyboard_menu();
+            return true;
+        }
+        if key == "#" && !self.keyboard_search && !primary && !ev.alt_key {
+            self.open_label_menu(true);
+            if let Some(tx) = tx {
+                tx.focus_when_shown("clipboard-label-search", true);
+            }
+            return true;
+        }
+        if key == "Tab" && !primary && !ev.alt_key {
+            if self.keyboard_search && !ev.shift_key {
+                self.search_focus(false);
+                if let Some(id) = self.selected
+                    && let Some(tx) = tx
+                {
+                    tx.focus(format!("clipboard-row-{id}"), false);
+                }
+            } else if !self.keyboard_search {
+                self.move_selection(if ev.shift_key { -1 } else { 1 });
+            } else {
+                return false;
+            }
+            return true;
+        }
+        if plain
+            && matches!(
+                key,
+                "ArrowDown" | "ArrowUp" | "PageUp" | "PageDown" | "Home" | "End"
+            )
+        {
+            match key {
+                "ArrowDown" => self.move_selection(1),
+                "ArrowUp" => self.move_selection(-1),
+                "PageDown" => self.queue_scroll(ScrollRequest::Page(1)),
+                "PageUp" => self.queue_scroll(ScrollRequest::Page(-1)),
+                "Home" if !self.keyboard_search => self.queue_scroll(ScrollRequest::Offset(0.0)),
+                "End" if !self.keyboard_search => {
+                    let bottom = self
+                        .rows()
+                        .iter()
+                        .map(|item| self.row_height(item))
+                        .sum::<f32>();
+                    self.queue_scroll(ScrollRequest::Offset(bottom));
+                }
+                _ => return false,
+            }
+            return true;
+        }
+        if key == "Enter" && !ev.alt_key && (!primary || !self.multi.is_empty()) {
+            if !ev.repeat {
+                self.paste_selected(ev.shift_key);
+            }
+            return true;
+        }
+        if primary && !ev.alt_key && !ev.shift_key {
+            if let Some(key) = ev
+                .code
+                .strip_prefix("Digit")
+                .or_else(|| ev.code.strip_prefix("Numpad"))
+                .unwrap_or(key)
+                .parse::<usize>()
+                .ok()
+                .filter(|rank| (1..=9).contains(rank))
+            {
+                if !ev.repeat
+                    && self.multi.is_empty()
+                    && let Some(id) = self.quick_ids().get(key - 1).copied()
+                {
+                    self.paste_item(id, "source");
+                }
+                return true;
+            }
+            if base == "a" && !self.keyboard_search {
+                self.select_all();
+                return true;
+            }
+        }
+        if self.keyboard_search || !plain {
+            return false;
+        }
+        if base == "/" || ev.code == "Slash" {
+            self.focus_search(tx, false);
+            return true;
+        }
+        if matches!(base.as_str(), "j" | "k") {
+            self.move_selection(if base == "j" { 1 } else { -1 });
+            return true;
+        }
+        let Some(id) = self.selected else {
+            return false;
+        };
+        match base.as_str() {
+            "c" => self.action(
+                "clipboard_copy_record",
+                json!({ "id": id }),
+                Completion::CopyAndHide,
+            ),
+            "f" => self.favorite(id),
+            "e" => self.edit(id, false),
+            "l" => self.open_labels(Some(id)),
+            " " if !ev.repeat => self.open_preview(id),
+            "arrowright" | "contextmenu" => self.open_keyboard_menu(),
+            _ => return false,
+        }
+        true
+    }
+
+    fn open_keyboard_menu(&mut self) {
+        if let Some(id) = self.selected {
+            let y = self
+                .row_start(id)
+                .map_or(180.0, |top| (top - self.scroll).max(0.0) + 150.0);
+            self.open_menu(id, (self.list_width() - 34.0).max(150.0), y);
+        }
+    }
+
+    fn menu_key(&mut self, key: &str) -> bool {
+        let Some(menu) = &self.menu else {
+            return false;
+        };
+        let Some(item) = self.record(menu.id) else {
+            self.close_menu();
+            return true;
+        };
+        let entries = self.menu_entries(menu.page, item);
+        let active = menu.active;
+        let action = entries.get(active).and_then(|entry| entry.action.clone());
+        match key {
+            "Escape" => self.close_menu(),
+            "ArrowLeft" if menu.page != MenuPage::Root => self.menu_back(),
+            "ArrowDown" | "ArrowUp" | "Home" | "End" => {
+                let options: Vec<_> = entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, value)| value.action.is_some())
+                    .map(|(index, _)| index)
+                    .collect();
+                if !options.is_empty() {
+                    let position = options.iter().position(|index| *index == active);
+                    let count = options.len();
+                    let next = match key {
+                        "Home" => 0,
+                        "End" => count - 1,
+                        "ArrowDown" => position.map_or(0, |index| (index + 1) % count),
+                        _ => position.map_or(count - 1, |index| (index + count - 1) % count),
+                    };
+                    if let Some(menu) = &mut self.menu {
+                        menu.active = options[next];
+                    }
+                }
+            }
+            "Enter" | " " => {
+                if let Some(action) = action {
+                    self.menu_action(action);
+                }
+            }
+            "ArrowRight" => {
+                if let Some(action @ Action::Submenu(_)) = action {
+                    self.menu_action(action);
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+}
+
+fn translations() -> &'static HashMap<&'static str, HashMap<String, String>> {
+    static CATALOGS: std::sync::OnceLock<HashMap<&str, HashMap<String, String>>> =
+        std::sync::OnceLock::new();
+    CATALOGS.get_or_init(|| {
+        [
+            ("en", include_str!("../../../frontend/src/locales/en.json")),
+            ("de", include_str!("../../../frontend/src/locales/de.json")),
+            ("es", include_str!("../../../frontend/src/locales/es.json")),
+            ("fr", include_str!("../../../frontend/src/locales/fr.json")),
+            ("ja", include_str!("../../../frontend/src/locales/ja.json")),
+            ("ko", include_str!("../../../frontend/src/locales/ko.json")),
+            ("pt", include_str!("../../../frontend/src/locales/pt.json")),
+        ]
+        .into_iter()
+        .map(|(code, source)| (code, serde_json::from_str(source).unwrap_or_default()))
+        .collect()
+    })
+}
+
+fn parsed<T: DeserializeOwned + Default>(value: Value) -> T {
+    serde_json::from_value(value).unwrap_or_default()
+}
+
+fn toggle<T: PartialEq>(items: &mut Vec<T>, value: T) {
+    if let Some(index) = items.iter().position(|item| *item == value) {
+        items.remove(index);
+    } else {
+        items.push(value);
+    }
+}
+
+fn code_like(value: &str) -> bool {
+    value.contains('\n')
+        || ["git ", "npm ", "pnpm ", "yarn ", "cargo ", "cd "]
+            .iter()
+            .any(|prefix| value.trim_start().starts_with(prefix))
+}
+
+fn decode_image(value: &Value) -> Option<Rendered> {
+    use base64::Engine as _;
+    let value = value.as_str()?;
+    let bytes = if let Some((_, data)) = value
+        .strip_prefix("data:")
+        .and_then(|data| data.split_once(','))
+    {
+        base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .ok()?
+    } else {
+        std::fs::read(value).ok()?
+    };
+    let image = image::load_from_memory(&bytes).ok()?.into_rgba8();
+    let (width, height) = image.dimensions();
+    Some(Rendered {
+        pixels: rune::Pixels::from_rgba(width, height, image.into_raw()),
+        width: width as f32,
+        height: height as f32,
+        selection: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_paste_targets_only_rows_visible_in_scrollport() {
+        let mut state = State {
+            viewport_height: 340.0,
+            viewport_width: 540.0,
+            scroll: 256.0,
+            ..State::default()
+        };
+        state.items = (1..=12)
+            .map(|id| Item {
+                id,
+                preview: "Short text".into(),
+                ..Item::default()
+            })
+            .collect();
+        assert_eq!(state.quick_ids().first(), Some(&4));
+        assert!(!state.quick_ids().contains(&1));
+    }
+
+    #[test]
+    fn multi_selection_preserves_order_when_toggled() {
+        let mut ids = vec![3, 1, 2];
+        toggle(&mut ids, 1);
+        toggle(&mut ids, 4);
+        assert_eq!(ids, vec![3, 2, 4]);
+    }
+}
+
+#[cfg(all(test, feature = "headless"))]
+mod native_tests {
+    use super::*;
+    use crate::protocol::Request as HostRequest;
+    use rune::{Env, Mods, Runtime};
+    use std::sync::mpsc;
+
+    fn runtime() -> (Runtime<State>, mpsc::Receiver<HostRequest>) {
+        let (tx, rx) = mpsc::channel();
+        let mut state = State {
+            host: Host {
+                label: "clipboard".into(),
+                requests: Some(tx),
+                ..Host::default()
+            },
+            visible: true,
+            language: "enUs".into(),
+            ..State::default()
+        };
+        state.items = (1..=65)
+            .map(|id| Item {
+                id,
+                available: true,
+                preview: format!("Clipboard record {id}"),
+                ..Item::default()
+            })
+            .collect();
+        state.selected = Some(1);
+        let mut runtime = Runtime::new(state, view, (540.0, 820.0), Env::new(false, 1.0));
+        runtime.frame(0.0);
+        (runtime, rx)
+    }
+
+    #[test]
+    fn native_results_select_order_and_dispatch_paste() {
+        let (mut runtime, commands) = runtime();
+        let select_all = KeyEvent {
+            key: Key::Command('a'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        };
+        runtime.update(|state, tx| assert!(state.key(&select_all, tx)));
+        assert_eq!(runtime.state.multi, (1..=65).collect::<Vec<_>>());
+        runtime.update(|state, tx| {
+            assert!(state.key(
+                &KeyEvent {
+                    key: Key::Enter,
+                    mods: Mods::default()
+                },
+                tx
+            ));
+        });
+        let paste = commands.try_iter().find(|request| {
+            matches!(request,
+            HostRequest::Call { command, .. } if command == "clipboard_paste_records")
+        });
+        let Some(HostRequest::Call { args, .. }) = paste else {
+            panic!("ordered paste was not dispatched");
+        };
+        assert_eq!(args["ids"], json!((1..=65).collect::<Vec<_>>()));
+        assert_eq!(args["sequential"], false);
+    }
+
+    #[test]
+    fn native_search_field_preserves_text_and_queries_latest_input() {
+        let (mut runtime, commands) = runtime();
+        let (x, y) = runtime.find(SEARCH_KEY).expect("search built");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.01);
+        let search = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(SEARCH_KEY))
+            .unwrap();
+        assert!(
+            search.focused,
+            "search field did not take focus: {search:?}"
+        );
+        for input in ["设", "备", "同", "步"] {
+            runtime.key(KeyEvent {
+                key: Key::Text(input.into()),
+                mods: Mods::default(),
+            });
+            runtime.frame(0.02);
+        }
+        assert_eq!(runtime.state.search, "设备同步");
+        runtime.update(|state, _| {
+            state.search_due = Some(Instant::now());
+            state.tick();
+        });
+        let history = commands.try_iter().find(|request| {
+            matches!(request,
+            HostRequest::Call { command, .. } if command == "clipboard_history")
+        });
+        let Some(HostRequest::Call { args, .. }) = history else {
+            panic!("search was not dispatched");
+        };
+        assert_eq!(args["search"], "设备同步");
+    }
+
+    #[test]
+    fn native_drag_releases_without_starting_a_late_prepare() {
+        let (mut runtime, commands) = runtime();
+        let (x, y) = runtime
+            .find("clipboard-row-1")
+            .expect("first history card built");
+        runtime.pointer_down(x, y);
+        runtime.pointer_move(x + 18.0, y);
+        runtime.frame(0.03);
+        let prepare = commands.try_iter().find(|request| {
+            matches!(request,
+            HostRequest::Call { command, .. } if command == "clipboard_prepare_drag")
+        });
+        let Some(HostRequest::Call { tag, args, .. }) = prepare else {
+            panic!("native drag preparation was not dispatched");
+        };
+        assert_eq!(args, json!({"ids": [1], "mode": "auto", "selection": null}));
+        runtime.pointer_up(x + 18.0, y);
+        runtime.frame(0.05);
+        assert!(!runtime.state.drag_busy());
+        runtime.update(|state, _| {
+            state.reply(tag, Ok(json!({"token":"late","kind":"text","count":1})))
+        });
+        let issued: Vec<_> = commands
+            .try_iter()
+            .filter_map(|request| {
+                let HostRequest::Call { command, .. } = request else {
+                    return None;
+                };
+                Some(command)
+            })
+            .collect();
+        assert!(
+            issued
+                .iter()
+                .any(|command| command == "clipboard_cancel_drag")
+        );
+        assert!(
+            !issued
+                .iter()
+                .any(|command| command == "clipboard_start_drag")
+        );
+    }
+
+    #[test]
+    fn prepared_drag_hands_plain_and_rich_formats_to_rune_once() {
+        let (mut runtime, commands) = runtime();
+        let (x, y) = runtime
+            .find("clipboard-row-1")
+            .expect("first history card built");
+        runtime.pointer_down(x, y);
+        runtime.pointer_move(x + 18.0, y);
+        runtime.frame(0.03);
+        let prepare = commands
+            .try_iter()
+            .find_map(|request| match request {
+                HostRequest::Call { command, tag, .. } if command == "clipboard_prepare_drag" => {
+                    Some(tag)
+                }
+                _ => None,
+            })
+            .expect("prepare");
+        runtime.update(|state, _| {
+            state.reply(
+                prepare,
+                Ok(json!({"token": "prepared", "kind": "text", "count": 1})),
+            )
+        });
+        assert!(commands.try_iter().any(|request| matches!(request,
+            HostRequest::Call { command, args, .. } if command == "clipboard_start_drag" && args["token"] == "prepared")));
+        runtime.update(|state, tx| {
+            state.event_tx("native-drag", json!({
+            "token": "prepared", "text": "Example", "html": "<strong>Example</strong>", "files": []
+        }), tx)
+        });
+        let native = runtime.take_drag_out().expect("Rune system drag");
+        assert_eq!(native.item.plain_text(), Some("Example"));
+        assert_eq!(
+            native.item.data_for("text/html"),
+            Some(b"<strong>Example</strong>".as_slice())
+        );
+        runtime
+            .drag_end_sink()
+            .borrow_mut()
+            .push((native.path, rune::DragOutcome::Copied));
+        runtime.frame(0.08);
+        assert!(commands.try_iter().any(|request| matches!(request,
+            HostRequest::Call { command, args, .. } if command == "native_drag_completed" && args["dropped"] == true)));
+    }
+
+    #[test]
+    fn paste_waits_for_the_native_context_menu_flag_to_close() {
+        let (mut runtime, commands) = runtime();
+        runtime.update(|state, _| state.open_menu(1, 40.0, 145.0));
+        let open = commands
+            .try_iter()
+            .find_map(|request| match request {
+                HostRequest::Call {
+                    tag, command, args, ..
+                } if command == "set_clipboard_context_menu_open" && args["open"] == true => {
+                    Some(tag)
+                }
+                _ => None,
+            })
+            .unwrap();
+        runtime.update(|state, _| state.menu_action(Action::Paste("source")));
+        assert!(!commands.try_iter().any(|request| matches!(request,
+            HostRequest::Call { command, .. } if command == "clipboard_paste_record_as")));
+        runtime.update(|state, _| state.reply(open, Ok(Value::Null)));
+        let close = commands
+            .try_iter()
+            .find_map(|request| match request {
+                HostRequest::Call {
+                    tag, command, args, ..
+                } if command == "set_clipboard_context_menu_open" && args["open"] == false => {
+                    Some(tag)
+                }
+                _ => None,
+            })
+            .unwrap();
+        runtime.update(|state, _| state.reply(close, Ok(Value::Null)));
+        assert!(commands.try_iter().any(|request| matches!(request,
+            HostRequest::Call { command, args, .. }
+                if command == "clipboard_paste_record_as" && args == json!({"id": 1, "mode": "source"}))));
+    }
+
+    #[test]
+    fn native_content_menu_stays_inside_narrow_window() {
+        let (mut runtime, _) = runtime();
+        runtime.update(|state, _| {
+            state.viewport_width = 418.0;
+            state.viewport_height = 410.0;
+            state.open_menu(1, 415.0, 570.0);
+        });
+        runtime.frame(0.025);
+        let elements = runtime.elements();
+        let menu = elements
+            .iter()
+            .find(|element| element.role == "menu")
+            .expect("native context menu");
+        let [x, y, width, height] = menu.rect;
+        assert!(x >= 0.0 && y >= 0.0 && x + width <= 420.0 && y + height <= 580.0);
+    }
+}

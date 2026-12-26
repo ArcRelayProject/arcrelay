@@ -3,10 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{
-    App, AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, Position,
-    Size, WebviewUrl, WebviewWindowBuilder,
-};
+use tauri::{App, AppHandle, Manager};
 
 use crate::backend::DesktopState;
 
@@ -29,55 +26,20 @@ pub use continuous_paste::*;
 pub use permission_guide::*;
 pub use tray::*;
 
-#[cfg(target_os = "macos")]
-use tauri_nspanel::{
-    tauri_panel, CollectionBehavior, ManagerExt as PanelManagerExt, StyleMask, WebviewWindowExt,
-};
-
-#[cfg(target_os = "macos")]
-tauri_panel! {
-    panel!(ClipboardPanel {
-        config: {
-            can_become_key_window: true,
-            can_become_main_window: false
-        }
-    })
-}
-
-static CREATING_WINDOW: AtomicBool = AtomicBool::new(false);
-static CREATING_CLIPBOARD_WINDOW: AtomicBool = AtomicBool::new(false);
-static CREATING_PERMISSION_GUIDE_WINDOW: AtomicBool = AtomicBool::new(false);
-static PERMISSION_GUIDE_WINDOW_READY: AtomicBool = AtomicBool::new(false);
-static PERMISSION_GUIDE_WINDOW_CREATED_AT_MS: AtomicU64 = AtomicU64::new(0);
 static CLIPBOARD_WINDOW_PINNED: AtomicBool = AtomicBool::new(false);
 static CLIPBOARD_CONTEXT_MENU_OPEN: AtomicBool = AtomicBool::new(false);
-static CLIPBOARD_SIZE_SAVE_REVISION: AtomicU64 = AtomicU64::new(0);
-static CLIPBOARD_SCALE_RESTORE_REVISION: AtomicU64 = AtomicU64::new(0);
 static MAIN_WINDOW_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MAIN_WINDOW_EXISTS: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "macos")]
 static MAIN_DOCK_VISIBLE: AtomicBool = AtomicBool::new(true);
 #[cfg(target_os = "macos")]
 static MAIN_DOCK_VISIBILITY_REVISION: AtomicU64 = AtomicU64::new(0);
-#[cfg(target_os = "macos")]
-static CLIPBOARD_OUTSIDE_CLICK_MONITOR_REVISION: AtomicU64 = AtomicU64::new(0);
-
 pub const CLIPBOARD_WINDOW_LABEL: &str = "clipboard";
 pub const PERMISSION_GUIDE_WINDOW_LABEL: &str = "permission-guide";
 const CLIPBOARD_WINDOW_WIDTH: f64 = 540.0;
 const CLIPBOARD_WINDOW_HEIGHT: f64 = 820.0;
 const CLIPBOARD_WINDOW_MIN_WIDTH: f64 = 420.0;
 const CLIPBOARD_WINDOW_MIN_HEIGHT: f64 = 560.0;
-#[cfg(target_os = "macos")]
-const CLIPBOARD_WINDOW_CORNER_RADIUS: f64 = 14.0;
-const CLIPBOARD_WINDOW_CURSOR_OFFSET: f64 = 12.0;
-const CLIPBOARD_WINDOW_EDGE_MARGIN: f64 = 12.0;
-#[cfg(target_os = "macos")]
-const CLIPBOARD_PANEL_LEVEL: i64 = 20;
-#[cfg(target_os = "macos")]
-const CLIPBOARD_OUTSIDE_CLICK_POLL_INTERVAL: std::time::Duration =
-    std::time::Duration::from_millis(40);
-
 #[derive(serde::Deserialize, serde::Serialize)]
 struct ClipboardWindowSize {
     width: f64,
@@ -168,14 +130,12 @@ pub fn main_window_destroyed(_app: &AppHandle) {
 }
 
 pub fn setup_main_window(app: &AppHandle) -> tauri::Result<()> {
-    #[cfg(target_os = "windows")]
-    clipboard_windows::initialize();
     let settings = app.state::<DesktopState>().settings.snapshot();
     if !settings.launch_silently {
         return ensure_main_window(app);
     }
 
-    // Leave the main webview uncreated until the user opens it from the tray.
+    // Leave the main window uncreated until the user opens it from the tray.
     set_main_window_exists(false);
     #[cfg(target_os = "macos")]
     set_main_dock_visibility(app, false);
@@ -198,48 +158,9 @@ fn ensure_main_window_on_main(app: &AppHandle) -> tauri::Result<()> {
     debug_assert!(objc2::MainThreadMarker::new().is_some());
     #[cfg(target_os = "macos")]
     set_main_dock_visibility(app, true);
-    if let Some(window) = app.get_webview_window("main") {
-        set_main_window_exists(true);
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-        set_main_window_active(true);
-        return Ok(());
-    }
-
-    if CREATING_WINDOW.swap(true, Ordering::SeqCst) {
-        return Ok(());
-    }
-
-    let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-        .title("ArcRelay")
-        .inner_size(1180.0, 760.0)
-        .min_inner_size(920.0, 620.0)
-        .resizable(true)
-        .shadow(true)
-        .center();
-
-    #[cfg(target_os = "macos")]
-    {
-        builder = builder
-            .decorations(true)
-            .hidden_title(true)
-            .title_bar_style(tauri::TitleBarStyle::Overlay);
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        builder = builder.decorations(false);
-    }
-
-    let result = builder.build().map(|window| {
-        set_main_window_exists(true);
-        let _ = window.set_focus();
-        set_main_window_active(true);
-    });
-
-    CREATING_WINDOW.store(false, Ordering::SeqCst);
-    result
+    crate::native_ui::show(app, "main", serde_json::Value::Null)?;
+    set_main_window_exists(true);
+    Ok(())
 }
 
 pub fn request_main_window(app: AppHandle) {

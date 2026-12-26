@@ -464,7 +464,7 @@ pub(super) async fn run_backend(
                     tracing::warn!(%error, "failed to show Agent notification");
                 }
             }
-            if let Some(window) = notification_app.get_webview_window("main") {
+            if let Some(window) = crate::native_ui::window(&notification_app, "main") {
                 let count = notification_state
                     .notification_store
                     .unread_count()
@@ -506,9 +506,10 @@ pub(super) async fn run_backend(
             while let Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) =
                 clipboard_changes.recv().await
             {
-                if let Some(window) =
-                    clipboard_app.get_webview_window(crate::windowing::CLIPBOARD_WINDOW_LABEL)
-                {
+                if let Some(window) = crate::native_ui::window(
+                    &clipboard_app,
+                    crate::windowing::CLIPBOARD_WINDOW_LABEL,
+                ) {
                     let _ = window.emit("clipboard-changed", ());
                 }
             }
@@ -520,9 +521,10 @@ pub(super) async fn run_backend(
             loop {
                 match clipboard_ocr_changes.recv().await {
                     Ok(id) => {
-                        if let Some(window) = clipboard_app
-                            .get_webview_window(crate::windowing::CLIPBOARD_WINDOW_LABEL)
-                        {
+                        if let Some(window) = crate::native_ui::window(
+                            &clipboard_app,
+                            crate::windowing::CLIPBOARD_WINDOW_LABEL,
+                        ) {
                             if window.is_visible().unwrap_or(false) {
                                 let _ = window.emit("clipboard-ocr-changed", id);
                             }
@@ -658,7 +660,7 @@ pub(super) async fn run_backend(
                 }
             }
             if let (Some(window), Some(action_id)) = (
-                output_app.get_webview_window("main"),
+                crate::native_ui::window(&output_app, "main"),
                 output_state.output_manager.observed_action(),
             ) {
                 if window.is_visible().unwrap_or(false) && (lagged || changed.contains(&action_id))

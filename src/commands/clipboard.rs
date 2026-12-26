@@ -217,10 +217,7 @@ pub fn prepare_clipboard_preview_cache(app: &AppHandle) -> Result<(), String> {
             );
         }
     }
-    std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-    app.asset_protocol_scope()
-        .allow_directory(&directory, true)
-        .map_err(|error| error.to_string())
+    std::fs::create_dir_all(&directory).map_err(|error| error.to_string())
 }
 
 fn persist_clipboard_image(
@@ -1546,7 +1543,7 @@ pub fn set_clipboard_context_menu_open(open: bool) {
 #[arcrelay_desktop_ipc::command]
 pub async fn set_clipboard_window_editing(
     app: AppHandle,
-    window: tauri::WebviewWindow,
+    window: crate::native_ui::NativeWindow,
     state: State<'_, DesktopState>,
     editing: bool,
 ) -> Result<u64, String> {
@@ -1566,7 +1563,7 @@ pub async fn set_clipboard_window_editing(
 
 #[arcrelay_desktop_ipc::command]
 pub fn set_clipboard_navigation_ready(
-    window: tauri::WebviewWindow,
+    window: crate::native_ui::NativeWindow,
     state: State<'_, DesktopState>,
     ready: bool,
 ) -> Result<u64, String> {
@@ -1583,7 +1580,7 @@ pub fn set_clipboard_navigation_ready(
 
 #[arcrelay_desktop_ipc::command]
 pub fn activate_clipboard_navigation(
-    window: tauri::WebviewWindow,
+    window: crate::native_ui::NativeWindow,
     state: State<'_, DesktopState>,
 ) -> Result<u64, String> {
     crate::presence_access::require_clipboard_access(&state)?;
@@ -1594,7 +1591,7 @@ pub fn activate_clipboard_navigation(
     Ok(0)
 }
 
-fn require_clipboard_surface(window: &tauri::WebviewWindow) -> Result<(), String> {
+fn require_clipboard_surface(window: &crate::native_ui::NativeWindow) -> Result<(), String> {
     if window.label() != crate::windowing::CLIPBOARD_WINDOW_LABEL {
         return Err("clipboard navigation is restricted to the clipboard window".into());
     }

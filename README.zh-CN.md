@@ -97,7 +97,7 @@ ArcRelay 官方移动端单独分发，其源代码不包含在本仓库中。
 
 ## 从源码构建
 
-需要 Rust stable、Node.js 22，以及 Tauri 2 对应平台的开发依赖。
+需要 `rust-toolchain.toml` 指定的 Rust 工具链、Node.js 22，以及 Tauri 2 对应平台的开发依赖。
 
 ```bash
 git clone https://github.com/ArcRelayProject/arcrelay.git
@@ -112,6 +112,7 @@ npm run tauri -- dev
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
+cargo test --locked -p arcrelay-rune-ui --lib
 npm run check
 npm run lint
 npm run format:check
@@ -126,7 +127,7 @@ npm run version:check
 
 ## 项目结构与贡献
 
-本仓库包含 Tauri 主机、Svelte 界面、桌面原生集成和发布自动化。共享协议和领域 crate 位于 [ArcRelayProject](https://github.com/ArcRelayProject) 组织下，并固定到经过审核的提交。公开集成清单位于 [`arcrelay-workspace`](https://github.com/ArcRelayProject/arcrelay-workspace)。
+桌面窗口使用 [Rune](https://github.com/anomalyco/rune)，剪贴板 HTML 由 [Blitz](https://github.com/DioxusLabs/blitz) 渲染。无窗口的 Tauri 主机管理系统托盘、快捷键、通知和更新。Svelte 源码保留用于浏览器文件访问和界面对照测试。详见[原生桌面检查说明](docs/rune-desktop.md)。共享协议和领域 crate 位于 [ArcRelayProject](https://github.com/ArcRelayProject) 组织下，并固定到经过审核的提交。公开集成清单位于 [`arcrelay-workspace`](https://github.com/ArcRelayProject/arcrelay-workspace)。
 
 欢迎提交 Issue 和范围清晰的 Pull Request。贡献前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)；代码贡献需要签署个人或企业 CLA。
 

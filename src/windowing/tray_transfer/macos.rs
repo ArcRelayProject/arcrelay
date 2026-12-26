@@ -4,22 +4,9 @@ use objc2::runtime::ProtocolObject;
 use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent,
-    NSPasteboardTypeFileURL, NSView, NSWindow,
+    NSPasteboardTypeFileURL, NSView,
 };
-use objc2_foundation::{NSArray, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL};
-
-mod view_host;
-
-mod panel_type {
-    use tauri::Manager;
-    use tauri_nspanel::tauri_panel;
-    tauri_panel! {
-        panel!(TrayTransferPanel {
-            config: { can_become_key_window: true, can_become_main_window: false }
-        })
-    }
-}
-use panel_type::TrayTransferPanel;
+use objc2_foundation::{NSArray, NSObjectProtocol, NSString, NSURL};
 
 struct DropViewIvars {
     app: AppHandle,
@@ -138,82 +125,6 @@ pub(super) fn install(app: &AppHandle) -> tauri::Result<()> {
     })
 }
 
-fn unregister_drag_destinations(view: &NSView) {
-    view.unregisterDraggedTypes();
-    for child in view.subviews() {
-        unregister_drag_destinations(&child);
-    }
-}
-
-fn native_window(window: &tauri::WebviewWindow) -> tauri::Result<Retained<NSWindow>> {
-    // Retain the window directly: deriving it from Panel::content_view would
-    // panic if AppKit is between content-view lifecycle callbacks.
-    let pointer = window.ns_window()? as *mut NSWindow;
-    unsafe { Retained::retain(pointer) }.ok_or(tauri::Error::WindowNotFound)
-}
-
-pub(super) fn configure_panel(window: &tauri::WebviewWindow) -> tauri::Result<()> {
-    let panel = window.to_panel::<TrayTransferPanel>()?;
-    panel.set_level(20);
-    panel.set_floating_panel(true);
-    panel.set_has_shadow(true);
-    panel.set_opaque(false);
-    panel.set_transparent(true);
-    panel.set_hides_on_deactivate(false);
-    panel.set_released_when_closed(false);
-    panel.set_becomes_key_only_if_needed(false);
-    panel.set_style_mask(StyleMask::empty().nonactivating_panel().value());
-    panel.set_collection_behavior(
-        CollectionBehavior::new()
-            .can_join_all_spaces()
-            .full_screen_auxiliary()
-            .value(),
-    );
-    let native_window = native_window(window)?;
-    let content = native_window
-        .contentView()
-        .ok_or(tauri::Error::WindowNotFound)?;
-    let mtm = MainThreadMarker::new().expect("panel setup runs on AppKit thread");
-    // WKWebView's file-drop adapter reads the legacy filenames pasteboard type.
-    // Use the same file-URL destination as the tray, across the whole panel.
-    // A parent destination preserves WebView hit testing, scrolling and buttons.
-    unregister_drag_destinations(&content);
-    let allocated = DropView::alloc(mtm).set_ivars(DropViewIvars {
-        app: window.app_handle().clone(),
-        target: DropTarget::Panel,
-    });
-    let destination: Retained<DropView> =
-        unsafe { msg_send![super(allocated), initWithFrame: content.frame()] };
-    destination
-        .registerForDraggedTypes(&NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }]));
-    view_host::attach_drop_destination(&content, &destination);
-    content.setWantsLayer(true);
-    if let Some(layer) = content.layer() {
-        layer.setCornerRadius(14.0);
-        layer.setMasksToBounds(true);
-    }
-    panel.hide();
-    Ok(())
-}
-
-pub(super) fn show(app: &AppHandle, focus: bool) -> tauri::Result<()> {
-    if let Ok(panel) = app.get_webview_panel(LABEL) {
-        if focus {
-            panel.show_and_make_key();
-        } else {
-            panel.show();
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn hide(app: &AppHandle) -> tauri::Result<()> {
-    if let Ok(panel) = app.get_webview_panel(LABEL) {
-        panel.hide();
-    }
-    Ok(())
-}
-
 pub(super) fn position(app: &AppHandle) -> tauri::Result<()> {
     let height = {
         let runtime = app.state::<Runtime>();
@@ -240,13 +151,13 @@ pub(super) fn position(app: &AppHandle) -> tauri::Result<()> {
             let Some(screen) = tray_window.screen() else {
                 return;
             };
-            let Some(webview_window) = handle.get_webview_window(LABEL) else {
+            let Some(window) = crate::native_ui::window(&handle, LABEL) else {
                 return;
             };
-            let Ok(window) = native_window(&webview_window) else {
+            let Ok(Some(primary)) = handle.primary_monitor() else {
                 return;
             };
-            // Use AppKit points end-to-end: no mixed-DPI or top/bottom coordinate conversion.
+            let primary_height = primary.size().height as f64 / primary.scale_factor();
             let anchor = tray_window.frame();
             let visible = screen.visibleFrame();
             let width = WIDTH.min(visible.size.width - 16.0);
@@ -257,9 +168,9 @@ pub(super) fn position(app: &AppHandle) -> tauri::Result<()> {
             );
             let top = (anchor.origin.y - 6.0).min(visible.origin.y + visible.size.height - 6.0);
             let y = (top - height).max(visible.origin.y + 8.0);
-            window.setFrame_display(
-                NSRect::new(NSPoint::new(x, y), NSSize::new(width, height)),
-                true,
+            let _ = window.emit(
+                "native-frame",
+                [x, primary_height - y - height, width, height],
             );
         })?;
     }

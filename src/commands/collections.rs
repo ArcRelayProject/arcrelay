@@ -61,7 +61,7 @@ pub struct CollectionResponse {
 
 #[arcrelay_desktop_ipc::command]
 pub async fn collection_request(
-    window: tauri::WebviewWindow,
+    window: crate::native_ui::NativeWindow,
     state: State<'_, DesktopState>,
     app: AppHandle,
     request: CollectionRequest,
@@ -69,13 +69,7 @@ pub async fn collection_request(
     if !matches!(window.label(), "main" | "clipboard") {
         return Err("Collections are available only in the local clipboard interface".into());
     }
-    let url = window.url().map_err(|_| "Cannot verify local interface")?;
-    if !(matches!(url.scheme(), "tauri" | "asset")
-        || url.host_str() == Some("tauri.localhost")
-        || (cfg!(debug_assertions) && matches!(url.host_str(), Some("localhost" | "127.0.0.1"))))
-    {
-        return Err("Collections require a local interface".into());
-    }
+    // Only the private native UI pipe can supply a host-issued window identity.
     crate::presence_access::require_clipboard_access(&state)?;
     let p = state.clipboard.sync_preferences();
     let mut response = CollectionResponse {

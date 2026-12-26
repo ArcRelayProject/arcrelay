@@ -1,4 +1,4 @@
-//! Local clipboard drag-out. Payloads stay in Rust; the WebView receives only
+//! Local clipboard drag-out. The native picker prepares
 //! short-lived, window-bound tokens. Preparing a drag never activates a record.
 mod cache;
 mod html;
@@ -12,16 +12,18 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+use crate::native_ui::NativeWindow;
 use arcrelay_core::domain::clipboard::{
     ClipboardExportRecord, ClipboardPayload, CLIPBOARD_EXPORT_MAX_RECORDS,
 };
+use base64::Engine as _;
 use image::ImageEncoder;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+use tauri::{AppHandle, Manager};
 
 use crate::backend::DesktopState;
 use cache::{ExportFile, ExportLease};
-use native::{NativeDragOutcome, NativeDragPayload};
+use native::NativeDragPayload;
 
 const PREPARED_TTL: Duration = Duration::from_secs(120);
 const MAX_PREPARED: usize = 4;
@@ -149,7 +151,7 @@ fn require_access(state: &DesktopState) -> Result<(), String> {
     Ok(())
 }
 
-fn require_owner(window: &WebviewWindow) -> Result<(), String> {
+fn require_owner(window: &NativeWindow) -> Result<(), String> {
     if window.label() != crate::windowing::CLIPBOARD_WINDOW_LABEL {
         return Err("clipboard dragging is only available in the clipboard window".into());
     }
@@ -229,7 +231,7 @@ impl ClipboardDragService {
     pub async fn prepare(
         self: &Arc<Self>,
         state: &DesktopState,
-        window: &WebviewWindow,
+        window: &NativeWindow,
         ids: Vec<u64>,
         mode: ClipboardDragMode,
         selection: Option<ClipboardDragSelection>,
@@ -291,6 +293,7 @@ impl ClipboardDragService {
         .await
         .map_err(|e| e.to_string())??;
         require_access(state)?;
+        native::validate_payload(&payload)?;
         if self.generation.load(Ordering::Acquire) != generation {
             return Err("clipboard drag preparation was cancelled".into());
         }
@@ -334,7 +337,7 @@ impl ClipboardDragService {
     pub async fn start(
         self: &Arc<Self>,
         state: &DesktopState,
-        window: &WebviewWindow,
+        window: &NativeWindow,
         token: String,
     ) -> Result<(), String> {
         require_owner(window)?;
@@ -402,54 +405,38 @@ impl ClipboardDragService {
             });
             prepared.payload
         };
-        let app = window.app_handle().clone();
-        let native_window = window.clone();
-        let service = self.clone();
-        let failure_service = self.clone();
-        let failure_app = app.clone();
-        let failure_token = token.clone();
-        if let Err(error) = window.run_on_main_thread(move || {
-            // Authorization can change while the UI dispatch was queued.
-            if let Some(state) = app.try_state::<DesktopState>() {
-                if require_access(&state).is_err() {
-                    service.finish(&app, &token, ClipboardDragOutcome::Cancelled, None);
-                    return;
-                }
-            }
-            let callback_service = service.clone();
-            let callback_app = app.clone();
-            let callback_token = token.clone();
-            let result = native::start(
-                &native_window,
-                prepared,
-                Box::new(move |outcome| {
-                    callback_service.finish(
-                        &callback_app,
-                        &callback_token,
-                        match outcome {
-                            NativeDragOutcome::Dropped => ClipboardDragOutcome::Dropped,
-                            NativeDragOutcome::Cancelled => ClipboardDragOutcome::Cancelled,
-                        },
-                        None,
-                    );
-                }),
-            );
-            if let Err(error) = result {
-                service.finish(&app, &token, ClipboardDragOutcome::Failed, Some(error));
-            }
-        }) {
-            failure_service.finish(
-                &failure_app,
-                &failure_token,
-                ClipboardDragOutcome::Failed,
-                Some(error.to_string()),
-            );
-            return Err(error.to_string());
+        let app = window.app_handle();
+        if prepared.cancelled.load(Ordering::Acquire) || require_access(state).is_err() {
+            self.finish(app, &token, ClipboardDragOutcome::Cancelled, None);
+            return Err("clipboard drag was cancelled".into());
         }
+        let event = serde_json::json!({
+            "token":token, "files":prepared.files, "text":prepared.text, "html":prepared.html,
+            "preview":base64::engine::general_purpose::STANDARD.encode(prepared.preview_png),
+        });
+        if let Err(e) = window.emit("native-drag", event) {
+            self.finish(
+                app,
+                &token,
+                ClipboardDragOutcome::Failed,
+                Some(e.to_string()),
+            );
+            return Err(e.to_string());
+        }
+        prepared.offered.store(true, Ordering::Release);
         Ok(())
     }
 
-    pub fn cancel(&self, window: &WebviewWindow, token: &str) -> Result<(), String> {
+    pub fn native_complete(self: &Arc<Self>, app: &AppHandle, token: &str, dropped: bool) {
+        let outcome = if dropped {
+            ClipboardDragOutcome::Dropped
+        } else {
+            ClipboardDragOutcome::Cancelled
+        };
+        self.finish(app, token, outcome, None);
+    }
+
+    pub fn cancel(&self, window: &NativeWindow, token: &str) -> Result<(), String> {
         require_owner(window)?;
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let prepared = if sessions
@@ -516,15 +503,18 @@ impl ClipboardDragService {
                 }
                 ACTIVE.store(false, Ordering::Release);
             }).await;
-            let _ = app.emit_to(
-                crate::windowing::CLIPBOARD_WINDOW_LABEL,
-                DRAG_ENDED,
-                ClipboardDragEnded {
-                    token,
-                    outcome,
-                    error,
-                },
-            );
+            if let Some(window) =
+                crate::native_ui::window(&app, crate::windowing::CLIPBOARD_WINDOW_LABEL)
+            {
+                let _ = window.emit(
+                    DRAG_ENDED,
+                    ClipboardDragEnded {
+                        token,
+                        outcome,
+                        error,
+                    },
+                );
+            }
             // The native adapter has already unwound its final callback. This
             // dispatch originates off the UI thread, after file lease cleanup.
             let handle = app.clone();
@@ -649,7 +639,7 @@ fn assemble(
         {
             return Err("invalid clipboard text selection".into());
         }
-        // The trusted local WebView supplies the browser selection, just like
+        // The local picker supplies the rendered selection, just like
         // paste-selected-text. Rendered Markdown/HTML may join noncontiguous
         // source ranges, so substring validation would reject valid selections.
         let valid = matches!(

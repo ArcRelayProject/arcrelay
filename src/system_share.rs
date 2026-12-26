@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use arcrelay_transfer::{NearbyPeer, TransferSnapshot, TransferStatus};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::AppHandle;
 
 const INBOX_VERSION: u32 = 1;
 const MAX_SHARE_FILES: usize = 256;
@@ -614,7 +614,7 @@ pub fn announce_pending(app: &AppHandle, service: &SystemShareService) {
         return;
     }
     crate::windowing::request_main_window(app.clone());
-    if let Some(window) = app.get_webview_window("main") {
+    if let Some(window) = crate::native_ui::window(app, "main") {
         for request in pending {
             let _ = window.emit(OPEN_SYSTEM_SHARE_EVENT, request);
         }

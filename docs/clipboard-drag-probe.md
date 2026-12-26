@@ -11,17 +11,9 @@ cd arcrelay-desktop
 cargo run --example clipboard_drag_probe
 ```
 
-For an isolated destination in the same window, using the real WebKit engine:
-
-```sh
-cargo run --example clipboard_drag_probe -- --embedded-webkit
-```
-
-Open the printed `BROWSER_URL` in a separate browser. Arrange its drop area beside
-the probe window. Physically drag each source button into the drop area. The
-source uses the production `src/clipboard_drag/native.rs` and AppKit adapter. It
-starts only after AppKit receives a mouse-down followed by a mouse-drag event.
-The HTML fixture does not synthesize drag events.
+Open the printed `BROWSER_URL` in a separate browser and arrange the drop area
+beside the Rune window. Physically drag each source button into the drop area.
+The probe uses Rune's OS drag-out API and generated files and text.
 
 Check PNG, file, two files, Unicode text and HTML. Each successful drop must show
 `trusted: true` and `pass: true`. File checks compare name, MIME type, size and
@@ -60,20 +52,13 @@ only the printed probe directory when finished.
 
 ## Coverage boundary
 
-This example currently runs on macOS. It uses a minimal NSView-backed window
-handle shim to call the exact native adapter independently of the main app.
-It does **not** verify Tauri IPC, the Svelte gesture controller, nonactivating
-clipboard window policy, preparation tokens, export leases or privacy guards.
-Those require separate application integration tests. Embedded WebKit also
-does not prove compatibility with external Chromium or Firefox. The drop
-fixture itself works in browsers on all platforms.
+This probe exercises Rune drag delivery to a separate browser. It does not
+test the picker’s asynchronous export preparation, access checks, or file
+leases. Those require integration tests in the desktop application.
 
-AppKit does not expose a public forced-cancel method for `NSDraggingSession`.
-The macOS adapter observes the cancellation flag before starting and when
-AppKit asks for allowed operations. Native Escape cancellation must therefore
-be tested independently of cancellation-flag tests.
+## Previous AppKit adapter runs
 
-## Recorded runs
+The observations below predate the Rune migration.
 
 On macOS 26.5.2 the probe and production AppKit adapter compiled in an isolated
 debug Cargo harness. Both payload validation tests passed without Tokio. The

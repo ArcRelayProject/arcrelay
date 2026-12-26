@@ -95,39 +95,15 @@ async fn wait_for_drag_release(mut drag_state: impl FnMut() -> Option<bool>) -> 
 #[cfg(target_os = "macos")]
 pub fn setup(app: &AppHandle) -> tauri::Result<()> {
     app.manage(Runtime::default());
-    // The native drop target queues paths even before the WebView exists.
+    // The native drop target queues paths even before the Rune window exists.
     macos::install(app)
 }
 
 #[cfg(target_os = "macos")]
-fn ensure_window(app: &AppHandle) -> tauri::Result<()> {
-    if app.get_webview_window(LABEL).is_some() {
-        return Ok(());
+fn notify_panel(app: &AppHandle) {
+    if let Some(window) = crate::native_ui::window(app, LABEL) {
+        let _ = window.emit(EVENT, ());
     }
-    let window =
-        WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("tray-transfer.html".into()))
-            .title("ArcRelay")
-            .inner_size(WIDTH, 220.0)
-            .decorations(false)
-            .transparent(true)
-            .shadow(true)
-            .resizable(false)
-            .skip_taskbar(true)
-            // AppKit handles file URLs for both the tray and the entire panel.
-            .disable_drag_drop_handler()
-            .accept_first_mouse(true)
-            .focused(false)
-            .visible(false)
-            .build()?;
-    macos::configure_panel(&window)?;
-    let handle = app.clone();
-    window.on_window_event(move |event| {
-        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-            api.prevent_close();
-            let _ = hide(&handle);
-        }
-    });
-    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -140,11 +116,20 @@ fn enter(app: &AppHandle, target: DropTarget) {
     if let Err(error) = show(app, false) {
         tracing::warn!(%error, "Could not show file drop panel");
     }
-    let _ = app.emit_to(LABEL, EVENT, ());
+    notify_panel(app);
 }
 
 #[cfg(target_os = "macos")]
-fn receive(app: &AppHandle, paths: Vec<String>) {
+pub(crate) fn panel_hover(app: &AppHandle, hovering: bool) {
+    if hovering {
+        enter(app, DropTarget::Panel);
+    } else {
+        leave(app, DropTarget::Panel, true);
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn receive(app: &AppHandle, paths: Vec<String>) {
     if paths.is_empty() {
         return;
     }
@@ -154,7 +139,7 @@ fn receive(app: &AppHandle, paths: Vec<String>) {
         .unwrap_or_else(|e| e.into_inner())
         .receive(paths);
     let _ = show(app, true);
-    let _ = app.emit_to(LABEL, EVENT, ());
+    notify_panel(app);
 }
 
 #[cfg(target_os = "macos")]
@@ -203,7 +188,7 @@ fn leave(app: &AppHandle, target: DropTarget, wait_for_release: bool) {
             if dismiss {
                 let _ = hide(&handle);
             }
-            let _ = handle.emit_to(LABEL, EVENT, ());
+            notify_panel(&handle);
         });
     });
 }
@@ -228,9 +213,8 @@ pub fn reopen(app: &AppHandle) -> bool {
 fn show(app: &AppHandle, focus: bool) -> tauri::Result<()> {
     #[cfg(target_os = "macos")]
     return dispatch_appkit(app, "show tray transfer", move |app| {
-        ensure_window(&app)?;
-        macos::position(&app)?;
-        macos::show(&app, focus)
+        crate::native_ui::show(&app, LABEL, serde_json::json!({"focus":focus}))?;
+        macos::position(&app)
     });
     #[cfg(not(target_os = "macos"))]
     {
@@ -248,7 +232,7 @@ pub fn hide(app: &AppHandle) -> tauri::Result<()> {
             let revision = session.drop.revision;
             session.leave(revision);
         }
-        macos::hide(&app)
+        crate::native_ui::hide(&app, LABEL)
     });
     #[cfg(not(target_os = "macos"))]
     {
@@ -308,7 +292,7 @@ mod tests {
     }
 
     #[test]
-    fn drop_before_webview_ready_is_delivered_once_without_tokio() {
+    fn drop_before_panel_ready_is_delivered_once_without_tokio() {
         let runtime = Runtime::default();
         let mut state = runtime.0.lock().unwrap();
         state.enter(DropTarget::Tray);

@@ -714,7 +714,7 @@ impl DesktopState {
     }
 
     pub fn emit_runtime_snapshot(&self, app: &AppHandle) {
-        if let Some(window) = app.get_webview_window("main") {
+        if let Some(window) = crate::native_ui::window(app, "main") {
             let mut revision = lock_unpoison(&self.snapshot_revision);
             *revision += 1;
             let _ = window.emit("desktop-runtime", self.runtime_snapshot(*revision));
@@ -722,7 +722,7 @@ impl DesktopState {
     }
 
     pub fn emit_snapshot(&self, app: &AppHandle) {
-        if let Some(window) = app.get_webview_window("main") {
+        if let Some(window) = crate::native_ui::window(app, "main") {
             let _ = window.emit("desktop-state", self.snapshot());
         }
     }
@@ -975,7 +975,7 @@ impl DesktopState {
             }
         }
         if metrics_only {
-            if let Some(window) = app.get_webview_window("main") {
+            if let Some(window) = crate::native_ui::window(app, "main") {
                 let metrics = read_unpoison(&self.runtime).input_metrics.clone();
                 let _ = window.emit("input-metrics", metrics);
             }

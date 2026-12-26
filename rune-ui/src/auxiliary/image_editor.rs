@@ -1,0 +1,1627 @@
+use std::{io::Cursor, sync::Arc};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use image::{DynamicImage, ImageFormat, Pixel, Rgba, RgbaImage, imageops};
+use rune::{
+    Align, Color, Cx, Drag, El, Key, KeyEvent, LineCap, Phase, Pixels, ScrollSpec, Shape, TextEdit,
+    TextStyle, col, el, row, text_input,
+};
+use rune_kit::{ColorPicker, ColorPickerLabel, Hsv, Kit};
+use serde_json::json;
+
+use super::{
+    ButtonStyle, Palette, State, button,
+    editor::{modal, notice},
+    from_rgba, icon, label, picker,
+};
+use crate::{Host, Preview};
+
+const MAX_HISTORY: usize = 24;
+const MAX_UNDO_IMAGE_BYTES: usize = 192 * 1024 * 1024;
+const COLORS: [&str; 7] = [
+    "#ef5252", "#5b5ff0", "#eead3e", "#36b96b", "#1d2030", "#ffffff", "#000000",
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Tool {
+    #[default]
+    Select,
+    Pan,
+    Crop,
+    Pen,
+    Arrow,
+    Line,
+    Rect,
+    Ellipse,
+    Text,
+    Mosaic,
+    Cover,
+}
+
+const TOOLS: [(Tool, &str, &str); 11] = [
+    (Tool::Select, "选择 / 移动", "Cursor"),
+    (Tool::Pan, "拖动画布", "Hand"),
+    (Tool::Crop, "裁剪", "Crop"),
+    (Tool::Mosaic, "马赛克", "GridFour"),
+    (Tool::Cover, "实色遮挡", "Square"),
+    (Tool::Pen, "画笔", "PencilSimple"),
+    (Tool::Rect, "矩形", "Square"),
+    (Tool::Ellipse, "椭圆", "Circle"),
+    (Tool::Arrow, "箭头", "ArrowUpRight"),
+    (Tool::Line, "直线", "LineSegment"),
+    (Tool::Text, "文字", "TextT"),
+];
+
+impl Tool {
+    fn title(self) -> &'static str {
+        TOOLS
+            .iter()
+            .find(|(tool, _, _)| *tool == self)
+            .map_or("选择", |(_, name, _)| *name)
+    }
+}
+
+type Point = [f32; 2];
+
+#[derive(Clone)]
+struct Mark {
+    tool: Tool,
+    points: Arc<Vec<Point>>,
+    bounds: [f32; 4],
+    color: [u8; 4],
+    stroke: f32,
+    pixel_size: u32,
+    text: String,
+    bitmap: Option<Arc<RgbaImage>>,
+}
+
+impl Mark {
+    fn new(tool: Tool, start: Point, color: [u8; 4], stroke: f32, pixel_size: u32) -> Self {
+        Self {
+            tool,
+            points: Arc::new(vec![start]),
+            bounds: [start[0], start[1], start[0], start[1]],
+            color,
+            stroke,
+            pixel_size,
+            text: String::new(),
+            bitmap: None,
+        }
+    }
+
+    fn to(&mut self, to: Point) {
+        let [x, y] = self.points[0];
+        let [tx, ty] = to;
+        if self.tool == Tool::Pen {
+            self.bounds = [
+                self.bounds[0].min(tx),
+                self.bounds[1].min(ty),
+                self.bounds[2].max(tx),
+                self.bounds[3].max(ty),
+            ];
+            if self.points.len() < 16_384 {
+                Arc::make_mut(&mut self.points).push([tx, ty]);
+            }
+        } else {
+            self.bounds = [x.min(tx), y.min(ty), x.max(tx), y.max(ty)];
+            let points = Arc::make_mut(&mut self.points);
+            points.truncate(1);
+            points.push([tx, ty]);
+        }
+    }
+
+    fn crop_to(&mut self, to: Point, width: f32, height: f32, ratio: Option<f32>) {
+        let [x, y] = self.points[0];
+        let [dx, dy] = [to[0] - x, to[1] - y];
+        let (mut w, mut h) = (dx.abs(), dy.abs());
+        if let Some(ratio) = ratio.filter(|r| *r > 0.0) {
+            if w / h.max(1.0) > ratio {
+                h = w / ratio;
+            } else {
+                w = h * ratio;
+            }
+        }
+        let max_w = if dx < 0.0 { x } else { width - x };
+        let max_h = if dy < 0.0 { y } else { height - y };
+        let factor = (max_w / w.max(1.0)).min(max_h / h.max(1.0)).clamp(0.0, 1.0);
+        self.to([x + w * factor * dx.signum(), y + h * factor * dy.signum()]);
+    }
+
+    fn transform(&mut self, dx: f32, dy: f32, resize: bool) {
+        if resize {
+            let old_w = (self.bounds[2] - self.bounds[0]).max(1.0);
+            let old_h = (self.bounds[3] - self.bounds[1]).max(1.0);
+            let sx = (old_w + dx).max(1.0) / old_w;
+            let sy = (old_h + dy).max(1.0) / old_h;
+            for point in Arc::make_mut(&mut self.points) {
+                point[0] = self.bounds[0] + (point[0] - self.bounds[0]) * sx;
+                point[1] = self.bounds[1] + (point[1] - self.bounds[1]) * sy;
+            }
+            self.bounds[2] = self.bounds[0] + old_w * sx;
+            self.bounds[3] = self.bounds[1] + old_h * sy;
+        } else {
+            for p in Arc::make_mut(&mut self.points) {
+                p[0] += dx;
+                p[1] += dy;
+            }
+            self.bounds[0] += dx;
+            self.bounds[2] += dx;
+            self.bounds[1] += dy;
+            self.bounds[3] += dy;
+        }
+    }
+
+    fn hit(&self, [x, y]: Point) -> bool {
+        if self.tool == Tool::Pen && self.points.len() > 1 {
+            return self
+                .points
+                .windows(2)
+                .any(|seg| distance_to_segment([x, y], seg[0], seg[1]) <= self.stroke / 2.0 + 6.0);
+        }
+        let tolerance = if self.tool == Tool::Text {
+            3.0
+        } else {
+            self.stroke / 2.0 + 6.0
+        };
+        self.bounds[0] - tolerance <= x
+            && x <= self.bounds[2] + tolerance
+            && self.bounds[1] - tolerance <= y
+            && y <= self.bounds[3] + tolerance
+    }
+}
+
+#[derive(Clone)]
+struct Document {
+    base: Arc<RgbaImage>,
+    marks: Vec<Mark>,
+}
+
+impl Document {
+    fn render(&self) -> RgbaImage {
+        let mut frame = self.base.as_ref().clone();
+        for mark in &self.marks {
+            draw_mark(&mut frame, mark);
+        }
+        frame
+    }
+}
+
+struct Gesture {
+    start: Point,
+    original_pan: Point,
+    selected: Option<(usize, Mark, bool)>,
+    preview: Option<Mark>,
+}
+
+#[derive(Default)]
+pub(super) struct ImageEditor {
+    original: Option<Arc<RgbaImage>>,
+    original_pixels: Option<Pixels>,
+    frame: Option<Pixels>,
+    history: Vec<Document>,
+    index: usize,
+    tool: Tool,
+    selected: Option<usize>,
+    gesture: Option<Gesture>,
+    crop: Option<[f32; 4]>,
+    ratio: usize,
+    pan: Point,
+    zoom: Option<f32>,
+    color: Option<Hsv>,
+    color_picker_open: bool,
+    color_hex: TextEdit,
+    eyedropper: bool,
+    stroke: Option<u32>,
+    pixel_size: Option<u32>,
+    text: TextEdit,
+    font_size: Option<u32>,
+    font: usize,
+    text_background: usize,
+    peek: bool,
+    reset_confirm: bool,
+    pending: Option<(u64, Mark, Option<usize>)>,
+    generation: u64,
+    error: String,
+}
+
+impl ImageEditor {
+    pub(super) fn load(&mut self, source: &str) -> Result<(), String> {
+        let payload = source.split_once(',').map_or(source, |(_, body)| body);
+        let bytes = STANDARD
+            .decode(payload)
+            .map_err(|_| "Could not decode the source image")?;
+        let image = image::load_from_memory(&bytes)
+            .map_err(|error| error.to_string())?
+            .into_rgba8();
+        let pixels = from_rgba(image.clone());
+        let image = Arc::new(image);
+        *self = Self::default();
+        self.original_pixels = Some(pixels.clone());
+        self.frame = Some(pixels);
+        self.original = Some(image.clone());
+        self.history.push(Document {
+            base: image,
+            marks: Vec::new(),
+        });
+        self.text.replace_text("标注文字");
+        Ok(())
+    }
+
+    pub(super) fn hidden(&mut self) {
+        self.gesture = None;
+        self.peek = false;
+        self.eyedropper = false;
+        self.color_picker_open = false;
+    }
+
+    fn hsv(&self) -> Hsv {
+        self.color.unwrap_or_else(|| Hsv::from_srgb8([239, 82, 82]))
+    }
+
+    fn rgba(&self) -> [u8; 4] {
+        let [r, g, b] = self.hsv().to_srgb8();
+        [r, g, b, 255]
+    }
+
+    fn toggle_color_picker(&mut self) {
+        self.color_picker_open = !self.color_picker_open;
+        self.eyedropper = false;
+        let hsv = self.hsv();
+        ColorPicker::sync_hex(&mut self.color_hex, hsv);
+    }
+
+    fn document(&self) -> Option<&Document> {
+        self.history.get(self.index)
+    }
+    pub(super) fn loaded(&self) -> bool {
+        self.document().is_some()
+    }
+    pub(super) fn dirty(&self) -> bool {
+        self.document()
+            .zip(self.original.as_ref())
+            .is_some_and(|(doc, src)| !Arc::ptr_eq(&doc.base, src) || !doc.marks.is_empty())
+    }
+
+    fn current_dimensions(&self) -> (u32, u32) {
+        if self.peek {
+            return self
+                .original
+                .as_ref()
+                .map_or((1, 1), |image| image.dimensions());
+        }
+        self.document().map_or((1, 1), |doc| doc.base.dimensions())
+    }
+
+    fn render(&mut self) {
+        if let Some(doc) = self.document() {
+            self.frame = Some(from_rgba(doc.render()));
+        }
+    }
+
+    fn commit(&mut self, document: Document) {
+        self.history.truncate(self.index + 1);
+        self.history.push(document);
+        while self.history.len() > MAX_HISTORY + 1
+            || self.history.len() > 2 && self.undo_bytes() > MAX_UNDO_IMAGE_BYTES
+        {
+            self.history.remove(1);
+        }
+        self.index = self.history.len() - 1;
+        self.render();
+    }
+
+    fn undo_bytes(&self) -> usize {
+        let mut allocations = std::collections::HashSet::new();
+        self.history
+            .iter()
+            .flat_map(|d| {
+                std::iter::once(&d.base)
+                    .chain(d.marks.iter().filter_map(|mark| mark.bitmap.as_ref()))
+            })
+            .filter(|image| allocations.insert(Arc::as_ptr(image)))
+            .map(|image| image.as_raw().len())
+            .sum::<usize>()
+            + {
+                let mut paths = std::collections::HashSet::new();
+                self.history
+                    .iter()
+                    .flat_map(|document| &document.marks)
+                    .filter(|mark| paths.insert(Arc::as_ptr(&mark.points)))
+                    .map(|mark| mark.points.capacity() * std::mem::size_of::<Point>())
+                    .sum::<usize>()
+            }
+    }
+
+    fn travel(&mut self, redo: bool) {
+        if self.pending.is_some() {
+            return;
+        }
+        let index = if redo {
+            self.index
+                .saturating_add(1)
+                .min(self.history.len().saturating_sub(1))
+        } else {
+            self.index.saturating_sub(1)
+        };
+        if self.index != index {
+            self.index = index;
+            self.crop = None;
+            self.selected = None;
+            self.render();
+        }
+    }
+
+    pub(super) fn save(&mut self, host: &Host) -> Result<(), String> {
+        if self.pending.is_some() {
+            return Err("Text annotation is still being rendered".into());
+        }
+        let document = self.document().ok_or("The source image is still loading")?;
+        let mut png = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(document.render())
+            .write_to(&mut png, ImageFormat::Png)
+            .map_err(|err| err.to_string())?;
+        let png = png.into_inner();
+        if png.len() > 20 * 1024 * 1024 {
+            return Err("The edited image exceeds 20 MiB".into());
+        }
+        host.call(
+            "editor-save",
+            "clipboard_editor_save",
+            json!({ "draft": { "kind": "image", "png": STANDARD.encode(png) } }),
+        );
+        Ok(())
+    }
+
+    fn transform(&mut self, op: Transform) {
+        if self.pending.is_some() {
+            return;
+        }
+        let Some(doc) = self.document() else {
+            return;
+        };
+        let img = doc.render();
+        let new = match op {
+            Transform::Rotate => imageops::rotate90(&img),
+            Transform::FlipH => imageops::flip_horizontal(&img),
+            Transform::FlipV => imageops::flip_vertical(&img),
+            Transform::Crop => {
+                let Some(bounds) = self.crop else {
+                    return;
+                };
+                let [x, y, x2, y2] = clip_rect(bounds, &img);
+                if x2 <= x || y2 <= y {
+                    return;
+                }
+                imageops::crop_imm(&img, x, y, x2 - x, y2 - y).to_image()
+            }
+        };
+        self.pan = [0.0, 0.0];
+        self.selected = None;
+        self.crop = None;
+        self.commit(Document {
+            base: Arc::new(new),
+            marks: Vec::new(),
+        });
+    }
+
+    fn reset(&mut self) {
+        self.reset_confirm = false;
+        if let Some(original) = &self.original {
+            self.selected = None;
+            self.crop = None;
+            self.pan = [0.0, 0.0];
+            self.zoom = None;
+            self.commit(Document {
+                base: original.clone(),
+                marks: Vec::new(),
+            });
+        }
+    }
+
+    fn delete_selected(&mut self) {
+        if self.pending.is_some() {
+            return;
+        }
+        if let Some(index) = self.selected.take()
+            && let Some(mut doc) = self.document().cloned()
+            && index < doc.marks.len()
+        {
+            doc.marks.remove(index);
+            self.commit(doc);
+        }
+    }
+
+    fn crop_ratio(&self) -> Option<f32> {
+        [
+            None,
+            Some(1.0),
+            Some(16.0 / 9.0),
+            Some(4.0 / 3.0),
+            Some(3.0 / 4.0),
+        ][self.ratio]
+    }
+
+    fn layout(&self, canvas: Point) -> (Point, f32) {
+        let (w, h) = self.current_dimensions();
+        let fit = ((canvas[0] - 44.0).max(1.0) / w as f32)
+            .min((canvas[1] - 44.0).max(1.0) / h as f32)
+            .min(1.0);
+        let scale = self.zoom.unwrap_or(fit).max(0.005);
+        let origin = [
+            (canvas[0] - w as f32 * scale) / 2.0 + self.pan[0],
+            (canvas[1] - h as f32 * scale) / 2.0 + self.pan[1],
+        ];
+        (origin, scale)
+    }
+
+    fn zoom(&mut self, canvas: Point, factor: f32) {
+        let (_, scale) = self.layout(canvas);
+        self.zoom = Some((scale * factor).clamp(0.025, 8.0));
+    }
+
+    fn gesture(&mut self, drag: &Drag, host: &Host, frozen: bool) {
+        let (origin, scale) = self.layout([drag.w, drag.h]);
+        let (width, height) = self.current_dimensions();
+        let point = [(drag.x - origin[0]) / scale, (drag.y - origin[1]) / scale];
+        let clamped = [
+            point[0].clamp(0.0, width as f32),
+            point[1].clamp(0.0, height as f32),
+        ];
+        if self.peek || self.pending.is_some() {
+            return;
+        }
+        let tool = if frozen { Tool::Pan } else { self.tool };
+        match drag.phase {
+            Phase::Down => {
+                let inside = (0.0..=width as f32).contains(&point[0])
+                    && (0.0..=height as f32).contains(&point[1]);
+                if self.eyedropper && !frozen {
+                    if inside
+                        && (point[0] as u32) < width
+                        && (point[1] as u32) < height
+                        && let Some(doc) = self.document()
+                    {
+                        let [r, g, b, _] =
+                            doc.render().get_pixel(point[0] as u32, point[1] as u32).0;
+                        let hsv = Hsv::from_srgb8([r, g, b]);
+                        self.color = Some(hsv);
+                        ColorPicker::sync_hex(&mut self.color_hex, hsv);
+                    }
+                    self.eyedropper = false;
+                    return;
+                }
+                let mut gesture = Gesture {
+                    start: point,
+                    original_pan: self.pan,
+                    selected: None,
+                    preview: None,
+                };
+                if tool == Tool::Pan {
+                    self.gesture = Some(gesture);
+                    return;
+                }
+                if tool == Tool::Select {
+                    let mut selected = self.selected.and_then(|index| {
+                        self.document()?
+                            .marks
+                            .get(index)
+                            .map(|mark| (index, mark.clone()))
+                    });
+                    let resize = selected.as_ref().is_some_and(|(_, mark)| {
+                        (mark.bounds[2] - point[0]).abs() < 10.0 / scale
+                            && (mark.bounds[3] - point[1]).abs() < 10.0 / scale
+                    });
+                    if !resize {
+                        selected = self.document().and_then(|doc| {
+                            doc.marks
+                                .iter()
+                                .enumerate()
+                                .rev()
+                                .find(|(_, m)| m.hit(point))
+                                .map(|(i, m)| (i, m.clone()))
+                        });
+                    }
+                    self.selected = selected.as_ref().map(|(i, _)| *i);
+                    if let Some((index, mark)) = selected {
+                        if mark.tool == Tool::Text {
+                            self.text.replace_text(&mark.text);
+                        }
+                        gesture.selected = Some((index, mark, resize));
+                    }
+                } else if inside && tool != Tool::Text {
+                    gesture.preview = Some(Mark::new(
+                        tool,
+                        clamped,
+                        self.rgba(),
+                        self.stroke.unwrap_or(4) as f32,
+                        self.pixel_size.unwrap_or(16),
+                    ));
+                    if tool == Tool::Crop {
+                        self.crop = None;
+                    }
+                } else if inside && tool == Tool::Text {
+                    self.request_text(host, clamped, None);
+                    return;
+                }
+                self.gesture = Some(gesture);
+            }
+            Phase::Move => {
+                let ratio = self.crop_ratio();
+                let Some(gesture) = self.gesture.as_mut() else {
+                    return;
+                };
+                if tool == Tool::Pan {
+                    self.pan = [
+                        gesture.original_pan[0] + drag.dx,
+                        gesture.original_pan[1] + drag.dy,
+                    ];
+                } else if let Some((_, mark, resize)) = &gesture.selected {
+                    let mut preview = mark.clone();
+                    preview.transform(
+                        point[0] - gesture.start[0],
+                        point[1] - gesture.start[1],
+                        *resize,
+                    );
+                    gesture.preview = Some(preview);
+                } else if let Some(mark) = gesture.preview.as_mut() {
+                    if tool == Tool::Crop {
+                        mark.crop_to(clamped, width as f32, height as f32, ratio);
+                    } else {
+                        mark.to(clamped);
+                    }
+                }
+            }
+            Phase::Up => {
+                let ratio = self.crop_ratio();
+                let Some(mut gesture) = self.gesture.take() else {
+                    return;
+                };
+                if drag.cancelled() {
+                    if tool == Tool::Pan {
+                        self.pan = gesture.original_pan;
+                    }
+                    return;
+                }
+                let Some(mut doc) = self.document().cloned() else {
+                    return;
+                };
+                if let Some((index, mut mark, resize)) = gesture.selected {
+                    let dx = point[0] - gesture.start[0];
+                    let dy = point[1] - gesture.start[1];
+                    if dx.abs() + dy.abs() >= 1.0 {
+                        mark.transform(dx, dy, resize);
+                        doc.marks[index] = mark;
+                        self.commit(doc);
+                    }
+                } else if let Some(mut mark) = gesture.preview.take() {
+                    if tool == Tool::Crop {
+                        mark.crop_to(clamped, width as f32, height as f32, ratio);
+                    } else {
+                        mark.to(clamped);
+                    }
+                    let [x, y, x2, y2] = mark.bounds;
+                    if tool == Tool::Crop {
+                        self.crop = (x2 - x >= 1.0 && y2 - y >= 1.0).then_some(mark.bounds);
+                    } else if tool == Tool::Pen || x2 - x >= 1.0 || y2 - y >= 1.0 {
+                        if doc.marks.len() < 512 {
+                            doc.marks.push(mark);
+                            self.commit(doc);
+                        } else {
+                            self.error = "图片标注已达到上限".into();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn request_text(&mut self, host: &Host, at: Point, replace: Option<usize>) {
+        if self.pending.is_some() || self.text.text.trim().is_empty() {
+            return;
+        }
+        if self.text.text.len() > 4096 {
+            self.error = "文字标注过长".into();
+            return;
+        }
+        let mut mark = Mark::new(Tool::Text, at, self.rgba(), 1.0, 1);
+        mark.text.clone_from(&self.text.text);
+        let escaped = mark
+            .text
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        let font = ["sans-serif", "serif", "monospace"][self.font];
+        let color = self.hsv().hex();
+        let background = ["transparent", "#ffffff", "#1d2030"][self.text_background];
+        let size = self.font_size.unwrap_or(28);
+        let width = mark
+            .text
+            .lines()
+            .map(|line| line.chars().count())
+            .max()
+            .unwrap_or(1)
+            .saturating_mul(size as usize)
+            .clamp(24, 2800) as u32;
+        let html = format!(
+            "<style>html,body{{background:transparent!important}}.annotation{{display:inline-block;white-space:pre-wrap;background:{background};color:{color};font:{size}px/1.23 {font};padding:2px 4px}}</style><div class=annotation>{escaped}</div>"
+        );
+        self.generation = self.generation.wrapping_add(1);
+        self.pending = Some((self.generation, mark, replace));
+        self.error.clear();
+        host.render_html(
+            format!("image-mark:{}", self.generation),
+            html,
+            width,
+            1000,
+            false,
+            1.0,
+        );
+    }
+
+    pub(super) fn painted(
+        &mut self,
+        tag: &str,
+        painted: Result<Preview, String>,
+        _: &Host,
+    ) -> Result<(), String> {
+        let seq = tag
+            .strip_prefix("image-mark:")
+            .and_then(|n| n.parse::<u64>().ok());
+        if self
+            .pending
+            .as_ref()
+            .is_none_or(|(generation, _, _)| Some(*generation) != seq)
+        {
+            return Ok(());
+        }
+        let Some((_, mut mark, replace)) = self.pending.take() else {
+            return Ok(());
+        };
+        let bitmap = painted.and_then(|frame| {
+            frame
+                .pixels
+                .to_rgba()
+                .and_then(|(w, h, data)| RgbaImage::from_raw(w, h, data))
+                .ok_or_else(|| "Could not render the text annotation".into())
+        });
+        match bitmap {
+            Ok(mut bitmap) => {
+                if let Some(right) = (0..bitmap.width())
+                    .rev()
+                    .find(|x| (0..bitmap.height()).any(|y| bitmap.get_pixel(*x, y)[3] != 0))
+                    && right + 1 < bitmap.width()
+                {
+                    bitmap =
+                        imageops::crop_imm(&bitmap, 0, 0, right + 1, bitmap.height()).to_image();
+                }
+                mark.bounds[2] += bitmap.width() as f32;
+                mark.bounds[3] += bitmap.height() as f32;
+                mark.bitmap = Some(Arc::new(bitmap));
+                if let Some(mut document) = self.document().cloned() {
+                    if let Some(index) = replace.filter(|index| *index < document.marks.len()) {
+                        document.marks[index] = mark;
+                    } else if document.marks.len() < 512 {
+                        document.marks.push(mark);
+                    } else {
+                        self.error = "图片标注已达到上限".into();
+                        return Ok(());
+                    }
+                    self.commit(document);
+                }
+            }
+            Err(error) => self.error = error,
+        }
+        Ok(())
+    }
+
+    pub(super) fn key(&mut self, event: &KeyEvent, frozen: bool) -> bool {
+        if self.reset_confirm && event.key == Key::Escape {
+            self.reset_confirm = false;
+            return true;
+        }
+        if frozen {
+            return false;
+        }
+        if event.is_command('z') {
+            self.travel(event.mods.shift);
+            return true;
+        }
+        if matches!(event.key, Key::Backspace | Key::Delete) && self.selected.is_some() {
+            self.delete_selected();
+            return true;
+        }
+        if event.key == Key::Escape {
+            if self.color_picker_open {
+                self.toggle_color_picker();
+                return true;
+            }
+            self.crop = None;
+            self.selected = None;
+            self.gesture = None;
+            return true;
+        }
+        false
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Transform {
+    Crop,
+    Rotate,
+    FlipH,
+    FlipV,
+}
+
+pub(super) fn error_text(message: &str) -> &str {
+    match message {
+        "Could not decode the source image" => "无法解码原始图片",
+        "Text annotation is still being rendered" => "正在处理文字标注，请稍后重试。",
+        "The source image is still loading" => "正在加载原始图片",
+        "The edited image exceeds 20 MiB" => "编辑后的图片超过 20 MiB",
+        "Could not render the text annotation" => "无法绘制文字标注",
+        _ => message,
+    }
+}
+
+fn distance_to_segment(p: Point, a: Point, b: Point) -> f32 {
+    let vx = b[0] - a[0];
+    let vy = b[1] - a[1];
+    let denominator = vx * vx + vy * vy;
+    let t = if denominator > 0.0 {
+        (((p[0] - a[0]) * vx + (p[1] - a[1]) * vy) / denominator).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (p[0] - a[0] - t * vx).hypot(p[1] - a[1] - t * vy)
+}
+
+fn clip_rect(rect: [f32; 4], img: &RgbaImage) -> [u32; 4] {
+    let (w, h) = img.dimensions();
+    [
+        rect[0].floor().clamp(0.0, w as f32) as u32,
+        rect[1].floor().clamp(0.0, h as f32) as u32,
+        rect[2].ceil().clamp(0.0, w as f32) as u32,
+        rect[3].ceil().clamp(0.0, h as f32) as u32,
+    ]
+}
+
+fn stroke(img: &mut RgbaImage, a: Point, b: Point, width: f32, color: [u8; 4]) {
+    let radius = width * 0.5 + 1.0;
+    let [x, y, x2, y2] = clip_rect(
+        [
+            a[0].min(b[0]) - radius,
+            a[1].min(b[1]) - radius,
+            a[0].max(b[0]) + radius,
+            a[1].max(b[1]) + radius,
+        ],
+        img,
+    );
+    for y in y..y2 {
+        for x in x..x2 {
+            let distance = distance_to_segment([x as f32 + 0.5, y as f32 + 0.5], a, b);
+            let coverage = (radius - distance).clamp(0.0, 1.0);
+            if coverage > 0.0 {
+                let mut color = color;
+                color[3] = (color[3] as f32 * coverage).round() as u8;
+                img.get_pixel_mut(x, y).blend(&Rgba(color));
+            }
+        }
+    }
+}
+
+fn line_points(mark: &Mark) -> Vec<Point> {
+    let [x, y, x2, y2] = mark.bounds;
+    match mark.tool {
+        Tool::Rect => vec![[x, y], [x2, y], [x2, y2], [x, y2], [x, y]],
+        Tool::Ellipse => (0..=80)
+            .map(|i| {
+                let angle = std::f32::consts::TAU * i as f32 / 80.0;
+                [
+                    (x + x2) / 2.0 + (x2 - x) / 2.0 * angle.cos(),
+                    (y + y2) / 2.0 + (y2 - y) / 2.0 * angle.sin(),
+                ]
+            })
+            .collect(),
+        Tool::Arrow if mark.points.len() >= 2 => {
+            let a = mark.points[0];
+            let b = mark.points[1];
+            let angle = (b[1] - a[1]).atan2(b[0] - a[0]);
+            let length = (mark.stroke * 4.0)
+                .max(10.0)
+                .min((b[0] - a[0]).hypot(b[1] - a[1]) * 0.55);
+            let tip = |offset: f32| {
+                [
+                    b[0] - length * (angle + offset).cos(),
+                    b[1] - length * (angle + offset).sin(),
+                ]
+            };
+            vec![a, b, tip(0.48_f32), b, tip(-0.48_f32)]
+        }
+        _ => mark.points.as_ref().clone(),
+    }
+}
+
+fn draw_mark(img: &mut RgbaImage, mark: &Mark) {
+    let [x, y, x2, y2] = clip_rect(mark.bounds, img);
+    match mark.tool {
+        Tool::Cover => {
+            for row in y..y2 {
+                for col in x..x2 {
+                    img.put_pixel(
+                        col,
+                        row,
+                        Rgba([mark.color[0], mark.color[1], mark.color[2], 255]),
+                    );
+                }
+            }
+        }
+        Tool::Mosaic => {
+            let block = mark.pixel_size.max(1);
+            for top in (y..y2).step_by(block as usize) {
+                for left in (x..x2).step_by(block as usize) {
+                    let end_x = (left + block).min(x2);
+                    let end_y = (top + block).min(y2);
+                    let count = (end_x - left) * (end_y - top);
+                    let mut sum = [0_u32; 4];
+                    for yy in top..end_y {
+                        for xx in left..end_x {
+                            for (total, channel) in sum.iter_mut().zip(img.get_pixel(xx, yy).0) {
+                                *total += u32::from(channel);
+                            }
+                        }
+                    }
+                    let mosaic = Rgba(sum.map(|part| (part / count) as u8));
+                    for yy in top..end_y {
+                        for xx in left..end_x {
+                            img.put_pixel(xx, yy, mosaic);
+                        }
+                    }
+                }
+            }
+        }
+        Tool::Text => {
+            if let Some(bitmap) = &mark.bitmap {
+                let w = ((mark.bounds[2] - mark.bounds[0]).round() as u32).clamp(1, 16384);
+                let h = ((mark.bounds[3] - mark.bounds[1]).round() as u32).clamp(1, 16384);
+                let px = mark.bounds[0].round() as i64;
+                let py = mark.bounds[1].round() as i64;
+                if bitmap.dimensions() == (w, h) {
+                    imageops::overlay(img, bitmap.as_ref(), px, py);
+                } else if u64::from(w) * u64::from(h) <= 32 * 1024 * 1024 {
+                    imageops::overlay(
+                        img,
+                        &imageops::resize(bitmap.as_ref(), w, h, imageops::FilterType::Triangle),
+                        px,
+                        py,
+                    );
+                }
+            }
+        }
+        _ => {
+            let points = line_points(mark);
+            if points.len() == 1 {
+                stroke(img, points[0], points[0], mark.stroke, mark.color);
+            }
+            for seg in points.windows(2) {
+                stroke(img, seg[0], seg[1], mark.stroke, mark.color);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static CHECKER: Pixels = from_rgba(RgbaImage::from_fn(16,16,|x,y| {
+        if (x < 8) == (y < 8) { Rgba([240,241,246,255]) } else { Rgba([232,234,240,255]) }
+    }));
+}
+
+fn canvas(s: &State, p: Palette, size: Point) -> El {
+    let e = &s.editor.image;
+    let pixels = if e.peek { &e.original_pixels } else { &e.frame };
+    let (origin, scale) = e.layout(size);
+    let (w, h) = e.current_dimensions();
+    let mut stage = el()
+        .key("image-canvas")
+        .size(size[0], size[1])
+        .clip_soft(0.0)
+        .pixels_tile(&CHECKER.with(Clone::clone), [16.0, 16.0])
+        .label("图片编辑画布")
+        .on_drag(|s: &mut State, drag, _| {
+            let frozen = s.editor.frozen();
+            s.editor.image.gesture(drag, &s.host, frozen);
+        })
+        .on_wheel(move |s: &mut State, event, _| {
+            s.editor
+                .image
+                .zoom(size, if event.dy > 0.0 { 0.9 } else { 1.1 });
+            true
+        });
+    if let Some(pixels) = pixels {
+        stage = stage.child(
+            el().absolute(origin[0], origin[1])
+                .size(w as f32 * scale, h as f32 * scale)
+                .pixels(pixels),
+        );
+    }
+    if e.peek {
+        return stage;
+    }
+    if let Some(mark) = e.gesture.as_ref().and_then(|g| g.preview.as_ref()) {
+        let color = if mark.tool == Tool::Crop || mark.tool == Tool::Mosaic {
+            p.accent
+        } else {
+            e.hsv().to_color()
+        };
+        let [x, y, x2, y2] = mark.bounds;
+        if matches!(
+            mark.tool,
+            Tool::Crop | Tool::Mosaic | Tool::Cover | Tool::Text
+        ) {
+            let fill = if mark.tool == Tool::Cover {
+                color
+            } else {
+                color.alpha(0.14)
+            };
+            stage = stage.child(
+                el().absolute(origin[0] + x * scale, origin[1] + y * scale)
+                    .size((x2 - x) * scale, (y2 - y) * scale)
+                    .fill(fill)
+                    .border(1.5, color),
+            );
+        } else {
+            let points = line_points(mark)
+                .into_iter()
+                .map(|[x, y]| [origin[0] + x * scale, origin[1] + y * scale])
+                .collect::<Vec<_>>();
+            stage = stage.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).shape(
+                Shape::new().stroke_with(
+                    points,
+                    false,
+                    (mark.stroke * scale).max(1.0),
+                    LineCap::Round,
+                    color,
+                ),
+            ));
+        }
+    } else if let Some([x, y, x2, y2]) = e.crop {
+        stage = stage.child(
+            el().absolute(origin[0] + x * scale, origin[1] + y * scale)
+                .size((x2 - x) * scale, (y2 - y) * scale)
+                .fill(p.accent.alpha(0.13))
+                .border(1.5, p.accent),
+        );
+    } else if let Some(mark) = e.selected.and_then(|i| e.document()?.marks.get(i)) {
+        let [x, y, x2, y2] = mark.bounds;
+        stage = stage
+            .child(
+                el().absolute(origin[0] + x * scale, origin[1] + y * scale)
+                    .size(((x2 - x) * scale).max(1.0), ((y2 - y) * scale).max(1.0))
+                    .border(1.5, p.accent),
+            )
+            .child(
+                el().absolute(origin[0] + x2 * scale - 4.0, origin[1] + y2 * scale - 4.0)
+                    .size(8.0, 8.0)
+                    .fill(Color::WHITE)
+                    .border(1.5, p.accent),
+            );
+    }
+    stage
+}
+
+pub(super) fn view(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
+    let e = &s.editor.image;
+    let frozen = s.editor.frozen();
+    let ready = !frozen && e.pending.is_none();
+    let mut toolbar = row()
+        .w_full()
+        .shrink_by(0.0)
+        .h(59.0)
+        .center_y()
+        .gap(6.0)
+        .px(24.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border);
+    if !frozen {
+        toolbar = toolbar
+            .child(button(
+                "↶ 撤销",
+                ButtonStyle::Quiet,
+                ready && e.index > 0,
+                p,
+                |s| s.editor.image.travel(false),
+            ))
+            .child(button(
+                "↷ 重做",
+                ButtonStyle::Quiet,
+                ready && e.index + 1 < e.history.len(),
+                p,
+                |s| s.editor.image.travel(true),
+            ))
+            .child(el().size(1.0, 24.0).fill(p.border))
+            .child(button("↱ 旋转", ButtonStyle::Quiet, ready, p, |s| {
+                s.editor.image.transform(Transform::Rotate)
+            }))
+            .child(
+                button("↔", ButtonStyle::Quiet, ready, p, |s| {
+                    s.editor.image.transform(Transform::FlipH)
+                })
+                .label("水平翻转"),
+            )
+            .child(
+                button("↕", ButtonStyle::Quiet, ready, p, |s| {
+                    s.editor.image.transform(Transform::FlipV)
+                })
+                .label("垂直翻转"),
+            )
+            .child(button("重置", ButtonStyle::Quiet, ready, p, |s| {
+                s.editor.image.reset_confirm = true
+            }));
+    }
+    toolbar = toolbar.child(el().grow(1.0)).child(
+        button("◉ 按住查看原图", ButtonStyle::Quiet, true, p, |_| {})
+            .on_pressing_change(|s: &mut State, pressed, _| s.editor.image.peek = pressed),
+    );
+    let root = col()
+        .key("image-editor")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(toolbar);
+    let narrow = cx.window_width() < 900.0;
+    let (tool_width, properties_width) = if narrow { (62.0, 175.0) } else { (74.0, 206.0) };
+    let viewport = cx.layout("image-viewport");
+    let size = viewport.map_or(
+        [
+            if frozen {
+                cx.window_width()
+            } else {
+                (cx.window_width() - tool_width - properties_width).max(210.0)
+            },
+            (cx.window_height() - 200.0).max(170.0),
+        ],
+        |[_, _, w, h]| [w.max(1.0), h.max(1.0)],
+    );
+    let mut workspace = row().w_full().grow(1.0).min_h(0.0);
+    if !frozen {
+        let mut tools = col().w_full().gap(4.0).padding(7.0);
+        for (tool, name, glyph) in TOOLS {
+            let select = e.tool == tool;
+            let text = name.split(" / ").next().unwrap_or(name);
+            let ink = if select { p.accent } else { p.secondary };
+            tools = tools.child(
+                col()
+                    .w_full()
+                    .h(44.0)
+                    .shrink_by(0.0)
+                    .center()
+                    .gap(2.0)
+                    .radius(8.0)
+                    .fill(if select {
+                        p.accent_soft
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover(p.hover)
+                    .disabled(!ready)
+                    .label(name)
+                    .focusable(ready)
+                    .child(icon(glyph, 23.0, ink))
+                    .child(label(text, 10.0, 500.0, ink))
+                    .on_press(move |s: &mut State| {
+                        s.editor.image.tool = tool;
+                        s.editor.image.crop = None;
+                        s.editor.image.selected = None;
+                        s.editor.image.color_picker_open = false;
+                        s.editor.image.eyedropper = false;
+                    }),
+            );
+        }
+        workspace = workspace.child(
+            col()
+                .w(tool_width)
+                .h_full()
+                .shrink_by(0.0)
+                .scroll(ScrollSpec::default())
+                .fill(p.surface)
+                .border_sides([0.0, 1.0, 0.0, 0.0], p.border)
+                .child(tools),
+        );
+    }
+    workspace = workspace.child(
+        el().key("image-viewport")
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .clip_soft(0.0)
+            .child(canvas(s, p, size)),
+    );
+    if !frozen {
+        workspace = workspace.child(properties(s, p, properties_width).w(properties_width));
+    }
+    let (_, zoom) = e.layout(size);
+    let (w, h) = e.current_dimensions();
+    let status = row()
+        .w_full()
+        .h(42.0)
+        .shrink_by(0.0)
+        .px(18.0)
+        .center_y()
+        .gap(6.0)
+        .fill(p.soft)
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
+        .child(
+            label(
+                format!(
+                    "{w} × {h} px · PNG{}",
+                    if e.peek { " · 正在查看原图" } else { "" }
+                ),
+                11.0,
+                400.0,
+                p.secondary,
+            )
+            .grow(1.0),
+        )
+        .child(
+            button("−", ButtonStyle::Quiet, true, p, move |s| {
+                s.editor.image.zoom(size, 0.8)
+            })
+            .label("缩小"),
+        )
+        .child(button(
+            format!("{:.0}%", zoom * 100.0),
+            ButtonStyle::Quiet,
+            true,
+            p,
+            |s| s.editor.image.zoom = Some(1.0),
+        ))
+        .child(
+            button("+", ButtonStyle::Quiet, true, p, move |s| {
+                s.editor.image.zoom(size, 1.25)
+            })
+            .label("放大"),
+        )
+        .child(button("适应窗口", ButtonStyle::Quiet, true, p, |s| {
+            s.editor.image.zoom = None;
+            s.editor.image.pan = [0.0, 0.0];
+        }));
+    let mut root = root.child(workspace);
+    if !e.error.is_empty() {
+        root = root.child(notice(error_text(&e.error), p.danger_soft, p.danger));
+    }
+    root = root.child(status);
+    if e.reset_confirm {
+        root = root.child(modal(
+            p,
+            "重置图片？",
+            "将恢复原图并清除当前草稿的裁剪和标注。",
+            row()
+                .w_full()
+                .gap(9.0)
+                .justify_end()
+                .child(button("取消", ButtonStyle::Secondary, true, p, |s| {
+                    s.editor.image.reset_confirm = false
+                }))
+                .child(button(
+                    "重置为原图",
+                    ButtonStyle::Danger,
+                    true,
+                    p,
+                    |s| s.editor.image.reset(),
+                )),
+        ));
+    }
+    root
+}
+
+fn properties(s: &State, p: Palette, properties_width: f32) -> El {
+    let e = &s.editor.image;
+    let ready = e.pending.is_none();
+    let mut panel = col()
+        .w_full()
+        .padding(12.0)
+        .gap(10.0)
+        .child(label(e.tool.title(), 14.0, 700.0, p.text).w_full().wrap());
+    match e.tool {
+        Tool::Select => {
+            panel = panel.child(
+                label("点击标注以移动、调整大小或删除。", 12.0, 400.0, p.secondary)
+                    .w_full()
+                    .wrap(),
+            )
+        }
+        Tool::Pan => {
+            panel = panel.child(
+                label("拖动画布查看细节，滚轮可缩放。", 12.0, 400.0, p.secondary)
+                    .w_full()
+                    .wrap(),
+            )
+        }
+        Tool::Crop => {
+            panel = panel
+                .child(label("裁剪比例", 12.0, 550.0, p.secondary))
+                .child(
+                    picker(
+                        p,
+                        "image-crop-ratio",
+                        &["自由比例", "1 : 1", "16 : 9", "4 : 3", "3 : 4"],
+                        e.ratio,
+                        ready,
+                        |s, index| {
+                            s.editor.image.ratio = index;
+                            s.editor.image.crop = None;
+                        },
+                    )
+                    .w_full()
+                    .label("裁剪比例"),
+                )
+                .child(
+                    label(
+                        if e.ratio == 0 {
+                            "拖动选择任意区域"
+                        } else {
+                            "按所选比例锁定裁剪区域"
+                        },
+                        11.0,
+                        400.0,
+                        p.secondary,
+                    )
+                    .w_full()
+                    .wrap(),
+                );
+            if let Some([x, y, x2, y2]) = e.crop {
+                panel = panel
+                    .child(label(
+                        format!("{:.0} × {:.0} px", x2 - x, y2 - y),
+                        12.0,
+                        650.0,
+                        p.text,
+                    ))
+                    .child(
+                        button("应用裁剪", ButtonStyle::Primary, true, p, |s| {
+                            s.editor.image.transform(Transform::Crop)
+                        })
+                        .w_full(),
+                    )
+                    .child(
+                        button("取消裁剪", ButtonStyle::Secondary, true, p, |s| {
+                            s.editor.image.crop = None
+                        })
+                        .w_full(),
+                    );
+            }
+        }
+        Tool::Mosaic => {
+            panel = panel
+                .child(range(
+                    "像素块大小",
+                    6,
+                    48,
+                    e.pixel_size.unwrap_or(16),
+                    p,
+                    |s, value| {
+                        s.editor.image.pixel_size = Some(value);
+                    },
+                ))
+                .child(
+                    label(
+                        "框选要模糊的区域。敏感信息建议使用实色遮挡。",
+                        11.0,
+                        400.0,
+                        p.secondary,
+                    )
+                    .w_full()
+                    .wrap(),
+                );
+        }
+        _ => {
+            let caption = if e.tool == Tool::Cover {
+                "遮挡颜色"
+            } else {
+                "颜色"
+            };
+            panel = panel.child(
+                col()
+                    .w_full()
+                    .gap(7.0)
+                    .child(label(caption, 12.0, 550.0, p.secondary))
+                    .child(
+                        el().w_full()
+                            .h(33.0)
+                            .padding(3.0)
+                            .radius(6.0)
+                            .fill(p.surface)
+                            .hover(p.hover)
+                            .border(1.0, p.strong_border)
+                            .label(caption)
+                            .focusable(ready)
+                            .expanded(e.color_picker_open)
+                            .disabled(!ready)
+                            .on_press(|s: &mut State| s.editor.image.toggle_color_picker())
+                            .child(el().w_full().h_full().radius(3.0).fill(e.hsv().to_color())),
+                    ),
+            );
+            if e.color_picker_open {
+                let mut kit = Kit::neutral(p.dark);
+                kit.c.text_base = p.text;
+                kit.c.bg_base = p.surface;
+                let suggestions = COLORS.into_iter().take(5).filter_map(Hsv::from_hex);
+                let width = properties_width - 37.0;
+                panel = panel.child(
+                    ColorPicker::new(e.hsv())
+                        .size(width, 95.0)
+                        .swatches(suggestions)
+                        .labels(color_label)
+                        .hex_field(&e.color_hex, |s: &mut State| &mut s.editor.image.color_hex)
+                        .on_change(|s: &mut State, hsv, _| s.editor.image.color = Some(hsv))
+                        .eyedropper(e.eyedropper, |s: &mut State, _| {
+                            s.editor.image.eyedropper = !s.editor.image.eyedropper
+                        })
+                        .build(&kit),
+                );
+            }
+            if e.tool == Tool::Cover {
+                panel = panel.child(notice(
+                    "100% 不透明，保存后与图片合并。",
+                    p.accent_soft,
+                    p.text,
+                ));
+            } else if e.tool == Tool::Text {
+                panel = panel
+                    .child(text_property(e, p))
+                    .child(stepper("字号", e.font_size.unwrap_or(28), p, |s, d| {
+                        s.editor.image.font_size = Some(
+                            (s.editor.image.font_size.unwrap_or(28) as i32 + d * 2).clamp(10, 200)
+                                as u32,
+                        )
+                    }))
+                    .child(
+                        col()
+                            .gap(5.0)
+                            .child(label("字体", 12.0, 550.0, p.secondary))
+                            .child(
+                                picker(
+                                    p,
+                                    "image-text-font",
+                                    &["无衬线", "衬线", "等宽"],
+                                    e.font,
+                                    ready,
+                                    |s, index| s.editor.image.font = index,
+                                )
+                                .w_full()
+                                .label("字体"),
+                            ),
+                    )
+                    .child(
+                        col()
+                            .gap(5.0)
+                            .child(label("背景", 12.0, 550.0, p.secondary))
+                            .child(
+                                picker(
+                                    p,
+                                    "image-text-background",
+                                    &["透明", "白色", "深色"],
+                                    e.text_background,
+                                    ready,
+                                    |s, index| s.editor.image.text_background = index,
+                                )
+                                .w_full()
+                                .label("背景"),
+                            ),
+                    )
+                    .child(
+                        label("点击画布添加文字。", 11.0, 400.0, p.secondary)
+                            .w_full()
+                            .wrap(),
+                    );
+            } else {
+                panel = panel.child(range(
+                    "线条粗细",
+                    1,
+                    24,
+                    e.stroke.unwrap_or(4),
+                    p,
+                    |s, value| {
+                        s.editor.image.stroke = Some(value);
+                    },
+                ));
+            }
+        }
+    }
+    if let Some(index) = e.selected {
+        panel = panel.child(
+            button(
+                "删除所选标注",
+                ButtonStyle::Secondary,
+                ready,
+                p,
+                |s| s.editor.image.delete_selected(),
+            )
+            .w_full(),
+        );
+        if let Some(mark) = e
+            .document()
+            .and_then(|doc| doc.marks.get(index))
+            .filter(|m| m.tool == Tool::Text)
+        {
+            let at = mark.points[0];
+            panel = panel.child(text_property(e, p)).child(
+                button("更新文字", ButtonStyle::Secondary, ready, p, move |s| {
+                    s.editor.image.request_text(&s.host, at, Some(index))
+                })
+                .w_full(),
+            );
+        }
+    }
+    panel = panel.child(
+        col()
+            .w_full()
+            .gap(6.0)
+            .padding(10.0)
+            .radius(8.0)
+            .fill(p.soft)
+            .child(label("原图会保留", 12.0, 650.0, p.text).w_full().wrap())
+            .child(
+                label(
+                    "保存为新的 PNG 条目。标注会合并到图片，透明背景会保留。",
+                    11.0,
+                    400.0,
+                    p.secondary,
+                )
+                .w_full()
+                .wrap(),
+            ),
+    );
+    col()
+        .w(184.0)
+        .h_full()
+        .shrink_by(0.0)
+        .scroll(ScrollSpec::default())
+        .fill(p.surface)
+        .border_sides([0.0, 0.0, 0.0, 1.0], p.border)
+        .child(panel)
+}
+
+fn color_label(label: ColorPickerLabel) -> Option<String> {
+    match label {
+        ColorPickerLabel::Square => Some("饱和度与亮度".into()),
+        ColorPickerLabel::SquareValue {
+            saturation,
+            brightness,
+        } => Some(format!("饱和度 {saturation}% · 亮度 {brightness}%")),
+        ColorPickerLabel::Hue => Some("色相".into()),
+        ColorPickerLabel::Hex => Some("十六进制色值".into()),
+        ColorPickerLabel::Eyedropper | ColorPickerLabel::EyedropperHelp => {
+            Some("在图片上取色".into())
+        }
+        ColorPickerLabel::Swatches => Some("建议颜色".into()),
+        _ => None,
+    }
+}
+
+fn range(
+    title: &str,
+    min: u32,
+    max: u32,
+    value: u32,
+    p: Palette,
+    change: fn(&mut State, u32),
+) -> El {
+    let fraction = (value - min) as f32 / (max - min) as f32;
+    let update = move |s: &mut State, drag: &mut Drag, _: &mut rune::Tx| {
+        if !drag.cancelled() && drag.w > 12.0 {
+            let fraction = ((drag.x - 6.0) / (drag.w - 12.0)).clamp(0.0, 1.0);
+            change(s, min + ((max - min) as f32 * fraction).round() as u32);
+        }
+    };
+    col()
+        .w_full()
+        .gap(5.0)
+        .child(label(
+            format!("{title}  {value}px"),
+            12.0,
+            550.0,
+            p.secondary,
+        ))
+        .child(
+            el().w_full()
+                .h(22.0)
+                .px(6.0)
+                .center_y()
+                .label(title)
+                .focusable(true)
+                .on_drag(update)
+                .on_key(move |s: &mut State, key, _| {
+                    let next = match key.key {
+                        Key::Left | Key::Down => value.saturating_sub(1).max(min),
+                        Key::Right | Key::Up => (value + 1).min(max),
+                        _ => return false,
+                    };
+                    change(s, next);
+                    true
+                })
+                .child(
+                    el().w_full()
+                        .h(4.0)
+                        .radius(2.0)
+                        .fill(p.strong_border)
+                        .child(el().w_frac(fraction).h_full().radius(2.0).fill(p.accent))
+                        .child(
+                            el().absolute_frac(fraction, -1.1)
+                                .ml(-6.0)
+                                .size(12.0, 12.0)
+                                .radius(6.0)
+                                .fill(p.accent),
+                        ),
+                ),
+        )
+}
+
+fn stepper(title: &str, value: u32, p: Palette, change: fn(&mut State, i32)) -> El {
+    col()
+        .w_full()
+        .gap(4.0)
+        .child(label(title, 12.0, 550.0, p.secondary))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(4.0)
+                .child(button("−", ButtonStyle::Secondary, true, p, move |s| {
+                    change(s, -1)
+                }))
+                .child(
+                    label(format!("{value}px"), 12.0, 650.0, p.text)
+                        .grow(1.0)
+                        .align(Align::Center),
+                )
+                .child(button("+", ButtonStyle::Secondary, true, p, move |s| {
+                    change(s, 1)
+                })),
+        )
+}
+
+fn text_property(e: &ImageEditor, p: Palette) -> El {
+    col()
+        .w_full()
+        .gap(5.0)
+        .child(label("文字内容", 12.0, 550.0, p.secondary))
+        .child(
+            text_input(&e.text, TextStyle::new(12.0, 400.0))
+                .w_full()
+                .return_inserts_newline(true)
+                .h(68.0)
+                .wrap()
+                .padding(6.0)
+                .color(p.text)
+                .fill(p.soft)
+                .radius(6.0)
+                .border(1.0, p.strong_border)
+                .on_edit(|s: &mut State| &mut s.editor.image.text),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locked_crop_maintains_aspect_ratio_at_image_border() {
+        let mut crop = Mark::new(Tool::Crop, [20.0, 20.0], [0, 0, 0, 255], 1.0, 1);
+        crop.crop_to([100.0, 60.0], 100.0, 60.0, Some(1.0));
+        assert_eq!(crop.bounds, [20.0, 20.0, 60.0, 60.0]);
+        crop.crop_to([0.0, 0.0], 100.0, 60.0, Some(4.0 / 3.0));
+        assert!(crop.bounds[0] >= 0.0 && crop.bounds[1] >= 0.0);
+        let w = crop.bounds[2] - crop.bounds[0];
+        let h = crop.bounds[3] - crop.bounds[1];
+        assert!((w / h - 4.0 / 3.0).abs() < 0.00001);
+    }
+
+    #[test]
+    fn cover_renders_opaque_and_preserves_pixels_outside_region() {
+        let mut image = RgbaImage::from_pixel(3, 3, Rgba([20, 40, 80, 96]));
+        let mut cover = Mark::new(Tool::Cover, [1.0, 1.0], [200, 90, 13, 1], 1.0, 16);
+        cover.to([3.0, 3.0]);
+        draw_mark(&mut image, &cover);
+        assert_eq!(image.get_pixel(2, 2).0, [200, 90, 13, 255]);
+        assert_eq!(image.get_pixel(0, 0).0, [20, 40, 80, 96]);
+    }
+}

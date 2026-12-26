@@ -1,0 +1,424 @@
+//! One Rune UI process shares the existing host services. Both AppKit event
+//! loops must run on their process main thread. Pipes are inherited directly
+//! by our child; there is no network listener, shell or URL command surface.
+use arcrelay_rune_ui::protocol::{self, Message, Request};
+use serde::{de::DeserializeOwned, Serialize};
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    io,
+    process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        mpsc, Arc, Mutex,
+    },
+    thread,
+};
+use tauri::{AppHandle, Listener, Manager};
+
+pub const UI_ARGUMENT: &str = "--arcrelay-rune-ui";
+static UI_PID: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub fn is_ui_process(pid: u32) -> bool {
+    pid != 0 && UI_PID.load(Ordering::Acquire) == pid
+}
+
+#[derive(Default)]
+struct Status {
+    visible: bool,
+    focused: bool,
+    presentation: u64,
+}
+
+#[derive(Default)]
+struct Bridge {
+    windows: Mutex<HashMap<String, Status>>,
+    sink: Mutex<Option<mpsc::Sender<Message>>>,
+}
+
+impl Bridge {
+    fn send(&self, msg: Message) -> io::Result<()> {
+        let sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
+        sink.as_ref()
+            .and_then(|tx| tx.send(msg).ok())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "Rune UI is unavailable"))
+    }
+}
+
+#[derive(Clone)]
+pub struct NativeWindow {
+    app: AppHandle,
+    label: String,
+}
+
+impl NativeWindow {
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+    pub fn app_handle(&self) -> &AppHandle {
+        &self.app
+    }
+    pub fn is_visible(&self) -> io::Result<bool> {
+        Ok(visible(&self.app, &self.label))
+    }
+    pub fn is_focused(&self) -> io::Result<bool> {
+        Ok(self
+            .app
+            .state::<Bridge>()
+            .windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.label)
+            .is_some_and(|s| s.focused))
+    }
+    pub fn set_focus(&self) -> tauri::Result<()> {
+        show(&self.app, self.label(), serde_json::json!({"resume":true}))
+    }
+    pub fn destroy(&self) -> tauri::Result<()> {
+        let bridge = self.app.state::<Bridge>();
+        bridge
+            .windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.label);
+        bridge.send(Message::Destroy {
+            window: self.label.clone(),
+        })?;
+        Ok(())
+    }
+    pub fn emit(&self, name: &str, payload: impl Serialize) -> io::Result<()> {
+        // A hidden window reloads its snapshot on the next presentation. Avoid
+        // serializing background device updates and sensitive clipboard data.
+        if !visible(&self.app, &self.label)
+            && !matches!(name, "clipboard-drag-ended" | "native-drag")
+        {
+            return Ok(());
+        }
+        self.app.state::<Bridge>().send(Message::Event {
+            window: Some(self.label.clone()),
+            name: name.into(),
+            payload: serde_json::to_value(payload)?,
+        })
+    }
+}
+
+pub fn window(app: &AppHandle, label: &str) -> Option<NativeWindow> {
+    app.try_state::<Bridge>()?
+        .windows
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(label)
+        .then(|| NativeWindow {
+            app: app.clone(),
+            label: label.into(),
+        })
+}
+
+pub fn visible(app: &AppHandle, label: &str) -> bool {
+    app.try_state::<Bridge>().is_some_and(|b| {
+        b.windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(label)
+            .is_some_and(|s| s.visible)
+    })
+}
+
+pub fn visible_labels(app: &AppHandle) -> Vec<String> {
+    app.state::<Bridge>()
+        .windows
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(_, s)| s.visible)
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
+pub fn show(app: &AppHandle, label: &str, payload: Value) -> tauri::Result<()> {
+    let bridge = app.state::<Bridge>();
+    let mut windows = bridge.windows.lock().unwrap_or_else(|e| e.into_inner());
+    bridge.send(Message::Show {
+        window: label.into(),
+        payload,
+    })?;
+    let status = windows.entry(label.into()).or_default();
+    status.visible = true;
+    status.presentation = status.presentation.wrapping_add(1);
+    Ok(())
+}
+
+pub fn hide(app: &AppHandle, label: &str) -> tauri::Result<()> {
+    let bridge = app.state::<Bridge>();
+    let mut windows = bridge.windows.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(status) = windows.get_mut(label) {
+        bridge.send(Message::Hide {
+            window: label.into(),
+        })?;
+        status.visible = false;
+        status.focused = false;
+    }
+    Ok(())
+}
+
+fn argument<T: DeserializeOwned>(args: &mut Value, key: &str) -> Result<T, String> {
+    let value = args.get_mut(key).map(Value::take).unwrap_or_default();
+    serde_json::from_value(value).map_err(|_| format!("invalid or missing argument: {key}"))
+}
+
+async fn dispatch(window: NativeWindow, command: &str, mut args: Value) -> Result<Value, String> {
+    let app = window.app_handle();
+    #[cfg(target_os = "windows")]
+    if command == "native_clipboard_hwnd" && window.label() == "clipboard" {
+        crate::windowing::clipboard_windows::register_handle(argument(&mut args, "hwnd")?)?;
+        return Ok(Value::Null);
+    }
+    if command == "native_clipboard_size" && window.label() == "clipboard" {
+        crate::windowing::save_clipboard_size(
+            argument(&mut args, "width")?,
+            argument(&mut args, "height")?,
+        )?;
+        return Ok(Value::Null);
+    }
+    #[cfg(target_os = "macos")]
+    if command == "native_tray_hover" && window.label() == "tray-transfer" {
+        crate::windowing::tray_transfer::panel_hover(app, argument(&mut args, "hovering")?);
+        return Ok(Value::Null);
+    }
+    if command == "native_stop_continuous_paste" && window.label() == "continuous-paste-hud" {
+        crate::commands::clipboard_stop_continuous_paste(app.clone()).await;
+        return Ok(Value::Null);
+    }
+    #[cfg(target_os = "macos")]
+    if command == "native_tray_drop" && window.label() == "tray-transfer" {
+        crate::windowing::tray_transfer::receive(app, argument(&mut args, "paths")?);
+        return Ok(Value::Null);
+    }
+    if command == "native_drag_completed" && window.label() == "clipboard" {
+        app.state::<Arc<crate::clipboard_drag::ClipboardDragService>>()
+            .native_complete(
+                app,
+                &argument::<String>(&mut args, "token")?,
+                argument(&mut args, "dropped")?,
+            );
+        return Ok(Value::Null);
+    }
+    include!(concat!(env!("OUT_DIR"), "/native_dispatch.rs"))
+}
+
+fn request(app: &AppHandle, req: Request) -> tauri::Result<()> {
+    match req {
+        Request::Call {
+            window: label,
+            tag,
+            command,
+            args,
+        } => {
+            let Some(source) = window(app, &label) else {
+                return Ok(());
+            };
+            let handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let result = Box::pin(dispatch(source, &command, args)).await;
+                let _ = handle.state::<Bridge>().send(Message::Reply {
+                    window: label,
+                    tag,
+                    result,
+                });
+            });
+        }
+        Request::Hide { window: label } => match label.as_str() {
+            "clipboard" => crate::windowing::hide_clipboard_window(app)?,
+            "tray-transfer" => crate::windowing::tray_transfer::hide(app)?,
+            "main" => {
+                hide(app, "main")?;
+                app.state::<Arc<crate::gesture_debug::GestureDebugState>>()
+                    .stop();
+                app.state::<crate::backend::DesktopState>()
+                    .print_activity
+                    .stop("main");
+                crate::windowing::main_window_destroyed(app);
+            }
+            _ => hide(app, &label)?,
+        },
+        Request::Focus {
+            window: label,
+            focused,
+        } => {
+            let bridge = app.state::<Bridge>();
+            let (visible, presentation) = {
+                let mut windows = bridge.windows.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(w) = windows.get_mut(&label) else {
+                    return Ok(());
+                };
+                w.focused = focused && w.visible;
+                (w.visible, w.presentation)
+            };
+            if label == "main" {
+                crate::windowing::set_main_window_active(focused && visible);
+                if focused {
+                    let state = app.state::<crate::backend::DesktopState>();
+                    state.request_input_permission_refresh();
+                    state.privacy.request_refresh();
+                }
+            } else if label == "clipboard" && !focused && visible && !cfg!(target_os = "windows") {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    // Native menus temporarily take focus. In particular, on Linux
+                    // the focus-out can precede the picker menu-open notification.
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        if cfg!(target_os = "linux") { 120 } else { 30 },
+                    ))
+                    .await;
+                    let same_panel = app
+                        .state::<Bridge>()
+                        .windows
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get("clipboard")
+                        .is_some_and(|s| s.visible && !s.focused && s.presentation == presentation);
+                    if same_panel
+                        && !crate::windowing::clipboard_window_pinned()
+                        && !crate::windowing::clipboard_context_menu_open()
+                    {
+                        let _ = crate::windowing::hide_clipboard_window(&app);
+                    }
+                });
+            }
+        }
+        Request::Quit => app.exit(0),
+    }
+    Ok(())
+}
+
+pub fn start(app: &AppHandle) -> io::Result<()> {
+    let mut child = Command::new(std::env::current_exe()?)
+        .arg(UI_ARGUMENT)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    UI_PID.store(child.id(), Ordering::Release);
+    let mut input = child.stdout.take().expect("piped stdout");
+    let mut output = child.stdin.take().expect("piped stdin");
+    let (send, receive) = mpsc::channel();
+    app.manage(Bridge {
+        sink: Mutex::new(Some(send)),
+        ..Bridge::default()
+    });
+    thread::Builder::new()
+        .name("arcrelay-ui-write".into())
+        .spawn(move || {
+            for msg in receive {
+                if let Err(error) = protocol::write(&mut output, &msg) {
+                    if error.kind() == io::ErrorKind::InvalidData {
+                        // No bytes have been written for an oversized response.
+                        if let Message::Reply { window, tag, .. } = msg {
+                            let fallback = Message::Reply {
+                                window,
+                                tag,
+                                result: Err(
+                                    "Native response exceeds the window message limit".into()
+                                ),
+                            };
+                            if protocol::write(&mut output, &fallback).is_ok() {
+                                continue;
+                            }
+                        } else {
+                            tracing::warn!("Dropped oversized native event");
+                            continue;
+                        }
+                    }
+                    tracing::error!(%error, "Rune write failed");
+                    break;
+                }
+            }
+        })?;
+    let handle = app.clone();
+    thread::Builder::new()
+        .name("arcrelay-ui-read".into())
+        .spawn(move || {
+            while let Ok(req) = protocol::read(&mut input) {
+                if let Err(error) = request(&handle, req) {
+                    tracing::warn!(%error, "native window request failed");
+                }
+            }
+            // A malformed or interrupted response must not strand the child with
+            // an open request pipe while this thread waits for it to exit.
+            let bridge = handle.state::<Bridge>();
+            let disconnected = bridge
+                .sink
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .is_some();
+            if disconnected && child.try_wait().ok().flatten().is_none() {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+            UI_PID.store(0, Ordering::Release);
+            if disconnected {
+                tracing::error!("Rune UI disconnected");
+                handle.exit(1);
+            }
+        })?;
+    for name in [
+        "app-settings-changed",
+        "sound-mute-changed",
+        "transfer-state",
+        "transfer-progress",
+        "runtime-modules",
+        "arc-input-state",
+        "gaze-state",
+        "gaze-preview",
+        "gaze-calibration-flow",
+        "gaze-calibration-cancel",
+        "automation-activity",
+        "automation-configuration",
+        "privacy-state",
+        "app-update-checked",
+        "app-update-progress",
+        "web-gateway-status",
+        "clipboard-continuous-paste-error",
+        "remote-file-transfer",
+        "remote-file-edit-status",
+    ] {
+        let handle = app.clone();
+        app.listen(name, move |event| {
+            if !visible_labels(&handle).is_empty() {
+                if let Ok(payload) = serde_json::from_str(event.payload()) {
+                    let _ = handle.state::<Bridge>().send(Message::Event {
+                        window: None,
+                        name: name.into(),
+                        payload,
+                    });
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
+pub fn shutdown(app: &AppHandle) {
+    if let Some(bridge) = app.try_state::<Bridge>() {
+        if let Some(tx) = bridge.sink.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = tx.send(Message::Quit);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn construction_and_argument_dispatch_need_no_runtime() {
+        let b = Bridge::default();
+        assert!(b.send(Message::Quit).is_err());
+        let mut args = serde_json::json!({"plainCopy":true,"text":"sensitive"});
+        assert!(argument::<bool>(&mut args, "plainCopy").unwrap());
+        assert_eq!(argument::<Option<u64>>(&mut args, "id").unwrap(), None);
+        assert!(!argument::<u64>(&mut args, "text")
+            .unwrap_err()
+            .contains("sensitive"));
+    }
+}
