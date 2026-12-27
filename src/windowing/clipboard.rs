@@ -50,11 +50,12 @@ fn show_clipboard_window_on_main(app: &AppHandle) -> tauri::Result<()> {
         height: CLIPBOARD_WINDOW_HEIGHT,
     });
     let frame = clipboard_frame(app, &size);
+    let preview_size = load_preview_size();
     crate::native_ui::show(
         app,
         CLIPBOARD_WINDOW_LABEL,
         serde_json::json!({
-            "frame":frame, "pinned":clipboard_window_pinned()
+            "frame":frame, "pinned":clipboard_window_pinned(), "previewSize":preview_size
         }),
     )
 }
@@ -164,6 +165,23 @@ fn clipboard_window_size_path() -> std::path::PathBuf {
         .join("clipboard-window.json")
 }
 
+fn preview_size_path() -> std::path::PathBuf {
+    clipboard_window_size_path().with_file_name("clipboard-preview.json")
+}
+
+fn load_preview_size() -> Option<[f64; 2]> {
+    let bytes = std::fs::read(preview_size_path()).ok()?;
+    let size: ClipboardWindowSize = serde_json::from_slice(&bytes).ok()?;
+    Some([size.width, size.height])
+}
+
+pub fn save_preview_size(width: f64, height: f64) -> Result<(), String> {
+    if !width.is_finite() || !height.is_finite() || width <= 0. || height <= 0. {
+        return Err("Invalid preview size".into());
+    }
+    save_size(preview_size_path(), width, height)
+}
+
 fn load_clipboard_window_size() -> Option<ClipboardWindowSize> {
     let bytes = std::fs::read(clipboard_window_size_path()).ok()?;
     let size: ClipboardWindowSize = serde_json::from_slice(&bytes).ok()?;
@@ -182,7 +200,10 @@ pub fn save_clipboard_size(width: f64, height: f64) -> Result<(), String> {
     {
         return Err("invalid clipboard size".into());
     }
-    let path = clipboard_window_size_path();
+    save_size(clipboard_window_size_path(), width, height)
+}
+
+fn save_size(path: std::path::PathBuf, width: f64, height: f64) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }

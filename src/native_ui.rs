@@ -203,6 +203,13 @@ async fn dispatch(window: NativeWindow, command: &str, mut args: Value) -> Resul
         crate::windowing::clipboard_windows::register_handle(argument(&mut args, "hwnd")?)?;
         return Ok(Value::Null);
     }
+    if command == "native_clipboard_preview_size" && window.label() == "clipboard" {
+        crate::windowing::save_preview_size(
+            argument(&mut args, "width")?,
+            argument(&mut args, "height")?,
+        )?;
+        return Ok(Value::Null);
+    }
     if command == "native_clipboard_size" && window.label() == "clipboard" {
         crate::windowing::save_clipboard_size(
             argument(&mut args, "width")?,

@@ -229,8 +229,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let p = Palette::new(dark);
     cx.focus_ring(2.0, 2.0, p.accent.alpha(0.38));
     cx.press_cursor(rune::Cursor::Pointer);
-    let overlay =
-        s.preview.is_some() || s.labeling.is_some() || s.editing_html.is_some() || s.pending_delete;
+    let overlay = (s.preview.is_some() && s.in_panel())
+        || s.labeling.is_some()
+        || s.editing_html.is_some()
+        || s.pending_delete;
     let theatre = s.collection.capture.is_some()
         || s.collection.draft.is_some()
         || s.collection.templates.is_some()
@@ -290,7 +292,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             if s.menu.is_some() {
                 return s.key(ev, tx);
             }
-            if s.preview.is_some() && ev.key == Key::Text(" ".into()) && ev.mods.is_empty() {
+            let space = ev.key == Key::Text(" ".into());
+            let empty_search = s.search.is_empty() && tx.focused() == Some(SEARCH_KEY);
+            if ev.mods.is_empty()
+                && ((space && empty_search)
+                    || (s.preview.is_some()
+                        && (space || matches!(ev.key, Key::Up | Key::Down | Key::Escape))))
+            {
                 return s.key(ev, tx);
             }
             false
@@ -362,7 +370,16 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
     }
     if let Some(preview) = &s.preview {
-        root = root.child(preview_dialog(s, p, preview));
+        if s.in_panel() {
+            root = root.child(preview_dialog(s, p, preview, None));
+        } else {
+            root = root.child(
+                el().key(format!("preview-anchor-{}", preview.item.id))
+                    .absolute(0., 0.)
+                    .size(0., 0.)
+                    .on_mount(State::show_side),
+            );
+        }
     }
     if s.labeling.is_some() {
         root = root.child(label_dialog(s, p));
@@ -756,6 +773,10 @@ fn history(s: &State, p: Palette, env: rune::Env) -> El {
     let mut contents = col().w_full().px(10.0).pt(8.0).pb(12.0).gap(8.0);
     let mut view = col()
         .key(LIST_KEY)
+        .on_layout_tx(|s: &mut State, [_, y, _, _], _| {
+            s.side.list_y = y;
+            s.follow_side();
+        })
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -2165,19 +2186,95 @@ fn context_menu(s: &State, p: Palette) -> El {
         .child(panel)
 }
 
-fn preview_dialog(s: &State, p: Palette, preview: &super::Preview) -> El {
+pub(super) fn side_window(s: &State, cx: &mut Cx<State>) -> El {
+    let (Some(preview), Some(place)) = (&s.preview, s.side.placement) else {
+        return el();
+    };
+    let (width, height) = cx.window_size();
+    let p = Palette::new(s.dark());
+    let tip = super::side::TIP;
+    let x = if place.left { 0. } else { tip };
+    let edge = if place.left { width - tip } else { tip };
+    let body = (width - tip).max(1.);
+    let content = preview_dialog(s, p, preview, Some([body, height]))
+        .absolute(x, 0.)
+        .size(body, height)
+        .radius(14.)
+        .clip_rounded(14.)
+        .fill(p.raised)
+        .border(1., p.strong_border)
+        .border_layout();
+    let arrow = el()
+        .absolute(edge - 8., place.arrow - 8.)
+        .size(16., 16.)
+        .rotate(std::f32::consts::FRAC_PI_4)
+        .fill(p.raised)
+        .border_sides(
+            if place.left {
+                [1., 1., 0., 0.]
+            } else {
+                [0., 0., 1., 1.]
+            },
+            p.strong_border,
+        );
+    let corner = if place.left {
+        rune::Cursor::ResizeNesw
+    } else {
+        rune::Cursor::ResizeNwse
+    };
+    let mut grip = el()
+        .absolute(if place.left { 0. } else { width - 19. }, height - 19.)
+        .size(19., 19.)
+        .cursor(corner)
+        .label(s.tr("调整预览大小", "Resize Preview"))
+        .on_drag(|s: &mut State, drag, _| s.resize_side_drag(drag));
+    for i in 0..3 {
+        let offset = 4. * i as f32;
+        grip = grip.child(
+            el().absolute(
+                if place.left {
+                    5. + offset
+                } else {
+                    11. - offset
+                },
+                5. + offset,
+            )
+            .size(2.5, 2.5)
+            .radius(1.25)
+            .fill(p.muted.alpha(0.72)),
+        );
+    }
+    col()
+        .key("clipboard-preview-window")
+        .w_full()
+        .h_full()
+        .on_layout_tx(|s: &mut State, [_, _, w, h], _| s.side_resized(w, h))
+        .on_key_preview(|s: &mut State, ev, tx| {
+            ev.mods.is_empty()
+                && (matches!(ev.key, Key::Up | Key::Down | Key::Escape)
+                    || ev.key == Key::Text(" ".into()))
+                && s.key(ev, tx)
+        })
+        .child(content)
+        .child(arrow)
+        .child(grip)
+}
+
+fn preview_dialog(s: &State, p: Palette, preview: &super::Preview, side: Option<[f32; 2]>) -> El {
     let item = &preview.item;
     let id = item.id;
     let dimensions = s.list_width().max(340.0);
     let image_ready = item.kind == Kind::Image && preview.image.is_some();
-    let width = if image_ready {
+    let width = if let Some([width, _]) = side {
+        width
+    } else if image_ready {
         (dimensions - 20.0).min(960.0)
     } else {
         (dimensions - 28.0).min(760.0)
     };
     let mut content = col()
         .w(width)
-        .max_h((s.list_height() + 139.0).max(440.0))
+        .max_h(side.map_or((s.list_height() + 139.0).max(440.0), |size| size[1]))
         .label(s.tr("剪贴板预览", "Clipboard Preview"));
     if !image_ready {
         let time = time_label(s, item_timestamp(s, item), true);
@@ -2187,38 +2284,42 @@ fn preview_dialog(s: &State, p: Palette, preview: &super::Preview) -> El {
                 .as_deref()
                 .unwrap_or_else(|| s.tr("此电脑", "This Computer"))
         );
+        let caption = if side.is_some() {
+            label(description, 13., 550., p.secondary).max_lines(1)
+        } else {
+            col()
+                .gap(4.)
+                .child(label(
+                    s.tr("剪贴板预览", "Clipboard Preview"),
+                    17.,
+                    650.,
+                    p.text,
+                ))
+                .child(label(description, 12., 400., p.secondary))
+        };
         let mut toolbar = row()
             .w_full()
-            .h(68.0)
-            .px(20.0)
+            .h(if side.is_some() { 48. } else { 68. })
+            .px(16.)
             .center_y()
-            .gap(5.0)
-            .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(4.0)
-                    .child(label(
-                        s.tr("剪贴板预览", "Clipboard Preview"),
-                        17.0,
-                        650.0,
-                        p.text,
-                    ))
-                    .child(label(description, 12.0, 400.0, p.secondary)),
-            );
+            .gap(5.)
+            .border_sides([0., 0., 1., 0.], p.border)
+            .child(caption.grow(1.).min_w(0.));
         if item.kind != Kind::Files {
-            toolbar = toolbar.child(button(
-                p,
-                if item.kind == Kind::Html {
-                    s.tr("编辑纯文本副本", "Edit Plain Text Copy")
-                } else {
-                    s.tr("编辑", "Edit")
-                },
-                true,
-                item.available && !preview.loading,
-                move |s| s.edit(id, false),
-            ));
+            toolbar = toolbar.child(
+                button(
+                    p,
+                    if item.kind == Kind::Html {
+                        s.tr("编辑纯文本副本", "Edit Plain Text Copy")
+                    } else {
+                        s.tr("编辑", "Edit")
+                    },
+                    side.is_none(),
+                    item.available && !preview.loading,
+                    move |s| s.edit(id, false),
+                )
+                .h(if side.is_some() { 30. } else { 36. }),
+            );
         }
         content = content.child(toolbar.child(icon_button(
             p,
@@ -2238,6 +2339,7 @@ fn preview_dialog(s: &State, p: Palette, preview: &super::Preview) -> El {
         let mut status = col()
             .w_full()
             .h(160.0)
+            .grow(if side.is_some() { 1. } else { 0. })
             .center()
             .gap(8.0)
             .fill(p.sunken)
@@ -2259,19 +2361,24 @@ fn preview_dialog(s: &State, p: Palette, preview: &super::Preview) -> El {
     } else if item.sensitive {
         content = content.child(row_content(s, p, item, 160.0).w_full());
     } else if image_ready {
-        content = content.child(image_detail(s, p, preview, width));
+        content = content.child(image_detail(s, p, preview, width, side));
     } else if item.kind == Kind::Files {
         content = content.child(
             col()
                 .w_full()
-                .max_h((s.list_height() - 16.0).max(205.0))
+                .grow(if side.is_some() { 1. } else { 0. })
+                .max_h(side.map_or((s.list_height() - 16.0).max(205.0), |size| size[1] - 136.))
                 .min_h(68.0)
                 .scroll(ScrollSpec::default())
                 .child(files(s, p, item, &preview.files, true)),
         );
     } else if preview.text.is_some() {
-        content = content.child(text_detail(s, p, preview));
-        return dialog(p, content, State::close_preview);
+        content = content.child(text_detail(s, p, preview, side));
+        return if side.is_some() {
+            content
+        } else {
+            dialog(p, content, State::close_preview)
+        };
     }
     if !s.paste_error.is_empty() {
         content = content.child(
@@ -2319,10 +2426,14 @@ fn preview_dialog(s: &State, p: Palette, preview: &super::Preview) -> El {
                 )),
         );
     }
-    dialog(p, content, State::close_preview)
+    if side.is_some() {
+        content
+    } else {
+        dialog(p, content, State::close_preview)
+    }
 }
 
-fn text_detail(s: &State, p: Palette, preview: &super::Preview) -> El {
+fn text_detail(s: &State, p: Palette, preview: &super::Preview, side: Option<[f32; 2]>) -> El {
     let Some(model) = &preview.text else {
         return el();
     };
@@ -2332,7 +2443,10 @@ fn text_detail(s: &State, p: Palette, preview: &super::Preview) -> El {
     let limited = model.render_limited;
     let source_mode = preview.source_mode || limited;
     let selected = !preview.selection.is_empty();
-    let mut view = col().w_full().min_h(0.0);
+    let mut view = col()
+        .w_full()
+        .min_h(0.0)
+        .grow(if side.is_some() { 1. } else { 0. });
     let format = |format: &str| match format {
         "html" => "HTML",
         "markdown" => "Markdown",
@@ -2391,10 +2505,12 @@ fn text_detail(s: &State, p: Palette, preview: &super::Preview) -> El {
     }
     let scroller = col()
         .w_full()
-        .min_h(165.0)
-        .max_h((s.list_height() - 60.0).max(210.0))
+        .key(format!("preview-body-{serial}"))
+        .min_h(if side.is_some() { 0. } else { 165. })
+        .grow(if side.is_some() { 1. } else { 0. })
+        .max_h(side.map_or((s.list_height() - 60.0).max(210.0), |size| size[1]))
         .padding(14.0)
-        .fill(p.sunken)
+        .fill(if side.is_some() { p.raised } else { p.sunken })
         .scroll(ScrollSpec::default());
     let body = if !source_mode && let Some(image) = &s.preview_pixels {
         let key = s.html_preview_tag(serial);
@@ -2690,12 +2806,20 @@ fn drag_handle(element: El, id: u64, mode: &'static str, uses_selection: bool) -
         .on_drag_end(|s: &mut State, outcome, _| s.native_drag_finished(outcome))
 }
 
-fn image_detail(s: &State, p: Palette, preview: &super::Preview, width: f32) -> El {
+fn image_detail(
+    s: &State,
+    p: Palette,
+    preview: &super::Preview,
+    width: f32,
+    side: Option<[f32; 2]>,
+) -> El {
     let Some(image) = &preview.image else {
         return el();
     };
     let id = preview.item.id;
-    let canvas_h = (s.list_height() * 0.78).clamp(215.0, 560.0);
+    let canvas_h = side.map_or((s.list_height() * 0.78).clamp(215.0, 560.0), |size| {
+        size[1] - 45.
+    });
     let quarter_turn = preview.rotation.rem_euclid(2) != 0;
     let (fit_w, fit_h) = if quarter_turn {
         (image.height, image.width)
@@ -2960,6 +3084,16 @@ fn image_detail(s: &State, p: Palette, preview: &super::Preview, width: f32) -> 
         "auto",
         false,
     ));
+    if side.is_some() {
+        toolbar = toolbar.child(icon_button(
+            p,
+            "close",
+            s.tr("关闭", "Close"),
+            28.,
+            17.,
+            State::close_preview,
+        ));
+    }
     let mut view = col().w_full().child(toolbar).child(canvas);
     if !preview.error.is_empty() {
         view = view.child(

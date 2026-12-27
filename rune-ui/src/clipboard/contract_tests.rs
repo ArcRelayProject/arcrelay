@@ -264,3 +264,50 @@ fn continuous_paste_passes_selection_order_and_exact_record_previews() {
     state.reply(tag, Ok(Value::Null));
     assert!(state.multi.is_empty());
 }
+
+#[test]
+fn empty_search_space_previews_and_navigation_ignores_late_results() {
+    let (mut s, requests) = picker();
+    s.items = (1..=3).map(|id| decode_reply(item(id)).unwrap()).collect();
+    s.selected = Some(1);
+    s.keyboard_search = true;
+    let press = |s: &mut State, key: &str| {
+        s.handle_shortcut(
+            Shortcut {
+                key: key.into(),
+                ..Default::default()
+            },
+            None,
+            false,
+        )
+    };
+    s.search = "two".into();
+    assert!(!press(&mut s, " "));
+    s.search.clear();
+    assert!(press(&mut s, " "));
+    let (old, _) = call(&requests, "clipboard_text_preview");
+    assert!(press(&mut s, "ArrowDown"));
+    let (new, args) = call(&requests, "clipboard_text_preview");
+    assert_eq!(args["id"], 2);
+    s.reply(old, Ok(json!({"source":"old","format":"text"})));
+    assert!(s.preview.as_ref().unwrap().loading);
+    s.reply(
+        new,
+        Ok(json!({"source":"new","format":"text","renderLimited":true})),
+    );
+    assert_eq!(
+        s.preview.as_ref().unwrap().text.as_ref().unwrap().source,
+        "new"
+    );
+    s.select(3, false);
+    assert_eq!(s.preview.as_ref().unwrap().item.id, 3);
+    assert!(press(&mut s, "ArrowUp"));
+    assert_eq!(s.preview.as_ref().unwrap().item.id, 2);
+    assert!(press(&mut s, "Escape"));
+    assert!(s.preview.is_none());
+    assert!(s.visible);
+    assert_eq!(s.selected, Some(2));
+    assert!(press(&mut s, " "));
+    assert!(press(&mut s, " "));
+    assert!(s.preview.is_none());
+}

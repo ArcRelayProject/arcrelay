@@ -5,6 +5,7 @@ mod contract_tests;
 mod icons;
 mod layout;
 mod model;
+mod side;
 mod view;
 
 pub use view::view;
@@ -117,6 +118,7 @@ struct HistoryRefresh {
 #[derive(Default)]
 pub struct State {
     pub host: Host,
+    side: side::Side,
     requests: HashMap<u64, Request>,
     serial: u64,
     generation: u64,
@@ -215,6 +217,7 @@ impl State {
     pub fn shown(&mut self, payload: Value) {
         self.visible = true;
         self.reset_session();
+        self.side_preference(&payload["previewSize"]);
         self.keyboard_search = self.auto_search();
         if self.keyboard_search {
             self.queue_search_focus();
@@ -422,6 +425,7 @@ impl State {
     }
 
     fn tick(&mut self) {
+        self.follow_side();
         let now = Instant::now();
         if self.editing_release_at.is_some_and(|due| now >= due) {
             self.editing_release_at = None;
@@ -467,6 +471,7 @@ impl State {
         self.pasting
             || self.drag_busy()
             || self.menu.is_some()
+            || self.preview.is_some()
             || self.labeling.is_some()
             || self.collection.draft.is_some()
             || self.collection.capture.is_some()
@@ -760,6 +765,7 @@ impl State {
         if self.multi.is_empty() && self.selected.is_none_or(|id| !ids.contains(&id)) {
             self.selected = first;
         }
+        self.follow_selection();
     }
 
     fn rows(&self) -> Vec<&Item> {
@@ -792,6 +798,7 @@ impl State {
     }
 
     fn abandon_navigation(&mut self) {
+        self.close_preview();
         self.generation = self.generation.wrapping_add(1);
         self.layout.take();
         self.nearby = None;
@@ -814,7 +821,6 @@ impl State {
         self.items.clear();
         self.selected = None;
         self.multi.clear();
-        self.close_preview();
         if filter == Filter::Collections {
             self.label = None;
             self.label_menu = false;
@@ -863,6 +869,17 @@ impl State {
             self.selected = self.multi.is_empty().then_some(id);
         } else {
             self.selected = Some(id);
+        }
+        self.follow_selection();
+    }
+
+    fn follow_selection(&mut self) {
+        if let Some(preview) = &self.preview {
+            match self.selected {
+                Some(id) if preview.item.id != id => self.open_preview(id),
+                None => self.close_preview(),
+                _ => {}
+            }
         }
     }
 
@@ -1007,6 +1024,7 @@ impl State {
         if let Some(id) = id {
             self.multi.clear();
             self.selected = Some(id);
+            self.follow_selection();
             self.defer_refresh();
             self.queue_scroll(ScrollRequest::Reveal(id));
         }
@@ -1034,6 +1052,7 @@ impl State {
             .map(|item| item.id);
         if let Some(next) = next {
             self.selected = Some(next);
+            self.follow_selection();
             self.queue_scroll(ScrollRequest::Reveal(next));
         }
     }
@@ -1140,7 +1159,7 @@ impl State {
         if self.scroll < height * 0.75 && self.nearby.is_some() {
             self.load_timeline(TimelineRequest::Newer, None);
         }
-        ranks || moved || loading != self.loading
+        self.follow_side() || ranks || moved || loading != self.loading
     }
 
     fn quick_ids(&self) -> Vec<u64> {
@@ -1482,7 +1501,14 @@ impl State {
         self.preview_pixels = None;
         let kind = item.kind;
         let sensitive = item.sensitive;
+        self.inputs.remove("clipboard-preview-source");
+        if self.preview.is_none() && !self.quick_ids().contains(&id) {
+            self.queue_scroll(ScrollRequest::Reveal(id));
+        }
+        self.selected = Some(id);
+        self.discard_preview_document();
         self.preview = Some(Preview::new(item, serial));
+        self.follow_side();
         if sensitive {
             return;
         }
@@ -1504,7 +1530,17 @@ impl State {
         }
     }
 
+    fn discard_preview_document(&self) {
+        if self.preview.is_some()
+            && let Some(queue) = &self.host.previews
+        {
+            queue(crate::Paint::DropDetail);
+        }
+    }
+
     fn close_preview(&mut self) {
+        self.discard_preview_document();
+        self.drop_side();
         self.preview = None;
         self.preview_pixels = None;
         self.inputs.remove("clipboard-preview-source");
@@ -1598,11 +1634,18 @@ impl State {
     }
 
     fn html_width(&self, dialog: bool) -> u32 {
+        if dialog && let Some(place) = self.side.placement {
+            return (place.frame[2] - side::TIP - 32.).max(100.) as u32;
+        }
         (self.list_width().max(280.0) - if dialog { 58.0 } else { 50.0 }).max(100.0) as u32
     }
 
     fn html_preview_tag(&self, serial: u64) -> String {
-        format!("preview:{serial}:{}", self.html_epoch)
+        format!(
+            "preview:{serial}:{}:{}",
+            self.html_epoch,
+            self.html_width(true)
+        )
     }
 
     fn html_row_tag(&self, id: u64, revision: i64) -> String {
@@ -1730,6 +1773,7 @@ impl State {
         }
         let plain_copy = item.kind == Kind::Html;
         if plain_copy && !confirmed {
+            self.close_preview();
             self.editing_html = Some(id);
         } else {
             self.action(
@@ -2964,6 +3008,10 @@ impl State {
             return true;
         }
         if self.preview.is_some() {
+            if plain && matches!(key, "ArrowUp" | "ArrowDown") {
+                self.move_selection(if key == "ArrowDown" { 1 } else { -1 });
+                return true;
+            }
             if primary && !ev.shift_key && !ev.alt_key && !other_text {
                 if base == "a"
                     && let Some((width, height)) = self
@@ -3018,6 +3066,12 @@ impl State {
                     self.paste_text(text);
                     return true;
                 }
+            }
+            if plain && key == "Enter" && !other_text {
+                if !ev.repeat {
+                    self.paste_selected(false);
+                }
+                return true;
             }
             if plain && (key == " " || ev.code == "Space") {
                 if !ev.repeat {
@@ -3158,6 +3212,17 @@ impl State {
                 return true;
             }
         }
+        if plain
+            && (key == " " || ev.code == "Space")
+            && (!self.keyboard_search || self.search.is_empty())
+            && self.multi.is_empty()
+            && let Some(id) = self.selected
+        {
+            if !ev.repeat {
+                self.open_preview(id);
+            }
+            return true;
+        }
         if self.keyboard_search || !plain {
             return false;
         }
@@ -3181,7 +3246,6 @@ impl State {
             "f" => self.favorite(id),
             "e" => self.edit(id, false),
             "l" => self.open_labels(Some(id)),
-            " " if !ev.repeat => self.open_preview(id),
             "arrowright" | "contextmenu" => self.open_keyboard_menu(),
             _ => return false,
         }

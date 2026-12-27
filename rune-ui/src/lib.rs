@@ -25,6 +25,7 @@ enum Paint {
     Select(String, (f32, f32), (f32, f32)),
     Word(String, (f32, f32)),
     All(String),
+    DropDetail,
     Clear,
 }
 

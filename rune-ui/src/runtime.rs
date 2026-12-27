@@ -24,6 +24,12 @@ trait Surface: Default + 'static {
     fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool;
     fn shown(&mut self, payload: Value);
     fn hidden(&mut self);
+    fn focus(&mut self, focused: bool) {
+        self.host().send(Request::Focus {
+            window: self.host().label.clone(),
+            focused,
+        });
+    }
     fn event(&mut self, name: &str, payload: Value);
     fn event_tx(&mut self, name: &str, payload: Value, _tx: &mut Tx) {
         self.event(name, payload);
@@ -53,6 +59,9 @@ surface!(
     |s: &mut clipboard::State, host| s.host = host,
     fn event_tx(&mut self, name: &str, payload: Value, tx: &mut Tx) {
         clipboard::State::event_tx(self, name, payload, tx);
+    },
+    fn focus(&mut self, focused: bool) {
+        self.panel_focus(false, focused);
     },
     const POLL: Option<fn(&mut Self, f64, &mut Tx) -> bool> = Some(clipboard::State::poll);
 );
@@ -86,12 +95,7 @@ fn app<S: Surface>(title: &str, size: (f32, f32)) -> App<S> {
         s.event("close-requested", Value::Null);
         CloseResponse::Defer
     })
-    .on_focus(|s, focused, _| {
-        s.host().send(Request::Focus {
-            window: s.host().label.clone(),
-            focused,
-        });
-    })
+    .on_focus(|s, focused, _| s.focus(focused))
 }
 
 fn window<S: Surface>(app: App<S>, host: Host, options: WindowOptions) -> WindowSpec<S> {
@@ -213,6 +217,13 @@ impl Pending {
         // Selection drags can produce hundreds of pointer updates per second.
         // Keep the latest location only. A clear is never lost to a full queue.
         match &task {
+            Paint::DropDetail => {
+                self.tasks.retain(|p| match p {
+                    Paint::Render(key, _) => !key.starts_with("preview:"),
+                    Paint::Clear | Paint::Thumbnail(..) => true,
+                    _ => false,
+                });
+            }
             Paint::Clear => {
                 self.tasks.clear();
                 self.generation = self.generation.wrapping_add(1);
@@ -222,9 +233,12 @@ impl Pending {
                     .retain(|p| !matches!(p, Paint::Select(..) | Paint::Word(..) | Paint::All(..)));
             }
             Paint::Render(tag, _) | Paint::Thumbnail(tag, _) => {
-                self.tasks.retain(
-                    |p| !matches!(p,Paint::Render(old,_) | Paint::Thumbnail(old,_) if old==tag),
-                );
+                self.tasks.retain(|p| match p {
+                    Paint::Render(old, _) | Paint::Thumbnail(old, _) => {
+                        old != tag && !(old.starts_with("preview:") && tag.starts_with("preview:"))
+                    }
+                    _ => true,
+                });
             }
         }
         self.tasks.push_back(task);
@@ -269,7 +283,7 @@ fn painter<S: Surface>(
                         | Paint::All(tag)
                         | Paint::Word(tag, _)
                         | Paint::Select(tag, ..) => tag.clone(),
-                        Paint::Clear => {
+                        Paint::DropDetail | Paint::Clear => {
                             detail = None;
                             continue;
                         }
@@ -313,7 +327,7 @@ fn painter<S: Surface>(
                                 doc.select(start, end);
                                 Ok(doc.paint())
                             }
-                            Paint::Clear => unreachable!(),
+                            Paint::DropDetail | Paint::Clear => unreachable!(),
                         }))
                         .unwrap_or_else(|_| {
                             detail = None;
