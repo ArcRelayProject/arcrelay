@@ -60,6 +60,51 @@ fn show_clipboard_window_on_main(app: &AppHandle) -> tauri::Result<()> {
     )
 }
 
+#[cfg(target_os = "macos")]
+fn clipboard_frame(_: &AppHandle, size: &ClipboardWindowSize) -> Option<[f64; 4]> {
+    use objc2_app_kit::{NSEvent, NSScreen};
+
+    // Stay in AppKit points across displays with different backing scales.
+    // Rune uses a top-left origin relative to the primary screen.
+    let screens = NSScreen::screens(objc2::MainThreadMarker::new()?);
+    let primary_height = screens.firstObject()?.frame().size.height;
+    let mouse = NSEvent::mouseLocation();
+    let screen = screens.iter().find(|screen| {
+        let rect = screen.frame();
+        mouse.x >= rect.origin.x
+            && mouse.x < rect.origin.x + rect.size.width
+            && mouse.y > rect.origin.y
+            && mouse.y <= rect.origin.y + rect.size.height
+    })?;
+    let area = screen.visibleFrame();
+    Some(mac_cursor_frame(
+        primary_height,
+        [mouse.x, mouse.y],
+        [
+            area.origin.x,
+            area.origin.y,
+            area.size.width,
+            area.size.height,
+        ],
+        size,
+    ))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn mac_cursor_frame(
+    primary_height: f64,
+    [x, y]: [f64; 2],
+    [sx, sy, w, h]: [f64; 4],
+    size: &ClipboardWindowSize,
+) -> [f64; 4] {
+    near_cursor(
+        [x, primary_height - y],
+        [sx, primary_height - sy - h, w, h],
+        size,
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
 fn clipboard_frame(app: &AppHandle, size: &ClipboardWindowSize) -> Option<[f64; 4]> {
     let point = app.cursor_position().ok()?;
     let monitor = app.monitor_from_point(point.x, point.y).ok()??;
@@ -67,20 +112,29 @@ fn clipboard_frame(app: &AppHandle, size: &ClipboardWindowSize) -> Option<[f64; 
     let area = monitor.work_area();
     let pos = area.position.to_logical::<f64>(scale);
     let bounds = area.size.to_logical::<f64>(scale);
-    let width = size.width.min(bounds.width);
-    let height = size.height.min(bounds.height);
+    Some(near_cursor(
+        [point.x / scale, point.y / scale],
+        [pos.x, pos.y, bounds.width, bounds.height],
+        size,
+    ))
+}
+
+fn near_cursor([x, y]: [f64; 2], [sx, sy, w, h]: [f64; 4], size: &ClipboardWindowSize) -> [f64; 4] {
+    let width = size.width.min(w);
+    let height = size.height.min(h);
     let clamp = |point: f64, origin: f64, span: f64, dimension: f64| {
-        (point / scale + 12.).clamp(
-            origin + 12.,
-            (origin + span - dimension - 12.).max(origin + 12.),
+        let margin = ((span - dimension) / 2.).clamp(0., 12.);
+        (point + 12.).clamp(
+            origin + margin,
+            (origin + span - dimension - margin).max(origin + margin),
         )
     };
-    Some([
-        clamp(point.x, pos.x, bounds.width, width),
-        clamp(point.y, pos.y, bounds.height, height),
+    [
+        clamp(x, sx, w, width),
+        clamp(y, sy, h, height),
         width,
         height,
-    ])
+    ]
 }
 
 pub fn hide_clipboard_window(app: &AppHandle) -> tauri::Result<()> {
@@ -375,4 +429,34 @@ pub fn clipboard_target_application(
     return Ok(super::clipboard_windows::target_application());
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     Ok(None)
+}
+
+#[cfg(test)]
+mod position_tests {
+    use super::*;
+
+    #[test]
+    fn mac_cursor_uses_screen_points_and_clamps_to_visible_frame() {
+        let size = ClipboardWindowSize {
+            width: 420.,
+            height: 820.,
+        };
+        let work = [0., 88., 1920., 962.];
+        assert_eq!(
+            mac_cursor_frame(1080., [1200., 1000.], work, &size),
+            [1212., 92., 420., 820.]
+        );
+        assert_eq!(
+            mac_cursor_frame(1080., [1919., 1.], work, &size),
+            [1488., 160., 420., 820.]
+        );
+        assert_eq!(
+            mac_cursor_frame(1080., [-1300., 1170.], [-1440., 400., 1440., 900.], &size),
+            [-1288., -152., 420., 820.]
+        );
+        assert_eq!(
+            mac_cursor_frame(1080., [200., 400.], [0., 80., 1280., 720.], &size),
+            [212., 280., 420., 720.]
+        );
+    }
 }
