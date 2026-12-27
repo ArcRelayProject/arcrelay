@@ -575,6 +575,8 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "image",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
  "rune",
  "rune-kit",
  "serde",

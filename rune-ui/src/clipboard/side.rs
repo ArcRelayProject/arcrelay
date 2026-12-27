@@ -1,5 +1,8 @@
 //! A secondary Rune surface shares the picker's selection, previews and input state.
 //! All placement calculations are in top-down logical desktop points.
+#[cfg(target_os = "macos")]
+mod macos;
+
 use super::{State, view};
 use rune::{CloseResponse, SharedWindowSpec, Tx, WindowHandle, WindowOptions};
 use serde_json::json;
@@ -42,6 +45,21 @@ fn place(panel: [f32; 4], screen: [f32; 4], row: f32, preferred: [f32; 2]) -> Op
         arrow: (anchor - py).clamp(23., height - 23.).round(),
         limit,
     })
+}
+
+fn already_placed(handle: &WindowHandle, frame: [f32; 4]) -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    let Some(pos) = handle.placement() else {
+        return false;
+    };
+    let (x, y) = pos.content_position;
+    let (w, h) = pos.content_size;
+    [x as f32, y as f32, w as f32, h as f32]
+        .into_iter()
+        .zip(frame)
+        .all(|(actual, desired)| (actual / pos.scale as f32 - desired).abs() < 0.75)
 }
 
 #[derive(Default)]
@@ -161,6 +179,15 @@ impl State {
             CloseResponse::Defer
         })
         .on_open_failed(|s, _, _| s.fallback_side());
+        #[cfg(target_os = "macos")]
+        let spec = {
+            let picker = self.host.native.borrow().clone();
+            spec.on_ready(move |preview| {
+                if let Some(picker) = &picker {
+                    macos::attach(picker, preview);
+                }
+            })
+        };
         let handle = tx.open_shared_window(spec);
         handle.set_size_limits(Some((MIN[0], MIN[1])), Some(next.limit.into()));
         self.side.handle = Some(handle);
@@ -171,6 +198,16 @@ impl State {
         self.drop_side();
         self.side.fallback = true;
         self.reflow_preview();
+    }
+
+    pub(super) fn check_side_bounds(&mut self) {
+        // AppKit already follows the live drag. Wait for release before
+        // clamping to a different work area or swapping sides.
+        #[cfg(target_os = "macos")]
+        if self.side.handle.as_ref().is_some_and(macos::tracking) {
+            return;
+        }
+        self.follow_side();
     }
 
     pub(super) fn follow_side(&mut self) -> bool {
@@ -192,7 +229,9 @@ impl State {
         if old.map(|p| p.limit) != Some(next.limit) {
             handle.set_size_limits(Some((MIN[0], MIN[1])), Some(next.limit.into()));
         }
-        if old.map(|p| p.frame) != Some(next.frame) {
+        // A native child has already translated with its parent. Don't enqueue
+        // a stale absolute position during the next UI turn.
+        if old.map(|p| p.frame) != Some(next.frame) && !already_placed(handle, next.frame) {
             handle.set_frame(next.frame, None);
         }
         self.set_side(next);
@@ -269,6 +308,8 @@ impl State {
                 parent.focus();
             }
             self.side.focus = false;
+            #[cfg(target_os = "macos")]
+            macos::detach(&handle);
             handle.close();
         }
     }

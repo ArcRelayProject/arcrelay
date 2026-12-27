@@ -425,7 +425,7 @@ impl State {
     }
 
     fn tick(&mut self) {
-        self.follow_side();
+        self.check_side_bounds();
         let now = Instant::now();
         if self.editing_release_at.is_some_and(|due| now >= due) {
             self.editing_release_at = None;
