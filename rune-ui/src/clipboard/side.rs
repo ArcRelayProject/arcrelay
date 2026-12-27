@@ -18,15 +18,43 @@ pub(super) struct Placement {
     pub left: bool,
     pub arrow: f32,
     limit: [f32; 2],
+    top_offset: f32,
 }
 
-fn place(panel: [f32; 4], screen: [f32; 4], row: f32, preferred: [f32; 2]) -> Option<Placement> {
+// Keep the current side while it fits. On narrow screens, require a
+// meaningful gain before switching between two constrained sides.
+fn choose_left(before: f32, after: f32, width: f32, current: Option<bool>) -> bool {
+    let Some(left) = current else {
+        return before >= after;
+    };
+    let (here, other) = if left {
+        (before, after)
+    } else {
+        (after, before)
+    };
+    if here < width && other >= MIN[0] && (other >= width || here < MIN[0] || other - here >= 24.) {
+        !left
+    } else {
+        left
+    }
+}
+
+fn place(
+    panel: [f32; 4],
+    screen: [f32; 4],
+    row: f32,
+    preferred: [f32; 2],
+    current: Option<bool>,
+) -> Option<Placement> {
     let [x, y, w, _] = panel;
     let [sx, sy, sw, sh] = screen;
     let before = x - sx - MARGIN;
     let after = sx + sw - (x + w) - MARGIN;
-    let left = before >= after;
-    let limit = [before.max(after).floor(), (sh - 2. * MARGIN).floor()];
+    let left = choose_left(before, after, preferred[0].max(MIN[0]), current);
+    let limit = [
+        (if left { before } else { after }).floor(),
+        (sh - 2. * MARGIN).floor(),
+    ];
     if limit[0] < MIN[0] || limit[1] < MIN[1] {
         return None;
     }
@@ -41,6 +69,7 @@ fn place(panel: [f32; 4], screen: [f32; 4], row: f32, preferred: [f32; 2]) -> Op
         .round();
     Some(Placement {
         frame: [px, py, width, height],
+        top_offset: py - y,
         left,
         arrow: (anchor - py).clamp(23., height - 23.).round(),
         limit,
@@ -64,6 +93,8 @@ fn already_placed(handle: &WindowHandle, frame: [f32; 4]) -> bool {
 
 #[derive(Default)]
 pub(super) struct Side {
+    #[cfg(target_os = "macos")]
+    movement: Option<macos::Movement>,
     handle: Option<WindowHandle>,
     preferred: Option<[f32; 2]>,
     resized: bool,
@@ -115,10 +146,24 @@ impl State {
         let (w, h) = pos.content_size;
         let panel = [x as f32, y as f32, w as f32, h as f32].map(|v| v / d);
         let screen = [sx as f32, sy as f32, sw as f32, sh as f32].map(|v| v / display.scale as f32);
-        place(panel, screen, row, self.side.preferred.unwrap_or(DEFAULT))
+        #[cfg(target_os = "macos")]
+        let current = self.side.movement.as_ref().map(macos::Movement::left);
+        #[cfg(not(target_os = "macos"))]
+        let current = None;
+        place(
+            panel,
+            screen,
+            row,
+            self.side.preferred.unwrap_or(DEFAULT),
+            current,
+        )
     }
 
     fn set_side(&mut self, next: Placement) {
+        #[cfg(target_os = "macos")]
+        if let Some(movement) = &self.side.movement {
+            movement.update(next);
+        }
         let previous = self.side.placement.replace(next);
         if previous.map(|p| p.frame[2]) != Some(next.frame[2]) {
             self.reflow_preview();
@@ -190,6 +235,15 @@ impl State {
         };
         let handle = tx.open_shared_window(spec);
         handle.set_size_limits(Some((MIN[0], MIN[1])), Some(next.limit.into()));
+        #[cfg(target_os = "macos")]
+        {
+            self.side.movement = self
+                .host
+                .native
+                .borrow()
+                .clone()
+                .and_then(|picker| macos::Movement::observe(picker, handle.clone(), next));
+        }
         self.side.handle = Some(handle);
         self.set_side(next);
     }
@@ -200,9 +254,22 @@ impl State {
         self.reflow_preview();
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn sync_side_direction(&mut self) -> bool {
+        let (Some(movement), Some(place)) = (&self.side.movement, &mut self.side.placement) else {
+            return false;
+        };
+        let left = movement.left();
+        if place.left == left {
+            return false;
+        }
+        place.left = left;
+        true
+    }
+
     pub(super) fn check_side_bounds(&mut self) {
-        // AppKit already follows the live drag. Wait for release before
-        // clamping to a different work area or swapping sides.
+        // The native observer handles live flips. Defer size changes and
+        // text reflow until release, especially on narrow displays.
         #[cfg(target_os = "macos")]
         if self.side.handle.as_ref().is_some_and(macos::tracking) {
             return;
@@ -298,6 +365,10 @@ impl State {
             );
         }
         self.side.resized = false;
+        #[cfg(target_os = "macos")]
+        {
+            self.side.movement = None;
+        }
         self.side.placement = None;
         self.side.fallback = false;
         if let Some(handle) = self.side.handle.take() {
@@ -320,16 +391,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn switch_only_when_the_current_side_runs_out_of_space() {
+        let screen = [0., 30., 1920., 962.];
+        let at = |x, left| place([x, 80., 540., 760.], screen, 150., DEFAULT, Some(left)).unwrap();
+        assert!(!at(712., false).left);
+        let flipped = at(713., false);
+        assert!(flipped.left);
+        assert_eq!(flipped.frame[0], 53.);
+        assert!(at(668., true).left);
+        assert!(!at(667., true).left);
+        assert_eq!(at(667., true).frame[0], 1207.);
+        assert!(!choose_left(601., 599., 660., Some(false)));
+        assert!(choose_left(599., 601., 660., Some(true)));
+        assert!(choose_left(620., 580., 660., Some(false)));
+        assert!(choose_left(450., 444., 660., Some(false)));
+    }
+
+    #[test]
     fn anchor_moves_before_window_moves_and_stays_in_work_area() {
         let screen = [0., 32., 1920., 944.];
         let panel = [64., 50., 540., 820.];
-        let top = place(panel, screen, 160., DEFAULT).unwrap();
-        let next = place(panel, screen, 260., DEFAULT).unwrap();
+        let top = place(panel, screen, 160., DEFAULT, None).unwrap();
+        let next = place(panel, screen, 260., DEFAULT, None).unwrap();
         assert!(!top.left);
         assert_eq!(top.frame[0], 604.);
         assert_eq!(top.frame, next.frame);
         assert_eq!(top.arrow + 100., next.arrow);
-        let bottom = place(panel, screen, 730., DEFAULT).unwrap();
+        let bottom = place(panel, screen, 730., DEFAULT, None).unwrap();
         assert_eq!(bottom.frame[1] + bottom.arrow, 780.);
         assert!(bottom.frame[1] + bottom.frame[3] <= 968.);
     }
@@ -339,17 +427,26 @@ mod tests {
         let screen = [-1440., -100., 1440., 860.];
         let panel = [-624., -80., 540., 800.];
         let saved = [880., 910.];
-        let left = place(panel, screen, 142., saved).unwrap();
+        let left = place(panel, screen, 142., saved, None).unwrap();
         assert!(left.left);
         assert_eq!(left.frame, [-1432., -92., 808., 844.]);
         assert_eq!(left.frame[0] + left.frame[2], panel[0]);
         assert_eq!(
-            place(panel, [-1920., -100., 1920., 1080.], 142., saved)
+            place(panel, [-1920., -100., 1920., 1080.], 142., saved, None)
                 .unwrap()
                 .frame[2..],
             saved
         );
-        assert!(place([330., 0., 540., 700.], [0., 0., 1200., 800.], 150., DEFAULT).is_none());
+        assert!(
+            place(
+                [330., 0., 540., 700.],
+                [0., 0., 1200., 800.],
+                150.,
+                DEFAULT,
+                None
+            )
+            .is_none()
+        );
     }
 
     #[test]

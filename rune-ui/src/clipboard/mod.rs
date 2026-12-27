@@ -404,6 +404,8 @@ impl State {
         }
         let now = Instant::now();
         let changed = self.apply_search(now);
+        #[cfg(target_os = "macos")]
+        let changed = self.sync_side_direction() || changed;
         if let Some(delay) = self
             .search_due
             .and_then(|due| due.checked_duration_since(now))
