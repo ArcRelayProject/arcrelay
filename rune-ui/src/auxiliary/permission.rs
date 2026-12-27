@@ -5,6 +5,7 @@ use serde_json::Value;
 
 use super::{ButtonStyle, Palette, State, button, c, gaze::check_mark, guide_icon, icon, label};
 use crate::Host;
+use crate::motion::{MotionExt, sparkle};
 
 const INTRO: &str = "允许 ArcRelay 将剪贴板内容插入当前应用，并让已授权设备控制键盘和指针。";
 const DRAG_TITLE: &str = "将 ArcRelay 拖入辅助功能列表";
@@ -159,7 +160,7 @@ pub(super) fn view(s: &State, dark: bool) -> El {
                 .grow(1.0)
                 .center()
                 .gap(18.0)
-                .child(check_mark(72.0, c("#35a47b")))
+                .child(sparkle(check_mark(72.0, c("#35a47b")), 72.0, green))
                 .child(label(tr("辅助功能已开启"), 20.0, 700.0, ink)),
         );
     }
@@ -314,7 +315,7 @@ pub(super) fn view(s: &State, dark: bool) -> El {
             .border(1.0, choose("#e0e4eb", "#424955"))
             .child(icon("LockKeyOpen", 29.0, muted))
             .child(label(tr("辅助功能"), 10.0, 650.0, muted).align(Align::Center));
-        body = body.child(col().w_full().padding(12.0).gap(8.0).radius(13.0).fill(card.alpha(if dark { 0.9 } else { 0.78 })).border(1.0, card_border)
+        body = body.child(col().key("permission-drag-guide").fold_in().w_full().padding(12.0).gap(8.0).radius(13.0).fill(card.alpha(if dark { 0.9 } else { 0.78 })).border(1.0, card_border)
             .child(label(tr(DRAG_TITLE), 14.0, 700.0, ink))
             .child(label(tr("按住左侧应用图标，拖到旁边的系统设置窗口中，然后开启 ArcRelay 的开关。"), 11.0, 400.0, muted).font(TextStyle::new(11.0, 400.0).lh(16.0)).w_full().wrap())
             .child(row().w_full().center_y().gap(8.0).child(drag).child(label("→", 18.0, 500.0, muted)).child(destination)));
@@ -361,6 +362,7 @@ pub(super) fn view(s: &State, dark: bool) -> El {
                 .gap(9.0)
                 .child(
                     el().size(21.0, 21.0)
+                        .tint_motion()
                         .shrink_by(0.0)
                         .center()
                         .radius(10.5)

@@ -165,6 +165,8 @@ fn capture_auxiliary_reference_states() {
     for (index, (id, label, (width, height), _)) in scenes.into_iter().enumerate() {
         let path = native.join(format!("{id}.png"));
         let mut args = vec![
+            "--at".into(),
+            "1.0".into(),
             "--snap".to_owned(),
             path.display().to_string(),
             "--tree".into(),

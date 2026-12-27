@@ -55,6 +55,7 @@ fn privacy_inspector(s: &State, t: Theme, settings: &Value, mirror: bool) -> El 
     let preview = card(t)
         .min_h(286.0)
         .fill(background)
+        .tint_motion()
         .justify_center()
         .items_center()
         .gap(14.0)
@@ -80,6 +81,7 @@ fn privacy_inspector(s: &State, t: Theme, settings: &Value, mirror: bool) -> El 
                 .gap(10.0)
                 .py(4.0)
                 .role("radio")
+                .checked(selected)
                 .label(s.tr(title))
                 .on_press(move |s: &mut State| {
                     let mut settings = s.desktop["privacy"]["settings"].clone();
@@ -96,7 +98,13 @@ fn privacy_inspector(s: &State, t: Theme, settings: &Value, mirror: bool) -> El 
                         .center_y()
                         .justify_center()
                         .child(if selected {
-                            el().size(10.0, 10.0).radius(5.0).fill(t.accent)
+                            el().size(10.0, 10.0)
+                                .key("mask-style-check")
+                                .matched("mask-style-check")
+                                .matched_in_place()
+                                .matched_motion(rune::Spring::new(0.22, 0.1))
+                                .radius(5.0)
+                                .fill(t.accent)
                         } else {
                             el()
                         }),
@@ -162,6 +170,7 @@ pub(crate) fn privacy(s: &State, t: Theme) -> El {
     let banner = card(t)
         .border(1.0, if active { t.accent } else { t.strong_border })
         .fill(if active { t.accent_soft } else { t.raised })
+        .tint_motion()
         .box_shadow(panel_shadow(t))
         .padding(18.0)
         .min_h(98.0)
@@ -170,7 +179,22 @@ pub(crate) fn privacy(s: &State, t: Theme) -> El {
             row()
                 .center_y()
                 .gap(17.0)
-                .child(marked_icon(t, "ShieldCheck", 48.0))
+                .child(if active {
+                    // Only the badge responds to confirmation. The actual window masks
+                    // and the status text must always reflect the host immediately.
+                    const PROTECTED: &[rune::Beat] = &[
+                        rune::Beat::new(0.0).scale(0.90),
+                        rune::Beat::new(0.13)
+                            .scale(1.04)
+                            .easing(rune::Easing::EASE_OUT),
+                        rune::Beat::new(0.28),
+                    ];
+                    marked_icon(t, "ShieldCheck", 48.0)
+                        .key("privacy-protected")
+                        .sequence(rune::Sequence::new(PROTECTED))
+                } else {
+                    marked_icon(t, "Shield", 48.0)
+                })
                 .child(
                     col()
                         .min_w(0.0)
@@ -282,6 +306,7 @@ pub(crate) fn privacy(s: &State, t: Theme) -> El {
             .justify_center()
             .border(1.0, if enabled { t.accent } else { t.strong_border })
             .fill(if enabled { t.accent } else { t.raised })
+            .tint_motion()
             .child(if enabled {
                 icon("Check", 14.0, rune::hex("#ffffff").unwrap(), false)
             } else {
@@ -293,6 +318,7 @@ pub(crate) fn privacy(s: &State, t: Theme) -> El {
             .center_y()
             .gap(14.0)
             .role("checkbox")
+            .checked(enabled)
             .label(name.to_owned())
             .on_press(move |s: &mut State| {
                 let mut settings = s.desktop["privacy"]["settings"].clone();

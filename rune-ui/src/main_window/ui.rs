@@ -1,4 +1,5 @@
 use super::State;
+use crate::motion::{self, MotionExt};
 use base64::Engine;
 use rune::tok::TextStyle;
 use rune::{
@@ -63,9 +64,9 @@ impl Theme {
             ]
         } else {
             [
-                "#ffffff", "#f8f9fc", "#ffffff", "#f3f4f8", "#f7f7fa", "#20222a", "#707382",
-                "#6f7280", "#e9e9ef", "#dedfe7", "#5b5ff0", "#4f53e8", "#f0f0ff", "#36b96b",
-                "#e34a4a",
+                "#ffffff", "#f8f9fc", "#ffffff", "#f3f4f8", "#f7f7fa", "#20222a", "#636675",
+                "#6a6e7c", "#e9e9ef", "#dedfe7", "#5b5ff0", "#4f53e8", "#f0f0ff", "#16814b",
+                "#c53642",
             ]
         };
         let [
@@ -354,6 +355,23 @@ pub(super) fn svg_icon(source: &str, tint: Color, size: f32) -> Option<El> {
     })
 }
 
+// Only the marker moves between rows. Keep text, hit targets and scroll geometry fixed.
+pub(super) fn selection_rail(t: Theme, selected: bool, name: &'static str) -> El {
+    let rail = el().absolute(0.0, 0.0);
+    if selected {
+        rail.key(name)
+            .w(3.0)
+            .h_full()
+            .radius(1.5)
+            .fill(t.accent)
+            .matched(name)
+            .matched_in_place()
+            .matched_motion(rune::Spring::new(0.22, 0.08))
+    } else {
+        rail
+    }
+}
+
 pub(super) fn line(t: Theme) -> El {
     el().w_full().h(1.0).fill(t.border)
 }
@@ -383,7 +401,14 @@ pub(super) enum Button {
 
 fn button_base(t: Theme, label: String, kind: Button, symbol: Option<&str>) -> El {
     let (background, foreground, border, hover) = match kind {
-        Button::Primary => (t.accent, color("#ffffff"), t.accent, t.accent_text),
+        Button::Primary => {
+            let fill = if t.surface == Color::WHITE {
+                t.accent_text
+            } else {
+                color("#5559dc")
+            };
+            (fill, Color::WHITE, fill, fill.mix(Color::BLACK, 0.08))
+        }
         Button::Secondary => (t.raised, t.secondary, t.strong_border, t.hover),
         Button::Outline => (t.raised, t.accent_text, t.accent, t.accent_soft),
         Button::Quiet => (Color::TRANSPARENT, t.secondary, Color::TRANSPARENT, t.hover),
@@ -404,9 +429,17 @@ fn button_base(t: Theme, label: String, kind: Button, symbol: Option<&str>) -> E
         .fill(background)
         .border(1.0, border)
         .hover(hover)
+        .press(Color::BLACK.alpha(0.065))
+        .jelly()
+        .focus_ring(1.5, 2., t.accent)
         .focus_border(t.accent)
         .role("button")
         .label(label.clone());
+    if matches!(kind, Button::Primary) {
+        item = item
+            .gradient(Color::WHITE.alpha(0.065), Color::TRANSPARENT)
+            .shadow(2., 5., background.alpha(0.16));
+    }
     if let Some(symbol) = symbol {
         item = item.child(icon(symbol, 17.0, foreground, symbol == "Play"));
     }
@@ -478,6 +511,7 @@ pub(super) fn field(
     .fill(t.raised)
     .border(1.0, t.strong_border)
     .focus_border(t.accent)
+    .hover_border(t.accent.mix(t.strong_border, 0.72))
     .on_edit(rune::edit_access(move |s: &mut State| {
         s.fields
             .entry(key.to_owned())
@@ -498,6 +532,7 @@ pub(super) fn search(s: &State, t: Theme, key: &'static str, label: &str) -> El 
         .px(10.0)
         .radius(9.0)
         .border(1.0, t.strong_border)
+        .focus_within_ring(1.5, 0., t.accent)
         .child(icon("MagnifyingGlass", 19.0, t.muted, false))
         .child(
             field(s, t, key, s.tr(label), false)
@@ -542,7 +577,14 @@ pub(super) fn segment(
         } else {
             Color::TRANSPARENT
         })
-        .hover(t.hover)
+        .tint_motion()
+        .hover(if active {
+            t.accent.alpha(0.04)
+        } else {
+            t.hover
+        })
+        .focus_ring(1.5, 2., t.accent)
+        .jelly()
         .role("button")
         .label(label.clone())
         .on_press(handler)
@@ -562,35 +604,26 @@ pub(super) fn switch(
 ) -> El {
     let track = if value {
         t.accent
+    } else if t.surface == Color::WHITE {
+        color("#b8b9c0")
     } else {
-        if t.surface == color("#ffffff") {
-            color("#b8b9c0")
-        } else {
-            t.strong_border
-        }
+        t.strong_border
     };
     row()
-        .w(44.0)
-        .h(24.0)
+        .size(44.0, 24.0)
         .center_y()
         .px(2.0)
-        .justify_between()
         .radius(12.0)
         .fill(track)
-        .focus_border(t.accent)
+        .tint_motion()
+        .jelly()
+        .hover(Color::BLACK.alpha(0.045))
+        .focus_ring(1.5, 2., t.accent)
         .role("switch")
+        .checked(value)
         .label(label.into())
         .on_press(handler)
-        .child(if value {
-            el().w(1.0)
-        } else {
-            el().size(20.0, 20.0).radius(10.0).fill(color("#ffffff"))
-        })
-        .child(if value {
-            el().size(20.0, 20.0).radius(10.0).fill(color("#ffffff"))
-        } else {
-            el().w(1.0)
-        })
+        .child(motion::liquid_thumb(value))
 }
 
 pub(super) fn toggle_row(
@@ -710,7 +743,14 @@ pub(super) fn empty(
         .py(24.0)
         .px(10.0)
         .min_h(130.0)
-        .child(icon(symbol, 28.0, t.muted, false))
+        .child(
+            el().size(44., 44.)
+                .radius(14.)
+                .center()
+                .fill(t.accent_soft)
+                .child(icon(symbol, 25., t.accent_text, false))
+                .sheet_in(),
+        )
         .child(strong(t, title))
         .child(copy(t, description))
 }
@@ -724,6 +764,7 @@ pub(super) fn detail(
     close: impl Fn(&mut State) + 'static,
 ) -> El {
     col()
+        .fold_in()
         .w(t.detail_width)
         .h_full()
         .min_h(0.0)
@@ -761,6 +802,7 @@ pub(super) fn modal(
     let title = title.into();
     col()
         .key(format!("main-window-dialog-{title}"))
+        .transition(rune::Transition::none())
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
@@ -769,6 +811,8 @@ pub(super) fn modal(
         .justify_center()
         .child(
             col()
+                .sheet_in()
+                .shadow(16., 46., Color::BLACK.alpha(0.16))
                 .w(572.0)
                 .max_w(760.0)
                 .max_h(610.0)
@@ -802,6 +846,7 @@ pub(super) fn drawer(
     let title = title.into();
     row()
         .key("main-drawer")
+        .transition(rune::Transition::none())
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
@@ -809,6 +854,8 @@ pub(super) fn drawer(
         .fill(color("#1c1e25").alpha(0.34))
         .child(
             col()
+                .fold_in()
+                .shadow(0., 28., Color::BLACK.alpha(0.13))
                 .w(420.0)
                 .h_full()
                 .modal_trap()
@@ -829,12 +876,33 @@ pub(super) fn drawer(
         )
 }
 
-pub(super) fn toast(t: Theme, message: &str, error: bool, close: &str) -> El {
-    let color = if error { t.danger } else { t.success };
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Feedback {
+    Info,
+    Success(u64),
+    Error,
+}
+
+pub(super) fn toast(t: Theme, message: &str, kind: Feedback, close: &str) -> El {
+    let (color, mark) = match kind {
+        Feedback::Info => (t.accent_text, icon("Info", 19., t.accent_text, false)),
+        Feedback::Error => (t.danger, icon("WarningCircle", 19., t.danger, false)),
+        Feedback::Success(id) => (
+            t.success,
+            motion::sparkle(icon("CheckCircle", 19., t.success, false), 19., t.success)
+                .key(format!("toast-success-{id}"))
+                .transition(rune::Transition::none()),
+        ),
+    };
     let width = (t.width - t.sidebar_width - 2.0 * t.page_padding).clamp(0.0, 480.0);
     row()
         .key("main-toast")
-        .role(if error { "alert" } else { "status" })
+        .sheet_in()
+        .role(if kind == Feedback::Error {
+            "alert"
+        } else {
+            "status"
+        })
         .absolute((t.width + t.sidebar_width - width) * 0.5, 46.0)
         .w(width)
         .min_h(52.0)
@@ -854,16 +922,7 @@ pub(super) fn toast(t: Theme, message: &str, error: bool, close: &str) -> El {
                 .fill(color.alpha(0.1))
                 .center_y()
                 .justify_center()
-                .child(icon(
-                    if error {
-                        "WarningCircle"
-                    } else {
-                        "CheckCircle"
-                    },
-                    19.0,
-                    color,
-                    false,
-                )),
+                .child(mark),
         )
         .child(
             label_text(message, 14., 500., t.text)

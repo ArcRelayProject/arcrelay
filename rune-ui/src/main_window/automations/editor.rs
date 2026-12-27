@@ -93,7 +93,7 @@ impl State {
         if !self.datum("automation-pending").is_null()
             || flag(self.datum("automation-trial"), "submitting")
         {
-            self.feedback(self.tr("正在处理，请稍候。"), false);
+            self.inform(self.tr("正在处理，请稍候。"));
             return;
         }
         if self.editor_dirty() {
@@ -160,6 +160,7 @@ fn back(s: &State, t: Theme, tail: &str) -> El {
         .gap(9.0)
         .h(25.0)
         .role("button")
+        .jelly()
         .label(s.tr("返回"))
         .on_press(|s: &mut State| {
             s.automation_back();
@@ -294,6 +295,7 @@ fn panel(s: &State, t: Theme, n: u64, title: &str, detail: String, expanded: boo
         .py(12.0)
         .gap(14.0)
         .role("button")
+        .expanded(expanded)
         .label(s.tr(title))
         .hover(t.hover)
         .on_press(move |s: &mut State| s.toggle_editor_section(n))
@@ -333,7 +335,11 @@ fn panel(s: &State, t: Theme, n: u64, title: &str, detail: String, expanded: boo
                 t.secondary,
             )
         })
-        .child(icon("CaretDown", 18.0, t.secondary, false));
+        .child(
+            icon("CaretDown", 18.0, t.secondary, false)
+                .rotate(if expanded { std::f32::consts::PI } else { 0. })
+                .rotate_motion(rune::Curve::tween(0.16, rune::Easing::EASE_OUT)),
+        );
     let mut group = card(t).w_full().radius(10.0).child(header);
     if expanded {
         let inner = match n {
@@ -360,7 +366,7 @@ fn panel(s: &State, t: Theme, n: u64, title: &str, detail: String, expanded: boo
                 ),
             );
         }
-        group = group.child(content);
+        group = group.child(content.key(format!("automation-section-{n}")).fold_in());
     }
     group
 }
@@ -461,7 +467,12 @@ pub(super) fn edit(s: &State, t: Theme) -> El {
                 .child(tool),
         );
     }
-    col().min_h(0.0).child(main).child(footer(s, t, false))
+    col()
+        .key("automation-editor")
+        .fold_in()
+        .min_h(0.0)
+        .child(main)
+        .child(footer(s, t, false))
 }
 
 pub(super) fn templates(s: &State, t: Theme) -> El {
@@ -586,7 +597,15 @@ pub(super) fn check(s: &State, t: Theme) -> El {
                         .radius(8.5)
                         .center()
                         .border(1.0, if selected { t.accent } else { t.strong_border })
-                        .child(if selected { dot(t.accent) } else { el() }),
+                        .child(if selected {
+                            dot(t.accent)
+                                .key("automation-run-mode")
+                                .matched("automation-run-mode")
+                                .matched_in_place()
+                                .matched_motion(rune::Spring::new(0.22, 0.10))
+                        } else {
+                            el()
+                        }),
                 )
                 .child(
                     col()
@@ -623,7 +642,11 @@ pub(super) fn check(s: &State, t: Theme) -> El {
                     .center_y()
                     .pb(10.)
                     .gap(12.)
-                    .child(icon("CheckCircle", 22., t.success, true))
+                    .child(crate::motion::sparkle(
+                        icon("CheckCircle", 22., t.success, true),
+                        22.,
+                        t.success,
+                    ))
                     .child(
                         label_text(s.tr("当前配置与所需能力检查通过"), 15., 550., t.success)
                             .grow(1.)

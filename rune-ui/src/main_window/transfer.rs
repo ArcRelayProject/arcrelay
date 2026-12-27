@@ -1,4 +1,5 @@
 use super::*;
+use crate::motion::{self, MotionExt};
 use std::time::{Duration, Instant};
 
 const MAX_DRAFT_FILES: usize = 256;
@@ -666,6 +667,69 @@ fn status(s: &State, task: &Value) -> String {
     })
 }
 
+// Bend the two strokes through a flat bar as the upload arrow becomes a
+// drop arrow. Keep the shaft and tray still to anchor the change of direction.
+fn drop_arrow(t: Theme, dragging: bool) -> El {
+    let head = [-1., 1.].map(|side| {
+        let angle = side * std::f32::consts::FRAC_PI_4;
+        el().absolute(9. + 2.8 * side, 5.)
+            .size(9., 2.)
+            .radius(1.)
+            .fill(t.accent)
+            .offset(0., if dragging { 8. } else { 0. })
+            .rotate(if dragging { -angle } else { angle })
+            .motion(rune::Spring::new(0.23, 0.08))
+            .reflow_motion(rune::Anim::INSTANT)
+    });
+    el().size(27., 27.)
+        .inert()
+        .child(
+            el().absolute(12.5, 2.)
+                .size(2., 16.)
+                .radius(1.)
+                .fill(t.accent),
+        )
+        .children(head)
+        .child(
+            el().absolute(2.5, 16.)
+                .size(22., 9.)
+                .radius(3.)
+                .border_sides([0., 2., 2., 2.], t.accent),
+        )
+}
+
+// Fan the two back sheets without resizing the drop target or moving its label.
+fn drop_stack(t: Theme, dragging: bool) -> El {
+    let sheet = |side: f32| {
+        el().absolute(18.0, 7.0)
+            .size(34.0, 38.0)
+            .radius(8.0)
+            .fill(t.accent_soft)
+            .border(1.0, t.accent.alpha(0.32))
+            .offset(side * if dragging { 18.0 } else { 12.0 }, 0.0)
+            .rotate(side * if dragging { 0.32 } else { 0.18 })
+            .motion(rune::Spring::new(0.27, 0.15))
+            .reflow_motion(rune::Anim::INSTANT)
+    };
+    row()
+        .size(70.0, 52.0)
+        .center()
+        .group_scale(1.06)
+        .group_press_scale(0.94)
+        .child(sheet(-1.0))
+        .child(sheet(1.0))
+        .child(
+            row()
+                .size(40.0, 44.0)
+                .center()
+                .radius(10.0)
+                .fill(t.raised)
+                .border(1.0, t.accent.alpha(0.5))
+                .shadow(2.0, 6.0, t.accent.alpha(0.14))
+                .child(drop_arrow(t, dragging)),
+        )
+}
+
 pub(super) fn view(s: &State, t: Theme) -> El {
     let snapshot = s.datum("transfers");
     let online_devices = list(&snapshot["peers"]);
@@ -699,8 +763,12 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                 .fill(visibility.alpha(0.10))
                 .border(1.0, visibility.alpha(0.36))
                 .hover(visibility.alpha(0.18))
+                .jelly()
+                .tint_motion()
                 .label(visible_label.clone())
                 .role("switch")
+                .checked(discoverable)
+                .focus_ring(1.5, 2., t.accent)
                 .on_press(move |s: &mut State| s.patch(json!({"nearbyDiscoverable":!discoverable})))
                 .child(dot(visibility))
                 .child(label_text(visible_label, 12.0, 480.0, visibility)),
@@ -752,10 +820,18 @@ pub(super) fn view(s: &State, t: Theme) -> El {
             bytes(size)
         )
     };
+    let dragging = s.datum("transfer-dragging").as_bool().unwrap_or(false);
     let mut draft = card(t)
+        .key("transfer-draft")
         .radius(12.0)
         .border(1.0, t.strong_border)
         .clip_rounded(12.0)
+        .child(if dragging {
+            motion::rim(2.0, 12.0, t.accent.alpha(0.35), t.accent, t.accent_soft)
+                .key("transfer-drop-rim")
+        } else {
+            el().absolute(0.0, 0.0)
+        })
         .child(
             row()
                 .w_full()
@@ -794,20 +870,30 @@ pub(super) fn view(s: &State, t: Theme) -> El {
             .radius(9.0)
             .border(1.0, t.strong_border)
             .hover(t.accent_soft)
+            .hover_border(t.accent.alpha(0.48))
+            .hover_group()
+            .press_group()
             .label(s.tr("添加文件"))
             .role("button")
             .on_press(|s: &mut State| s.call("transfer-picked", "pick_transfer_files", Value::Null))
-            .child(icon("UploadSimple", 38.0, t.accent, false))
-            .child(label_text(s.tr("拖放文件到这里"), 17.0, 650.0, t.text))
+            .child(drop_stack(t, dragging))
             .child(label_text(
-                s.tr("或点击“添加文件”选择文件"),
-                12.0,
-                400.0,
-                t.muted,
+                s.tr(if dragging {
+                    "松开以添加文件"
+                } else {
+                    "拖放文件到这里"
+                }),
+                17.0,
+                650.0,
+                if dragging { t.accent_text } else { t.text },
             ))
             .child(label_text(
-                s.tr("先添加文件，再选择接收设备。"),
-                11.0,
+                s.tr(if dragging {
+                    "将追加到待发送列表，不会立即发送。"
+                } else {
+                    "或点击“添加文件”选择文件"
+                }),
+                12.0,
                 400.0,
                 t.muted,
             ));
@@ -824,6 +910,7 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                 if let Some(preview) = data_image(str_at(file, "thumbnailDataUrl"), [45.0, 42.0]) {
                     let file = file.clone();
                     preview
+                        .jelly()
                         .role("button")
                         .label(str_at(&file, "name").to_owned())
                         .on_press(move |s: &mut State| {
@@ -878,6 +965,7 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                     .radius(7.0)
                     .border(1.0, t.strong_border)
                     .hover(t.hover)
+                    .hover_border(t.accent.alpha(0.48))
                     .role("button")
                     .label(s.tr("继续拖入文件"))
                     .on_press(|s: &mut State| {
@@ -885,12 +973,20 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                     })
                     .disabled(s.transfer_sending)
                     .child(icon("Plus", 17.0, t.accent, false))
-                    .child(label_text(s.tr("继续拖入文件"), 12.0, 550.0, t.accent_text))
+                    .child(label_text(
+                        s.tr(if dragging {
+                            "松开以添加文件"
+                        } else {
+                            "继续拖入文件"
+                        }),
+                        12.0,
+                        550.0,
+                        t.accent_text,
+                    ))
                     .child(copy(t, s.tr("文件仅添加到此处，点击设备后才会发送。"))),
             ),
         );
     }
-    let dragging = s.datum("transfer-dragging").as_bool().unwrap_or(false);
     draft = draft
         .on_drop_files(|s: &mut State, paths, _| {
             s.data.remove("transfer-dragging");
@@ -898,17 +994,6 @@ pub(super) fn view(s: &State, t: Theme) -> El {
             s.inspect_transfer_files(json!(paths));
         })
         .on_drop_hover(|s: &mut State, over, _| s.store("transfer-dragging", Value::Bool(over)));
-    if dragging {
-        draft = draft.border(1.0, t.accent).fill(t.accent_soft).child(
-            col()
-                .w_full()
-                .py(14.0)
-                .gap(4.0)
-                .items_center()
-                .child(strong(t, s.tr("松开以添加文件")))
-                .child(copy(t, s.tr("将追加到待发送列表，不会立即发送。"))),
-        );
-    }
     body = body.child(draft);
     if !s.transfer_files.is_empty()
         && list(&snapshot["peers"])
@@ -942,6 +1027,8 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                 .center_y()
                 .radius(8.0)
                 .fill(t.accent_soft)
+                .key("transfer-draft-notice")
+                .sheet_in()
                 .role("status")
                 .child(copy(t, notice).grow(1.0))
                 .child(if s.transfer_undo.is_some() {
@@ -1033,12 +1120,14 @@ pub(super) fn view(s: &State, t: Theme) -> El {
             };
             recipients = recipients.child(
                 row()
+                    .key(format!("recipient-{key}"))
                     .w_full()
                     .h(78.0)
                     .px(20.0)
                     .gap(18.0)
                     .center_y()
                     .fill(if selected { t.accent_soft } else { t.raised })
+                    .tint_motion()
                     .child(icon("DesktopTower", 27.0, t.secondary, false))
                     .child(
                         col()
@@ -1205,8 +1294,16 @@ fn transfer_task_row(s: &State, t: Theme, task: &Value) -> El {
                     .h(5.0)
                     .clip_rounded(3.0)
                     .fill(t.border)
-                    .child(el().grow(progress).h_full().fill(t.accent))
-                    .child(el().grow(1.0 - progress).h_full()),
+                    .child(
+                        el().w_frac(progress)
+                            .h_full()
+                            .fill(if task["status"] == "paused" {
+                                t.muted
+                            } else {
+                                t.accent
+                            })
+                            .progress_motion(),
+                    ),
             )
             .child(label_text(caption, 11.0, 450.0, t.muted));
     }
@@ -1243,6 +1340,7 @@ fn transfer_task_row(s: &State, t: Theme, task: &Value) -> El {
             .disabled(s.transfer_sending || !s.target_available(str_at(task, "peerId"))),
         );
     }
+    let row_key = format!("transfer-task-{key}");
     actions = actions.child(button(t, s.tr("查看"), Button::Quiet, move |s| {
         s.open_transfer_task(&key)
     }));
@@ -1264,6 +1362,7 @@ fn transfer_task_row(s: &State, t: Theme, task: &Value) -> El {
                 .child(icon("FileText", 23.0, t.accent, false))
         });
     row()
+        .key(row_key)
         .w_full()
         .min_h(72.0)
         .px(16.0)
@@ -1676,6 +1775,41 @@ mod tests {
             {"id":"b","files":[{"id":1}]}
         ]}));
         (state, rx)
+    }
+
+    #[test]
+    fn drop_highlight_settles_without_intercepting_the_drop_or_sending() {
+        for reduced in [false, true] {
+            let (state, requests) = progress_state();
+            let mut rt = rune::Runtime::new(
+                state,
+                super::super::view,
+                (1180.0, 850.0),
+                rune::Env::new(false, 1.0),
+            );
+            rt.set_system_reduced_motion(reduced);
+            rt.frame(0.0);
+            rt.frame(1.2);
+            let center = rt.find("transfer-draft").expect("mounted drop target");
+            let paths = vec!["/tmp/dragged.pdf".into()];
+            rt.drag_files(paths.clone(), Some(center));
+            rt.frame(1.0 / 60.0);
+            assert!(rt.find("transfer-drop-rim").is_some());
+            assert_eq!(rt.drop_hovered().as_deref(), Some("transfer-draft"));
+            rt.frame(1.2);
+            assert_eq!(rt.find("transfer-draft"), Some(center));
+            assert!(!rt.animating());
+            assert!(requests.try_recv().is_err());
+            rt.drop_files(paths, Some(center));
+            rt.frame(1.0 / 60.0);
+            assert!(rt.find("transfer-drop-rim").is_none());
+            assert!(matches!(
+                requests.try_recv().unwrap(),
+                crate::protocol::Request::Call {command, args, ..}
+                    if command == "inspect_transfer_files" && args["paths"] == json!(["/tmp/dragged.pdf"])
+            ));
+            assert!(requests.try_recv().is_err());
+        }
     }
 
     #[test]

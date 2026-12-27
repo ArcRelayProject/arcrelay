@@ -4,6 +4,7 @@ use serde_json::Value;
 
 use super::{State, c, icon, label};
 use crate::Host;
+use crate::motion::MotionExt;
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -64,7 +65,13 @@ pub(super) fn view(state: &State, system_dark: bool) -> El {
         .radius(11.0)
         .center()
         .fill(icon_color.alpha(if dark { 0.28 } else { 0.13 }))
-        .child(icon("ClipboardText", 20.0, icon_color));
+        .child(if model.complete {
+            icon("Check", 20.0, completed)
+                .key("paste-complete")
+                .sheet_in()
+        } else {
+            icon("ClipboardText", 20.0, icon_color)
+        });
     let title = label(&model.title, 13.0, 700.0, text)
         .w(208.0)
         .h(18.0)
@@ -88,6 +95,7 @@ pub(super) fn view(state: &State, system_dark: bool) -> El {
         .center()
         .fill(Color::TRANSPARENT)
         .hover(text.alpha(0.08))
+        .jelly()
         .label(&model.stop_label)
         .help(&model.stop_label)
         .disabled(state.hud.stopping)
@@ -125,10 +133,13 @@ fn progress(model: &Model, accent: Color, track: Color) -> El {
     let progress = row().absolute(60.0, 73.0).w(208.0).h(4.0).gap(5.0);
     if cfg!(target_os = "linux") && model.total > 8 {
         let fraction = model.current.min(model.total) as f32 / model.total as f32;
-        return progress
-            .fill(track)
-            .radius(2.0)
-            .child(el().w_frac(fraction).h_full().fill(accent).radius(2.0));
+        return progress.fill(track).radius(2.0).child(
+            el().w_frac(fraction)
+                .h_full()
+                .fill(accent)
+                .radius(2.0)
+                .progress_motion(),
+        );
     }
     let count = model.total.clamp(1, 8);
     let width = (208.0 - 5.0 * (count - 1) as f32) / count as f32;

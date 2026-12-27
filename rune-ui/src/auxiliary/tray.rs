@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use rune::{Align, El, Pixels, ScrollSpec, SurfaceFit, col, el, row};
+use rune::{Align, Beat, El, Pixels, ScrollSpec, Sequence, SurfaceFit, col, el, row};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -10,6 +10,7 @@ use super::{
     toolbar_button,
 };
 use crate::Host;
+use crate::motion::{MotionExt, sparkle};
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -651,6 +652,38 @@ fn icon_for_file(file: &File, p: Palette) -> El {
     base.child(icon(kind, 32.0, p.secondary))
 }
 
+fn file_stack(files: &[File], p: Palette) -> El {
+    const FAN: &[Beat] = &[
+        Beat::new(0.0).scale(0.9).translate(-7.0, 3.0).rotate(-0.09),
+        Beat::new(0.16).scale(1.02),
+        Beat::new(0.25),
+    ];
+    let files = &files[..files.len().min(3)];
+    let mut stack = el()
+        .key("tray-file-stack")
+        .size(32.0 + 16.0 * files.len() as f32, 44.0)
+        .shrink_by(0.0)
+        .transition(rune::Transition::none())
+        .a11y_hidden();
+    // Keep the first file on top and leave the count and total size visible.
+    for (index, file) in files.iter().enumerate().rev() {
+        let depth = index as f32;
+        stack = stack.child(
+            el().absolute(depth * 16.0, 6.0 - depth * 2.0)
+                .size(48.0, 38.0)
+                .center()
+                .radius(8.0)
+                .fill(p.surface)
+                .border(1.0, p.strong_border)
+                .shadow(2.0, 5.0, rune::Color::BLACK.alpha(0.1))
+                .rotate((depth - 0.5) * 0.08)
+                .sequence(Sequence::new(FAN).delay(index as f64 * 0.025))
+                .child(icon_for_file(file, p).size(44.0, 34.0)),
+        );
+    }
+    stack
+}
+
 pub(super) fn view(s: &State, p: Palette) -> El {
     let t = &s.tray;
     let tr = |key: &str| s.settings.tr(key);
@@ -732,10 +765,15 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     .gap(16.0)
                     .center_y()
                     .radius(10.0)
-                    .fill(c(if p.dark { "#24263b" } else { "#f6f6ff" }))
+                    .fill(if t.hovering {
+                        p.selected
+                    } else {
+                        c(if p.dark { "#24263b" } else { "#f6f6ff" })
+                    })
                     .border(1.5, p.accent)
                     .border_dash(3.0, 2.0)
                     .hover(p.selected)
+                    .jelly()
                     .on_press(|s: &mut State| s.tray.pick(&s.host))
                     .focusable(true)
                     .child(icon("PaperPlaneTilt", 36.0, p.accent))
@@ -791,7 +829,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     .padding(10.0)
                     .gap(8.0)
                     .child(if complete {
-                        check_mark(66.0, p.success)
+                        sparkle(check_mark(66.0, p.success), 66.0, p.success)
                     } else {
                         icon("WarningCircle", 44.0, p.warning)
                     })
@@ -806,9 +844,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         }
         let mut file_heading = row().w_full().center_y().gap(8.0);
         if files.len() > 1 && !t.files_expanded {
-            for file in files.iter().take(3) {
-                file_heading = file_heading.child(icon_for_file(file, p));
-            }
+            file_heading = file_heading.child(file_stack(files, p));
         }
         file_heading = file_heading.child(
             col()
@@ -840,6 +876,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     .disabled(t.pending.is_some())
                     .focusable(t.pending.is_none())
                     .hover(p.hover)
+                    .jelly()
                     .on_press(|s: &mut State| {
                         s.tray.draft.clear();
                         s.tray.selected_peer.clear();
@@ -863,16 +900,19 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             } else {
                 tr("查看全部 {count} 个文件").replace("{count}", &files.len().to_string())
             };
-            file_box = file_box.child(button(
-                format!("{} {caption}", if t.files_expanded { "⌃" } else { "⌄" }),
-                ButtonStyle::Quiet,
-                true,
-                p,
-                |s| {
-                    s.tray.files_expanded = !s.tray.files_expanded;
-                    s.tray.resize(&s.host);
-                },
-            ));
+            file_box = file_box.child(
+                button(
+                    format!("{} {caption}", if t.files_expanded { "⌃" } else { "⌄" }),
+                    ButtonStyle::Quiet,
+                    true,
+                    p,
+                    |s| {
+                        s.tray.files_expanded = !s.tray.files_expanded;
+                        s.tray.resize(&s.host);
+                    },
+                )
+                .key("tray-toggle-files"),
+            );
         }
         if files.len() == 1 || t.files_expanded {
             for (idx, file) in files.iter().enumerate() {
@@ -1188,6 +1228,7 @@ fn device_section(s: &State, p: Palette) -> El {
                 },
             )
             .role("radio")
+            .tint_motion()
             .checked(selected)
             .label(&peer.name)
             .child(icon(
@@ -1228,7 +1269,7 @@ fn device_section(s: &State, p: Palette) -> El {
                     ),
             )
             .child(if selected {
-                check_mark(20.0, p.accent)
+                check_mark(20.0, p.accent).key("tray-checked").sheet_in()
             } else {
                 el().size(20.0, 20.0)
                     .radius(10.0)
@@ -1236,7 +1277,7 @@ fn device_section(s: &State, p: Palette) -> El {
             });
         if !busy && t.pending.is_none() {
             device = device
-                .hover(p.hover)
+                .hover(if selected { p.selected } else { p.hover })
                 .on_press(move |s: &mut State| {
                     s.tray.selected_peer = id.clone();
                     s.tray.resize(&s.host);
@@ -1309,6 +1350,7 @@ fn progress(s: &State, p: Palette) -> El {
                     el().w_frac(value as f32 / 100.0)
                         .h(7.0)
                         .radius(3.5)
+                        .progress_motion()
                         .fill(p.accent),
                 ),
             )
@@ -1364,6 +1406,35 @@ fn progress(s: &State, p: Palette) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "headless")]
+    #[test]
+    fn expanding_a_moving_file_stack_exposes_every_file_in_order() {
+        use super::super::tests::window;
+        use rune::{Env, Runtime};
+        let (mut state, _requests) = window("tray-transfer");
+        state.tray.draft = (0..5)
+            .map(|entry| File {
+                entry,
+                name: format!("file-{entry}.txt"),
+                ..Default::default()
+            })
+            .collect();
+        let mut rt = Runtime::new(state, super::super::view, (410., 640.), Env::new(false, 1.));
+        rt.frame(0.);
+        assert!(rt.find("tray-file-stack").is_some());
+        assert!(rt.find("tray-file-0").is_none());
+        let (x, y) = rt.find("tray-toggle-files").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.02);
+        assert!(rt.find("tray-file-stack").is_none());
+        assert!(rt.state.tray.files_expanded);
+        let rows: Vec<_> = (0..5)
+            .map(|idx| rt.find(&format!("tray-file-{idx}")).unwrap().1)
+            .collect();
+        assert!(rows.windows(2).all(|pair| pair[0] < pair[1]));
+    }
 
     #[test]
     fn duplicate_and_stale_native_drop_snapshots_are_ignored() {

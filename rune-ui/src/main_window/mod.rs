@@ -9,6 +9,7 @@ mod icons;
 mod input;
 mod settings;
 mod transfer;
+mod transitions;
 mod ui;
 
 use crate::Host;
@@ -57,6 +58,8 @@ struct Confirmation {
 pub struct State {
     pub host: Host,
     page: Page,
+    turn: std::cell::RefCell<Option<transitions::Turn>>,
+    mirror: transitions::Mirror,
     settings_tab: &'static str,
     input_tab: &'static str,
     data: BTreeMap<String, Value>,
@@ -80,7 +83,8 @@ pub struct State {
     dialog_value: Value,
     modal: &'static str,
     confirm: Option<Confirmation>,
-    toast: Option<(String, bool)>,
+    toast: Option<(String, Feedback)>,
+    success_generation: u64,
     sound_preview: settings::sounds::Preview,
     open: bool,
     transfer_sync: transfer::SyncState,
@@ -167,6 +171,8 @@ impl State {
         if self.modal == "mcp-config" {
             self.modal = "";
         }
+        *self.turn.get_mut() = None;
+        self.mirror.reset();
         self.open = false;
     }
 
@@ -242,6 +248,8 @@ impl State {
             return;
         }
         if page != self.page {
+            *self.turn.get_mut() = (self.open && self.datum("settings").is_object())
+                .then(|| transitions::Turn::between(self.page, page));
             if self.page == Page::Printers {
                 self.call("quiet", "observe_print_jobs", json!({"enabled":false}));
             }
@@ -396,7 +404,17 @@ impl State {
     }
 
     fn feedback(&mut self, message: impl Into<String>, error: bool) {
-        self.toast = Some((message.into(), error));
+        let kind = if error {
+            Feedback::Error
+        } else {
+            self.success_generation = self.success_generation.wrapping_add(1);
+            Feedback::Success(self.success_generation)
+        };
+        self.toast = Some((message.into(), kind));
+    }
+
+    fn inform(&mut self, message: impl Into<String>) {
+        self.toast = Some((message.into(), Feedback::Info));
     }
 
     pub(crate) fn poll(&mut self, dt: f64, tx: &mut Tx) -> bool {
@@ -444,7 +462,12 @@ impl State {
             "sound-mute-changed" => self.store("get_sound_mute_until", payload),
             "web-gateway-status" => self.store("web-status", payload),
             "desktop-notification" if self.open => {
-                self.feedback(str_at(&payload, "body"), flag(&payload, "error"))
+                let body = str_at(&payload, "body");
+                if flag(&payload, "error") {
+                    self.feedback(body, true);
+                } else {
+                    self.inform(body);
+                }
             }
             "transfer-state" => {
                 if num(&payload, "revision") < num(self.datum("transfers"), "revision") {
@@ -909,15 +932,13 @@ impl State {
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let (width, height) = cx.window_size();
-    let t = Theme::new(
-        match str_at(s.datum("settings"), "theme") {
-            "dark" => true,
-            "light" => false,
-            _ => cx.env().system_dark,
-        },
-        width,
-        height,
-    );
+    let dark = match str_at(s.datum("settings"), "theme") {
+        "dark" => true,
+        "light" => false,
+        _ => cx.env().system_dark,
+    };
+    let t = Theme::new(dark, width, height);
+    let reduced = cx.is_reduced_motion();
     let body = match s.page {
         Page::Actions => actions::view(s, t),
         Page::Notifications => actions::notifications(s, t),
@@ -942,7 +963,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .grow(1.0)
                 .w_full()
                 .child(sidebar(s, t))
-                .child(body.grow(1.0).min_w(0.0).h_full()),
+                .child(transitions::page(s, t, body, reduced)),
         );
     if let Some(overlay) = match s.modal {
         "action-editor" | "action-presets" | "action-import" | "action-export" => {
@@ -991,10 +1012,15 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             },
         ));
     }
-    if let Some((message, error)) = &s.toast {
-        root = root.child(toast(t, message, *error, &s.tr("关闭")));
+    if let Some((message, kind)) = &s.toast {
+        root = root.child(toast(t, message, *kind, &s.tr("关闭")));
     }
-    root
+    if s.open && s.datum("settings").is_object() {
+        s.mirror
+            .apply(root, dark, t, reduced || cx.system_reduced_transparency())
+    } else {
+        root
+    }
 }
 
 fn titlebar(s: &State, t: Theme, maximized: bool) -> El {
@@ -1060,31 +1086,41 @@ fn titlebar(s: &State, t: Theme, maximized: bool) -> El {
 }
 
 fn sidebar(s: &State, t: Theme) -> El {
-    let mut nav = col().gap(6.0);
+    let height = if t.short {
+        44.
+    } else if t.compact {
+        48.
+    } else {
+        50.
+    };
+    let gap = 6.;
+    let mut nav = col()
+        .gap(gap)
+        .child(transitions::selection(t, s.page, height, gap));
     for (page, label, symbol) in Page::NAV {
         let active = s.page == page;
         let color = if active { t.accent_text } else { t.muted };
         let translated = s.tr(label);
         let mut item = row()
             .key(format!("nav-{symbol}"))
-            .h(if t.short {
-                44.0
-            } else if t.compact {
-                48.0
-            } else {
-                50.0
-            })
+            .h(height)
             .w_full()
             .gap(10.0)
             .center_y()
             .radius(12.0)
             .px(12.0)
-            .hover(t.hover)
+            .hover(t.accent.alpha(if active { 0.028 } else { 0.05 }))
+            .press(t.accent.alpha(0.09))
+            .focus_ring(1.5, 2., t.accent)
             .role("button")
             .label(translated.clone())
             .tab_index(0)
             .on_press(move |s: &mut State| s.navigate(page))
-            .child(icon(symbol, 21.0, color, active))
+            .child(
+                icon(symbol, 21.0, color, active)
+                    .scale(if active { 1.06 } else { 1. })
+                    .scale_motion(rune::Spring::new(0.26, 0.32)),
+            )
             .child(
                 label_text(
                     translated,
@@ -1095,9 +1131,6 @@ fn sidebar(s: &State, t: Theme) -> El {
                 .grow(1.0)
                 .min_w(0.0),
             );
-        if active {
-            item = item.fill(t.accent_soft);
-        }
         let count = s.desktop["unreadNotificationCount"].as_u64().unwrap_or(0);
         if page == Page::Notifications && count > 0 {
             let label = if count > 99 {
@@ -1178,7 +1211,7 @@ fn sidebar(s: &State, t: Theme) -> El {
                 .px(12.0)
                 .center_y()
                 .gap(11.0)
-                .child(logo(24.0))
+                .child(crate::motion::brand(logo(24.0)))
                 .child(label_text("ArcRelay", 18.0, 680.0, t.text)),
         )
         .child(el().h(if t.short {

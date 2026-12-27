@@ -1,4 +1,5 @@
 use super::*;
+use crate::motion::MotionExt;
 mod workspace;
 
 const TABS: [(&str, &str, &str); 7] = [
@@ -228,9 +229,16 @@ pub(super) fn view(s: &State, t: Theme) -> El {
         .min_h(0.)
         .child(header)
         .child(line(t))
-        .child(scroller(col().w_full().px(32.).pt(16.).pb(12.).child(content)).grow(1.));
+        .child(
+            scroller(col().w_full().px(32.).pt(16.).pb(12.).child(content))
+                .key(format!("input-content-{tab}"))
+                .fold_in()
+                .grow(1.),
+        );
     if menu {
         let mut options = card(t)
+            .key("input-section-menu")
+            .sheet_in()
             .w(212.)
             .padding(6.)
             .gap(2.)
@@ -428,6 +436,8 @@ fn workspace(s: &State, t: Theme) -> El {
     root = root.child(footer);
     if menu {
         let options = card(t)
+            .key("input-layout-menu")
+            .sheet_in()
             .w(196.)
             .padding(6.)
             .gap(2.)

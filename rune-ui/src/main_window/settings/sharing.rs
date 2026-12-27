@@ -651,6 +651,7 @@ pub(crate) fn dialog(s: &State, t: Theme) -> El {
     }
     col()
         .absolute(0.0, 0.0)
+        .transition(rune::Transition::none())
         .w_full()
         .h_full()
         .center()
@@ -659,6 +660,7 @@ pub(crate) fn dialog(s: &State, t: Theme) -> El {
         .child(
             col()
                 .key(s.modal)
+                .sheet_in()
                 .w(620.0_f32.min(t.width - 48.0))
                 .max_h((t.height - 48.0).max(240.0))
                 .min_h(0.0)
@@ -1440,6 +1442,8 @@ mod tests {
             rune::try_run_windows_with_args(
                 rune::RunOptions::default(),
                 vec![
+                    "--at".into(),
+                    "1.0".into(),
                     "--snap".to_owned(),
                     output.display().to_string(),
                     "--theme".to_owned(),

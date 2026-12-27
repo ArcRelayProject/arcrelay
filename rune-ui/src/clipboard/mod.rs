@@ -3602,6 +3602,48 @@ mod native_tests {
     }
 
     #[test]
+    fn filter_indicator_follows_the_last_click_without_moving_hit_targets() {
+        for reduced in [false, true] {
+            let (mut runtime, _commands) = runtime();
+            runtime.set_system_reduced_motion(reduced);
+            runtime.frame(0.);
+            let text = runtime.find("clipboard-filter-text").unwrap();
+            let favorites = runtime.find("clipboard-filter-favorite").unwrap();
+            for (target, expected) in [(favorites, Filter::Favorites), (text, Filter::Text)] {
+                runtime.pointer_down(target.0, target.1);
+                runtime.pointer_up(target.0, target.1);
+                runtime.frame(1. / 60.);
+                assert_eq!(runtime.state.filter, expected);
+                if reduced {
+                    assert_eq!(runtime.find("clipboard-filter-highlight"), Some(target));
+                }
+            }
+            for _ in 0..40 {
+                runtime.frame(1. / 60.);
+            }
+            assert_eq!(runtime.find("clipboard-filter-highlight"), Some(text));
+            assert_eq!(runtime.find("clipboard-filter-favorite"), Some(favorites));
+        }
+    }
+
+    #[test]
+    fn switching_to_collections_unmounts_history_on_the_first_frame() {
+        let (mut rt, _commands) = runtime();
+        assert!(rt.find(LIST_KEY).is_some());
+        let (x, y) = rt.find("clipboard-filter-collection").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1. / 60.);
+        assert_eq!(rt.state.filter, Filter::Collections);
+        assert!(!rt.elements().iter().any(|e| {
+            e.key.as_deref() == Some(LIST_KEY)
+                || e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("clipboard-row-"))
+        }));
+    }
+
+    #[test]
     fn wheel_updates_shortcuts_without_moving_the_keyboard_selection() {
         let (mut runtime, _commands) = runtime();
         runtime.wheel(250., 350., -2000.);

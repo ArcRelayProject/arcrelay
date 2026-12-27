@@ -170,9 +170,11 @@ fn rule_row(s: &State, t: Theme, rule: &Value, current: bool, index: usize) -> E
     };
     let label = format!("{} → {}", trigger_label(s, trigger), summary(s, rule));
     let mut item = col()
+        .key(format!("automation-rule-{select}"))
         .w_full()
         .radius(10.0)
         .fill(if current { t.selected_row } else { t.surface })
+        .tint_motion()
         .border(
             1.0,
             if current {
@@ -243,7 +245,7 @@ fn rule_row(s: &State, t: Theme, rule: &Value, current: bool, index: usize) -> E
                 ),
         );
     if open {
-        item = item.child(row_menu(s, t, rule));
+        item = item.child(row_menu(s, t, rule).key("automation-rule-menu").fold_in());
     }
     if let Some(issue) = list(&s.datum("automation-list-issues")[index]).first() {
         let rule = rule.clone();
@@ -451,9 +453,12 @@ pub(super) fn dashboard(s: &State, t: Theme) -> El {
     );
     if let Some(rule) = selected {
         layout = layout.child(el().w(1.0).h_full().fill(t.border)).child(
-            col()
-                .w(if t.narrow { 225.0 } else { 252.0 })
-                .child(scroller(details(s, t, rule)).grow(1.0)),
+            col().w(if t.narrow { 225.0 } else { 252.0 }).child(
+                scroller(details(s, t, rule))
+                    .key(format!("automation-rule-details-{}", str_at(rule, "id")))
+                    .fold_in()
+                    .grow(1.0),
+            ),
         );
     }
     layout

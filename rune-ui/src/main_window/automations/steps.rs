@@ -660,6 +660,7 @@ fn step_card(s: &State, t: Theme, step: &Value, index: usize, count: usize) -> E
                 .justify_center()
                 .radius(6.0)
                 .hover(t.danger.alpha(0.12))
+                .jelly()
                 .label(numbered(s, "删除动作 {index}", index))
                 .role("button")
                 .on_press(move |s: &mut State| s.delete_editor_step(index))
@@ -1076,7 +1077,12 @@ pub(super) fn tool_panel(s: &State, t: Theme) -> Option<El> {
                     })),
             )
             .child(line(t))
-            .child(scroller(col().w_full().padding(13.0).child(contents)).grow(1.0)),
+            .child(
+                scroller(col().w_full().padding(13.0).child(contents))
+                    .key(format!("automation-step-tools-{mode}"))
+                    .fold_in()
+                    .grow(1.0),
+            ),
     )
 }
 

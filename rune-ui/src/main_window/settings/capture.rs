@@ -115,6 +115,7 @@ fn picker(
         .border(1.0, t.strong_border)
         .fill(t.raised)
         .focus_border(t.accent)
+        .jelly()
         .role("combobox")
         .label(label)
         .disabled(!enabled)
@@ -886,6 +887,8 @@ pub(crate) fn dialog(s: &State, t: Theme) -> El {
     let panel_width = (t.width - 48.0).clamp(390.0, 944.0);
     let sidebar_width = (panel_width * 0.36).clamp(166.0, 324.0);
     let panel = col()
+        .key("sensitive-rules-dialog")
+        .sheet_in()
         .w(panel_width)
         .max_w((t.width - 24.0).max(0.0))
         .max_h((t.height - 48.0).max(0.0))
@@ -983,6 +986,7 @@ pub(crate) fn dialog(s: &State, t: Theme) -> El {
     };
     col()
         .absolute(0.0, 0.0)
+        .transition(rune::Transition::none())
         .w_full()
         .h_full()
         .fill(rune::hex("#1c1e25").unwrap().alpha(0.34))

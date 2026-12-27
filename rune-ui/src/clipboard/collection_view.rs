@@ -4,23 +4,28 @@ use super::{
     icons::icon,
     view::{Palette, button, edit_field, field, icon_button, label},
 };
+use crate::motion::MotionExt;
 use rune::{El, ScrollSpec, col, el, row};
 use serde_json::json;
 
 pub(super) fn view(s: &State, p: Palette) -> El {
     if let Some(draft) = &s.collection.draft {
-        return editor(s, p, draft);
+        return editor(s, p, draft).key("collection-editor").fold_in();
     }
     if let Some(capture) = &s.collection.capture {
-        return capture_view(s, p, capture);
+        return capture_view(s, p, capture)
+            .key("collection-capture")
+            .fold_in();
     }
     if let Some(template) = s.collection.templates {
-        return templates(s, p, template);
+        return templates(s, p, template)
+            .key("collection-templates")
+            .fold_in();
     }
     if s.collection.sync {
-        return sync(s, p);
+        return sync(s, p).key("collection-sync").fold_in();
     }
-    list(s, p)
+    list(s, p).transition(rune::Transition::none())
 }
 
 fn shell(p: Palette) -> El {
@@ -278,6 +283,7 @@ fn collection_card(s: &State, p: Palette, record: &Collection) -> El {
     let menu_id = record.id.clone();
     let mut card = col()
         .key(format!("clipboard-collection-{}", record.id))
+        .transition(rune::Transition::none())
         .w_full()
         .radius(10.0)
         .fill(p.raised)
@@ -309,7 +315,15 @@ fn collection_card(s: &State, p: Palette, record: &Collection) -> El {
                         .min_w(0.0)
                         .max_lines(1),
                 )
-                .child(icon(if expanded { "down" } else { "right" }, 15.0, p.muted))
+                .child(
+                    icon("right", 15.0, p.muted)
+                        .rotate(if expanded {
+                            std::f32::consts::FRAC_PI_2
+                        } else {
+                            0.0
+                        })
+                        .rotate_motion(rune::Spring::new(0.21, 0.08)),
+                )
                 .on_press(move |s: &mut State| s.collection_open(&id))
                 .on_secondary_press(move |s: &mut State, _, _| {
                     s.collection.menu = Some(menu_id.clone())
@@ -317,7 +331,7 @@ fn collection_card(s: &State, p: Palette, record: &Collection) -> El {
         )
         .child(tools);
     if state.menu.as_ref() == Some(&record.id) {
-        let mut menu = row().w_full().px(8.0).pb(7.0).gap(5.0);
+        let mut menu = row().w_full().px(8.0).pb(7.0).gap(5.0).sheet_in();
         if let Some(app) = &s.target {
             let id = record.id.clone();
             let app = app.id.clone();
@@ -370,6 +384,9 @@ fn collection_card(s: &State, p: Palette, record: &Collection) -> El {
             .as_ref()
             .map_or(s.tr("当前应用", "Current app"), |app| app.name.as_str());
         let mut values = col()
+            .key("collection-values")
+            .fold_in()
+            .instant_changes()
             .w_full()
             .gap(6.0)
             .padding(9.0)
@@ -494,6 +511,7 @@ fn templates(s: &State, p: Palette, chosen: usize) -> El {
             row()
                 .w_full()
                 .min_h(53.0)
+                .tint_motion()
                 .center_y()
                 .gap(9.0)
                 .px(9.0)

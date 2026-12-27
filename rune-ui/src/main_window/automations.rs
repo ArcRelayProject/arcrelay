@@ -1,4 +1,5 @@
 use super::*;
+use crate::motion::MotionExt;
 
 pub(super) mod criteria;
 mod dashboard;
@@ -692,8 +693,12 @@ fn keyed_field(s: &State, t: Theme, key: String, label: String, multi: bool) -> 
 pub(super) fn view(s: &State, t: Theme) -> El {
     match s.modal {
         "automation-editor" => return editor::edit(s, t),
-        "automation-check" => return editor::check(s, t),
-        "automation-templates" => return editor::templates(s, t),
+        "automation-check" => return editor::check(s, t).key("automation-check").fold_in(),
+        "automation-templates" => {
+            return editor::templates(s, t)
+                .key("automation-templates")
+                .fold_in();
+        }
         "automation-trial" if flag(s.datum("automation-trial"), "fromEditor") => {
             return editor::edit(s, t);
         }
@@ -704,7 +709,9 @@ pub(super) fn view(s: &State, t: Theme) -> El {
     }
     let source = list(s.datum("automations"));
     if s.dialog_value["automationsPage"] == "activity" && s.modal.is_empty() {
-        return history::activities(s, t);
+        return history::activities(s, t)
+            .key("automation-history")
+            .fold_in();
     }
     let awaiting = list(s.datum("activities"))
         .iter()
@@ -730,31 +737,37 @@ pub(super) fn view(s: &State, t: Theme) -> El {
         .px(16.0),
     );
     let padding = if t.narrow { 18.0 } else { 32.0 };
-    let root = col().min_w(0.0).min_h(0.0).px(padding).child(
-        row()
-            .w_full()
-            .center_y()
-            .gap(12.0)
-            .pt(28.0)
-            .pb(37.0)
-            .child(
-                col()
-                    .min_w(0.0)
-                    .grow(1.0)
-                    .gap(9.0)
-                    .child(heading(t, s.tr("自动化"), 28.0))
-                    .child(
-                        label_text(
-                            s.tr("让重复的小事，按你的节奏完成。"),
-                            15.0,
-                            400.0,
-                            t.secondary,
-                        )
-                        .wrap(),
-                    ),
-            )
-            .child(controls),
-    );
+    let root = col()
+        .key("automation-dashboard")
+        .transition(rune::Transition::none())
+        .min_w(0.0)
+        .min_h(0.0)
+        .px(padding)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(12.0)
+                .pt(28.0)
+                .pb(37.0)
+                .child(
+                    col()
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .gap(9.0)
+                        .child(heading(t, s.tr("自动化"), 28.0))
+                        .child(
+                            label_text(
+                                s.tr("让重复的小事，按你的节奏完成。"),
+                                15.0,
+                                400.0,
+                                t.secondary,
+                            )
+                            .wrap(),
+                        ),
+                )
+                .child(controls),
+        );
     if !source.is_empty() {
         return root.child(dashboard::dashboard(s, t));
     }
@@ -886,6 +899,13 @@ fn template_tiles(s: &State, t: Theme) -> El {
                         .gap(13.0)
                         .radius(11.0)
                         .hover(t.hover)
+                        .hover_border(hue.alpha(0.40))
+                        .hover_radius(15.0)
+                        .press_scale(0.986)
+                        .press_motion(
+                            rune::Curve::tween(0.07, rune::Easing::EASE_OUT),
+                            rune::Spring::new(0.24, 0.20),
+                        )
                         .label(title.clone())
                         .role("button")
                         .on_press(move |s: &mut State| s.use_template(kind))

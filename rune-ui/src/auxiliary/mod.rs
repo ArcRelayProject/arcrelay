@@ -14,6 +14,7 @@ use rune::{Color, Cx, El, KeyEvent, Pixels, SurfaceFit, TextStyle, Tx, el, row, 
 use serde_json::Value;
 
 use crate::Host;
+use crate::motion::MotionExt;
 use icons::icon;
 
 #[derive(Default)]
@@ -311,8 +312,8 @@ impl Palette {
         Self {
             dark,
             text: choose("#20222a", "#f3f4f8"),
-            secondary: choose("#707382", "#b8bbc7"),
-            muted: choose("#6f7280", "#9296a5"),
+            secondary: choose("#636675", "#b8bbc7"),
+            muted: choose("#6a6e7c", "#9296a5"),
             surface: choose("#ffffff", "#1c1e24"),
             soft: choose("#f8f9fc", "#15171c"),
             sunken: choose("#f3f4f8", "#181a20"),
@@ -322,10 +323,10 @@ impl Palette {
             strong_border: choose("#dedfe7", "#444854"),
             accent: choose("#5b5ff0", "#7c82ff"),
             accent_soft: choose("#f0f0ff", "#292b52"),
-            success: choose("#36b96b", "#52c981"),
+            success: choose("#16814b", "#52c981"),
             warning: choose("#a96800", "#f0b868"),
             warning_soft: choose("#fff8e8", "#352b20"),
-            danger: choose("#e34a4a", "#ff7474"),
+            danger: choose("#c53642", "#ff7474"),
             danger_soft: choose("#fff1f2", "#38242b"),
             backdrop: choose("#1c1e37", "#08090c").alpha(if dark { 0.62 } else { 0.34 }),
         }
@@ -370,7 +371,7 @@ fn button(
         .child(label(caption.clone(), 12.0, 650.0, color))
         .label(caption);
     if enabled {
-        base.hover(hover).on_press(action).focusable(true)
+        base.hover(hover).jelly().on_press(action).focusable(true)
     } else {
         base.disabled(true).opacity(0.48)
     }
@@ -397,7 +398,11 @@ fn toolbar_button(
             .child(label(caption, 12.0, 400.0, p.secondary))
     };
     if enabled {
-        control.hover(p.hover).focusable(true).on_press(action)
+        control
+            .hover(p.hover)
+            .jelly()
+            .focusable(true)
+            .on_press(action)
     } else {
         control.disabled(true).opacity(0.45)
     }

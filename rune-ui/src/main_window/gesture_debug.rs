@@ -1096,6 +1096,8 @@ mod tests {
         ] {
             let path = out.join(format!("{scene}.png"));
             let args = vec![
+                "--at".into(),
+                "1.0".into(),
                 "--snap".to_owned(),
                 path.display().to_string(),
                 "--tree".into(),

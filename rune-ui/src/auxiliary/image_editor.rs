@@ -14,6 +14,7 @@ use super::{
     editor::{modal, notice},
     from_rgba, icon, label, picker, toolbar_button,
 };
+use crate::motion::MotionExt;
 use crate::{Host, Preview};
 
 const MAX_HISTORY: usize = 24;
@@ -1129,12 +1130,14 @@ pub(super) fn view(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
                     .center()
                     .gap(2.0)
                     .radius(8.0)
+                    .tint_motion()
+                    .jelly()
                     .fill(if select {
                         p.accent_soft
                     } else {
                         Color::TRANSPARENT
                     })
-                    .hover(p.hover)
+                    .hover(if select { p.accent_soft } else { p.hover })
                     .disabled(!ready)
                     .label(name)
                     .focusable(ready)
@@ -1376,6 +1379,7 @@ fn properties(s: &State, p: Palette, properties_width: f32, height: f32) -> El {
                             .hover(p.hover)
                             .border(1.0, p.strong_border)
                             .label(caption)
+                            .jelly()
                             .focusable(ready)
                             .expanded(e.color_picker_open)
                             .disabled(!ready)

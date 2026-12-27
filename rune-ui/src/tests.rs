@@ -328,6 +328,8 @@ fn capture_native_scenes() {
             let stem = format!("{surface}-{theme}");
             let path = output.join(format!("{stem}.png"));
             let args = vec![
+                "--at".into(),
+                "1.0".into(),
                 "--snap".to_owned(),
                 path.display().to_string(),
                 "--tree".into(),

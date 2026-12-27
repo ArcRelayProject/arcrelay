@@ -99,6 +99,7 @@ fn picker(
         .fill(t.surface)
         .hover(t.hover)
         .focus_border(t.accent)
+        .jelly()
         .role("combobox")
         .label(label)
         .child(
@@ -233,7 +234,8 @@ fn choice_card(
             },
         )
         .fill(if chosen { t.accent_soft } else { t.surface })
-        .hover(t.hover)
+        .tint_motion()
+        .hover(if chosen { t.accent_soft } else { t.hover })
         .role("button")
         .label(title)
         .disabled(!enabled)
@@ -344,7 +346,9 @@ fn choose_category(s: &State, t: Theme, current: &str) -> El {
                     .gap(6.0)
                     .radius(8.0)
                     .fill(if active { t.accent_soft } else { t.surface })
-                    .hover(t.hover)
+                    .tint_motion()
+                    .hover(if active { t.accent_soft } else { t.hover })
+                    .jelly()
                     .border(
                         1.0,
                         if active {
@@ -385,7 +389,7 @@ pub(super) fn trigger(s: &State, t: Theme) -> El {
         .min_w(0.0)
         .gap(22.0)
         .child(choose_category(s, t, current))
-        .child(editor)
+        .child(editor.key(format!("criteria-editor-{current}")).fold_in())
         .child(
             el().key(format!("criteria-mounted-{current}"))
                 .size(0.0, 0.0)

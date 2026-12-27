@@ -1,4 +1,5 @@
 use super::*;
+use crate::motion::{self, MotionExt};
 
 const TYPES: [(&str, &str); 12] = [
     ("LaunchApp", "启动应用"),
@@ -543,6 +544,7 @@ pub(super) fn view(s: &State, t: Theme) -> El {
         let name = action_display(s, action);
         let group = s.tr(str_at(action, "group"));
         let selected = s.selected_action == key;
+        let running = flag(action, "isRunning");
         let activate = key.clone();
         table = table.child(line(t)).child(
             row()
@@ -559,12 +561,8 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                 .gap(14.0)
                 .px(16.0)
                 .fill(if selected { t.selected_row } else { t.raised })
-                .hover(t.hover)
-                .child(if selected {
-                    el().w(3.0).h_full().fill(t.accent).absolute(0.0, 0.0)
-                } else {
-                    el().w(0.0).absolute(0.0, 0.0)
-                })
+                .hover(if selected { t.selected_row } else { t.hover })
+                .child(selection_rail(t, selected, "action-selection"))
                 .child(
                     row()
                         .h_full()
@@ -614,9 +612,16 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                         .min_w(82.0)
                 })
                 .child(
-                    icon_button(t, s.tr("运行动作"), "Play", move |s| {
-                        s.run_action(for_run.clone())
-                    })
+                    icon_button(
+                        t,
+                        s.tr(if running {
+                            "停止动作"
+                        } else {
+                            "运行动作"
+                        }),
+                        if running { "Stop" } else { "Play" },
+                        move |s| s.run_action(for_run.clone()),
+                    )
                     .size(34.0, 34.0)
                     .px(0.0)
                     .fill(t.raised)
@@ -720,19 +725,27 @@ pub(super) fn view(s: &State, t: Theme) -> El {
         let for_edit = action.clone();
         let action_id = id(action);
         let output = s.datum("action-output");
-        let status = s.tr(if flag(action, "isRunning") {
-            "运行中"
-        } else {
-            "就绪"
-        });
+        let running = flag(action, "isRunning");
+        let status = s.tr(if running { "运行中" } else { "就绪" });
+        let tone = if running { t.accent_text } else { t.success };
         let detail_description = description(s, action);
-        let status_chip = row()
+        let mut status_chip = row()
             .h(24.0)
             .center_y()
             .px(9.0)
             .radius(12.0)
-            .fill(t.success.alpha(0.12))
-            .child(label_text(&status, 11.0, 660.0, t.success));
+            .fill(tone.alpha(0.12))
+            .tint_motion();
+        if running {
+            status_chip = status_chip.child(motion::rim(
+                1.0,
+                12.0,
+                t.accent.alpha(0.18),
+                t.accent,
+                t.accent_soft,
+            ));
+        }
+        let status_chip = status_chip.child(label_text(&status, 11.0, 660.0, tone));
         let shortcut = if action["global_shortcut"].is_null() {
             s.tr("添加全局快捷键")
         } else {
@@ -763,6 +776,7 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                     .gap(4.0)
                     .center_y()
                     .role("button")
+                    .jelly()
                     .label(shortcut.clone())
                     .on_press(move |s: &mut State| s.edit_action(Some(for_shortcut.clone())))
                     .child(icon("Plus", 14.0, t.accent, false))
@@ -775,7 +789,7 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                 row()
                     .gap(7.0)
                     .center_y()
-                    .child(el().size(7.0, 7.0).radius(4.0).fill(t.success))
+                    .child(el().size(7.0, 7.0).radius(4.0).fill(tone).tint_motion())
                     .child(copy(t, &status)),
             ));
         let mut content = col()
@@ -807,13 +821,13 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                     .child(
                         button_icon(
                             t,
-                            s.tr(if flag(action, "isRunning") {
+                            s.tr(if running {
                                 "停止动作"
                             } else {
                                 "运行动作"
                             }),
                             Button::Outline,
-                            "Play",
+                            if running { "Stop" } else { "Play" },
                             move |s| s.run_action(for_run.clone()),
                         )
                         .h(42.0),
@@ -906,6 +920,7 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                 s.call("quiet", "observe_action_output", json!({"actionId":null}));
             },
         )
+        .key(format!("action-detail-{}", s.selected_action))
     } else {
         col()
             .w(t.detail_width)
@@ -993,6 +1008,8 @@ fn notice_icon(t: Theme, entry: &Value, large: bool) -> El {
         _ => ("FileText", rune::Color::srgb(0x3478d8)),
     };
     let size = if large { 72.0 } else { 42.0 };
+    let glyph_size = if large { 30.0 } else { 23.0 };
+    let glyph = icon(symbol, glyph_size, color, false);
     row()
         .size(size, size)
         .center_y()
@@ -1004,7 +1021,11 @@ fn notice_icon(t: Theme, entry: &Value, large: bool) -> El {
             color.alpha(0.09)
         })
         .border(1.0, color.alpha(0.18))
-        .child(icon(symbol, if large { 30.0 } else { 23.0 }, color, false))
+        .child(if large && entry["kind"] == "task_completed" {
+            motion::sparkle(glyph, glyph_size, color)
+        } else {
+            glyph
+        })
 }
 
 fn notice_columns(content: El, source: El, status: El, time: El) -> [El; 4] {
@@ -1080,15 +1101,11 @@ pub(super) fn notifications(s: &State, t: Theme) -> El {
                 .gap(14.0)
                 .center_y()
                 .fill(if chosen { t.selected_row } else { t.surface })
-                .hover(t.hover)
+                .hover(if chosen { t.selected_row } else { t.hover })
                 .label(title.clone())
                 .role("button")
                 .on_press(move |s: &mut State| s.selected_notification.clone_from(&key))
-                .child(el().absolute(0.0, 0.0).w(3.0).h_full().fill(if chosen {
-                    t.accent
-                } else {
-                    rune::Color::TRANSPARENT
-                }))
+                .child(selection_rail(t, chosen, "notification-selection"))
                 .children(notice_columns(
                     row()
                         .center_y()
@@ -1315,6 +1332,8 @@ pub(super) fn notifications(s: &State, t: Theme) -> El {
             .disabled(busy),
         );
         col()
+            .key(format!("notification-detail-{}", s.selected_notification))
+            .fold_in()
             .w(t.detail_width)
             .h_full()
             .min_h(0.0)

@@ -1,4 +1,5 @@
 use super::*;
+use crate::motion::MotionExt;
 mod agents;
 use agents::agent;
 pub(super) mod capture;
@@ -253,16 +254,19 @@ fn choices(
         .map(|(_, label)| *label)
         .unwrap_or(current);
     let toggle = row()
+        .key(format!("preference-{key}"))
         .w(if t.narrow { 157. } else { 190. })
         .h(36.)
         .center_y()
         .px(12.)
         .gap(7.)
         .role("button")
+        .expanded(open)
         .label(s.tr(title))
         .radius(9.)
         .fill(t.raised)
         .hover(t.hover)
+        .jelly()
         .border(1., if open { t.accent } else { t.strong_border })
         .on_press(move |s: &mut State| {
             s.store(
@@ -276,12 +280,24 @@ fn choices(
                 .grow(1.)
                 .min_w(0.),
         )
-        .child(icon("CaretDown", 15., t.muted, false));
-    let item = setting_row(t, setting_icon(key), s.tr(title), s.tr(description), toggle);
+        .child(
+            icon("CaretDown", 15., t.muted, false)
+                .rotate(if open { std::f32::consts::PI } else { 0. })
+                .rotate_motion(rune::Curve::tween(0.16, rune::Easing::EASE_OUT)),
+        );
+    let item = col().w_full().child(setting_row(
+        t,
+        setting_icon(key),
+        s.tr(title),
+        s.tr(description),
+        toggle,
+    ));
     if !open {
         return item;
     }
     let choices = card(t)
+        .key(format!("preference-options-{key}"))
+        .sheet_in()
         .w(190.)
         .padding(5.)
         .box_shadow(panel_shadow(t))
@@ -311,9 +327,7 @@ fn choices(
                     el()
                 })
         }));
-    col()
-        .child(item)
-        .child(row().justify_end().pr(18.).pb(8.).child(choices))
+    item.child(row().justify_end().pr(18.).pb(8.).child(choices))
 }
 
 fn text_setting(
@@ -414,12 +428,15 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                         .children(TABS.into_iter().map(|(key, label)| {
                             let label = s.tr(label);
                             let current = active == key;
+                            let marker = el().w_full().h(2.0);
                             col()
+                                .key(format!("settings-tab-{key}"))
                                 .min_h(43.0)
                                 .gap(20.0)
                                 .px(1.0)
                                 .justify_end()
                                 .role("tab")
+                                .checked(current)
                                 .label(label.clone())
                                 .on_press(move |s: &mut State| {
                                     s.data.remove("shortcut-capture");
@@ -433,11 +450,17 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                                     if current { 650.0 } else { 400.0 },
                                     if current { t.accent_text } else { t.muted },
                                 ))
-                                .child(el().w_full().h(2.0).fill(if current {
-                                    t.accent
+                                .child(if current {
+                                    marker
+                                        .key(format!("settings-underline-{key}"))
+                                        .fill(t.accent)
+                                        .radius(1.0)
+                                        .matched("settings-underline")
+                                        .matched_in_place()
+                                        .matched_motion(rune::Spring::new(0.26, 0.12))
                                 } else {
-                                    rune::Color::TRANSPARENT
-                                }))
+                                    marker
+                                })
                         })),
                 )
                 .child(line(t)),
@@ -455,6 +478,8 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                     .w_full()
                     .child(content),
             )
+            .key(format!("settings-content-{active}"))
+            .fold_in()
             .grow(1.0),
         )
 }
@@ -662,9 +687,17 @@ fn connection(s: &State, t: Theme) -> El {
         let grants = list(&pending["grants"]);
         let selection = list(s.datum("pairing-grants"));
         let mut banner = card(t)
+            .key("pairing-request")
             .fill(t.accent_soft)
             .padding(14.0)
             .gap(9.0)
+            .child(crate::motion::rim(
+                1.0,
+                14.0,
+                t.accent.alpha(0.26),
+                t.accent,
+                t.accent_soft,
+            ))
             .child(strong(t, s.tr("有新的配对请求")))
             .child(strong(t, str_at(pending, "deviceName")))
             .child(chip(t, str_at(pending, "pairingCode")));
@@ -737,6 +770,7 @@ fn connection(s: &State, t: Theme) -> El {
             });
             let name = name.to_owned();
             row()
+                .key(format!("device-{key}"))
                 .w_full()
                 .h(76.0)
                 .center_y()
@@ -748,19 +782,12 @@ fn connection(s: &State, t: Theme) -> El {
                 } else {
                     rune::Color::TRANSPARENT
                 })
-                .hover(t.hover)
+                .tint_motion()
+                .hover(if selected { t.accent_soft } else { t.hover })
                 .label(name.clone())
                 .role("button")
                 .on_press(move |s: &mut State| s.selected_device.clone_from(&key))
-                .child(if selected {
-                    el().absolute(0.0, 0.0)
-                        .w(3.0)
-                        .h_full()
-                        .radius(3.0)
-                        .fill(t.accent)
-                } else {
-                    el().absolute(0.0, 0.0)
-                })
+                .child(selection_rail(t, selected, "device-marker"))
                 .child(
                     row()
                         .size(38.0, 38.0)
@@ -892,7 +919,19 @@ fn connection(s: &State, t: Theme) -> El {
     } else {
         "离线"
     });
+    let device_icon = icon(
+        if local_device {
+            "DesktopTower"
+        } else {
+            "DeviceMobile"
+        },
+        29.0,
+        t.accent,
+        false,
+    );
     let mut detail = col()
+        .key(format!("device-detail-{selected_id}"))
+        .fold_in()
         .grow(1.0)
         .min_w(0.0)
         .gap(14.0)
@@ -910,16 +949,11 @@ fn connection(s: &State, t: Theme) -> El {
                         .justify_center()
                         .radius(9.0)
                         .fill(t.accent_soft)
-                        .child(icon(
-                            if local_device {
-                                "DesktopTower"
-                            } else {
-                                "DeviceMobile"
-                            },
-                            29.0,
-                            t.accent,
-                            false,
-                        )),
+                        .child(if available && !local_device {
+                            crate::motion::sparkle(device_icon, 29.0, t.success)
+                        } else {
+                            device_icon
+                        }),
                 )
                 .child(
                     col()
@@ -1335,6 +1369,54 @@ pub(super) fn dialog(s: &State, t: Theme) -> El {
 mod tests {
     use super::*;
     use crate::protocol::Request;
+
+    #[test]
+    fn tab_changes_retarget_the_underline_and_leave_only_the_current_content() {
+        for reduced in [false, true] {
+            let mut state = State {
+                page: Page::Settings,
+                settings_tab: "general",
+                ..Default::default()
+            };
+            state.store("settings", json!({"language":"zhCn","theme":"light"}));
+            let mut rt = rune::Runtime::new(
+                state,
+                crate::main_window::view,
+                (1180., 760.),
+                rune::Env::new(false, 1.),
+            );
+            rt.set_system_reduced_motion(reduced);
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(1. / 60.);
+            for tab in ["screenshot", "connection", "general"] {
+                // Runtime::click settles motion first. Dispatch real pointer events
+                // so the next click arrives while the previous tab is still moving.
+                let (x, y) = rt.find(&format!("settings-tab-{tab}")).unwrap();
+                rt.pointer_move(x, y);
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(1. / 60.);
+                assert_eq!(rt.state.settings_tab, tab);
+                let key = format!("settings-underline-{tab}");
+                let marker = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some(&key) && !e.exiting)
+                    .unwrap();
+                assert_eq!(marker.flying, !reduced);
+            }
+            for _ in 0..90 {
+                if !rt.frame(1. / 60.) {
+                    break;
+                }
+            }
+            assert!(!rt.animating());
+            assert!(rt.find("preference-theme").is_some());
+            assert!(rt.find("settings-content-screenshot").is_none());
+            assert!(rt.find("settings-content-connection").is_none());
+        }
+    }
 
     #[test]
     fn privacy_identity_handles_missing_paths_and_distinct_apps_with_the_same_name() {

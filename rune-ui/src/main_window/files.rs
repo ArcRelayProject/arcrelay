@@ -5,6 +5,7 @@ use std::{
 };
 
 use super::*;
+use crate::motion::MotionExt;
 
 impl State {
     pub(super) fn apply_file_state(&mut self, value: Value) {
@@ -338,7 +339,7 @@ impl State {
                 edits.push(args);
             }
             self.store("file-edits", json!(edits));
-            self.feedback(self.tr("编辑后将自动同步回远程设备"), false);
+            self.inform(self.tr("编辑后将自动同步回远程设备"));
         }
     }
 
@@ -614,6 +615,7 @@ pub(super) fn view(s: &State, t: Theme) -> El {
             let name = str_at(share, "name");
             nav = nav.child(
                 row()
+                    .key(format!("file-share-{key}"))
                     .w_full()
                     .h(31.0)
                     .px(6.0)
@@ -624,13 +626,21 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                     .label(name.to_owned())
                     .role("button")
                     .on_press(move |s: &mut State| s.open_share(key.clone(), writable))
+                    .child(
+                        icon("CaretRight", 12.0, t.muted, false)
+                            .rotate(if active {
+                                std::f32::consts::FRAC_PI_2
+                            } else {
+                                0.0
+                            })
+                            .rotate_motion(rune::Spring::new(0.21, 0.08)),
+                    )
                     .child(icon(
-                        if active { "CaretDown" } else { "CaretRight" },
-                        12.0,
-                        t.muted,
+                        if active { "FolderOpen" } else { "Folder" },
+                        15.0,
+                        if active { t.accent_text } else { t.muted },
                         false,
                     ))
-                    .child(icon("Folder", 15.0, t.muted, false))
                     .child(label_text(name, 12.0, 450.0, t.secondary).max_lines(1)),
             );
             if active {
@@ -708,6 +718,7 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                 .fill(t.raised)
                 .border(1.0, t.strong_border)
                 .hover(t.hover)
+                .jelly()
                 .label(s.tr("选择设备"))
                 .role("button")
                 .on_press(|s: &mut State| s.modal = "file-devices")
@@ -967,11 +978,7 @@ pub(super) fn view(s: &State, t: Theme) -> El {
             ("size", "大小", 69.0),
         ] {
             let active = s.file_sort == key || (s.file_sort.is_empty() && key == "modified");
-            let sort = if s.file_sort_direction == "ascending" {
-                "ArrowUp"
-            } else {
-                "ArrowDown"
-            };
+            let ascending = s.file_sort_direction == "ascending";
             let cell = row()
                 .h(32.0)
                 .px(5.0)
@@ -988,7 +995,9 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                     t.secondary,
                 ))
                 .child(if active {
-                    icon(sort, 13.0, t.secondary, false)
+                    icon("ArrowDown", 13.0, t.accent_text, false)
+                        .rotate(if ascending { std::f32::consts::PI } else { 0.0 })
+                        .rotate_motion(rune::Curve::tween(0.17, rune::Easing::EASE_OUT))
                 } else {
                     el()
                 });
@@ -1098,6 +1107,8 @@ fn file_activity(s: &State, t: Theme) -> El {
         format!("{} · {active}", s.tr("传输任务"))
     };
     let panel = card(t)
+        .key("file-activity")
+        .sheet_in()
         .w(350.0)
         .clip_rounded(12.0)
         .box_shadow(panel_shadow(t));
@@ -1108,6 +1119,7 @@ fn file_activity(s: &State, t: Theme) -> El {
             .px(11.0)
             .gap(7.0)
             .center_y()
+            .hover(t.hover)
             .role("button")
             .label(s.tr(if collapsed { "展开" } else { "收起" }))
             .on_press(move |s: &mut State| {
@@ -1116,12 +1128,11 @@ fn file_activity(s: &State, t: Theme) -> El {
             .child(icon("ListBullets", 16.0, t.secondary, false))
             .child(strong(t, heading).grow(1.0))
             .child(copy(t, s.tr(if collapsed { "展开" } else { "收起" })))
-            .child(icon(
-                if collapsed { "CaretUp" } else { "CaretDown" },
-                13.0,
-                t.muted,
-                false,
-            )),
+            .child(
+                icon("CaretDown", 13.0, t.muted, false)
+                    .rotate(if collapsed { std::f32::consts::PI } else { 0.0 })
+                    .rotate_motion(rune::Curve::tween(0.17, rune::Easing::EASE_OUT)),
+            ),
     );
     if !collapsed {
         let sorted = tasks
@@ -1134,10 +1145,11 @@ fn file_activity(s: &State, t: Theme) -> El {
             let total = num(task, "totalBytes");
             let current = num(task, "bytesTransferred");
             let progress = (current as f32 / total.max(1) as f32).clamp(0.0, 1.0);
-            let tone = if task["status"] == "failed" {
-                t.danger
-            } else {
-                t.accent
+            let tone = match str_at(task, "status") {
+                "failed" => t.danger,
+                "completed" => t.success,
+                "cancelled" => t.muted,
+                _ => t.accent,
             };
             let caption = match str_at(task, "status") {
                 "failed" => str_at(task, "error").to_owned(),
@@ -1155,6 +1167,7 @@ fn file_activity(s: &State, t: Theme) -> El {
             };
             panel = panel.child(line(t)).child(
                 row()
+                    .key(format!("file-transfer-{id}"))
                     .h(57.0)
                     .px(11.0)
                     .gap(8.0)
@@ -1184,8 +1197,9 @@ fn file_activity(s: &State, t: Theme) -> El {
                                     .h(3.0)
                                     .clip_rounded(2.0)
                                     .fill(t.border)
-                                    .child(el().grow(progress).h_full().fill(tone))
-                                    .child(el().grow(1.0 - progress).h_full()),
+                                    .child(
+                                        el().w_frac(progress).h_full().fill(tone).progress_motion(),
+                                    ),
                             ),
                     )
                     .child(if active {
@@ -1490,6 +1504,11 @@ fn file_entry(s: &State, t: Theme, entry: &Value, grid: bool, details: bool) -> 
     } else {
         t.surface
     };
+    let hover = if selected || drag_over {
+        t.selected_row
+    } else {
+        t.hover
+    };
     let drop_hover = drop_path.clone();
     let drop = move |node: El| {
         if !folder || !s.file_writable {
@@ -1565,7 +1584,7 @@ fn file_entry(s: &State, t: Theme, entry: &Value, grid: bool, details: bool) -> 
                 .gap(7.0)
                 .radius(7.0)
                 .fill(background)
-                .hover(t.hover)
+                .hover(hover)
                 .label(name.clone())
                 .role("button")
                 .on_press(select)
@@ -1584,7 +1603,7 @@ fn file_entry(s: &State, t: Theme, entry: &Value, grid: bool, details: bool) -> 
         .gap(8.0)
         .px(12.0)
         .fill(background)
-        .hover(t.hover)
+        .hover(hover)
         .child(file_checkbox(t, s.tr("选择"), selected, move |s| {
             s.select_file(checkbox_path.clone(), true)
         }))
@@ -1784,7 +1803,8 @@ fn printer_row(t: Theme, title: &str, caption: String, control: El, shared: bool
         .gap(14.0)
         .center_y()
         .fill(if shared { t.selected_row } else { t.raised })
-        .hover(t.hover)
+        .hover(if shared { t.selected_row } else { t.hover })
+        .tint_motion()
         .child(printer_icon(t, 42.0))
         .child(
             col()
@@ -1819,6 +1839,7 @@ pub(super) fn printers(s: &State, t: Theme) -> El {
         .fill(t.accent_soft)
         .border(1.0, t.accent.alpha(0.42))
         .hover(t.selected_row)
+        .jelly()
         .role("button")
         .label(print_jobs.clone())
         .on_press(|s: &mut State| {
@@ -2086,7 +2107,15 @@ fn print_jobs_dialog(s: &State, t: Theme) -> El {
     let received = s.print_tab != "sent";
     let jobs = list(&activity[if received { "received" } else { "sent" }]);
     let loading = s.datum("print-jobs-loading").as_bool().unwrap_or(false);
-    let mut rows = col().w_full().gap(11.0);
+    let mut rows = col()
+        .key(if received {
+            "print-received"
+        } else {
+            "print-sent"
+        })
+        .fold_in()
+        .w_full()
+        .gap(11.0);
     if jobs.is_empty() {
         let (title, description) = if loading {
             ("正在读取打印任务…", "")
@@ -2137,7 +2166,13 @@ fn print_jobs_dialog(s: &State, t: Theme) -> El {
         } else {
             timestamp
         };
+        let job_key = if received {
+            format!("received-{}", str_at(job, "id"))
+        } else {
+            format!("sent-{}", num(job, "localJobId"))
+        };
         let mut entry = card(t)
+            .key(job_key)
             .padding(16.0)
             .gap(13.0)
             .child(
@@ -2158,12 +2193,13 @@ fn print_jobs_dialog(s: &State, t: Theme) -> El {
             )
             .child(
                 col().pl(50.0).child(
-                    row()
-                        .w_full()
-                        .h(5.0)
-                        .radius(4.0)
-                        .fill(t.sunken)
-                        .child(el().w_frac(progress).h_full().radius(4.0).fill(color)),
+                    row().w_full().h(5.0).radius(4.0).fill(t.sunken).child(
+                        el().w_frac(progress)
+                            .h_full()
+                            .radius(4.0)
+                            .fill(color)
+                            .progress_motion(),
+                    ),
                 ),
             );
         let error = str_at(job, "failureMessage");
@@ -2202,6 +2238,8 @@ fn print_jobs_dialog(s: &State, t: Theme) -> El {
                     .radius(9.0)
                     .fill(if active { t.raised } else { t.sunken })
                     .border(1.0, if active { t.border } else { t.sunken })
+                    .tint_motion()
+                    .jelly()
                     .role("tab")
                     .label(text.clone())
                     .on_press(move |s: &mut State| s.print_tab = key)
@@ -2220,10 +2258,10 @@ fn print_jobs_dialog(s: &State, t: Theme) -> El {
                     .child(chip(t, list(&activity[key]).len().to_string()))
             }),
         );
-    col().key("print-activity-dialog").absolute(0.0,0.0).w_full().h_full()
+    col().key("print-activity-dialog").transition(rune::Transition::none()).absolute(0.0,0.0).w_full().h_full()
         .fill(rune::Color::srgb(0x1c1e25).alpha(0.34)).center()
         .child(col().w(720.0).h(500.0).max_h(700.0).radius(20.0).border(1.0,t.strong_border).clip_rounded(20.0)
-            .fill(t.raised).modal(true,|s:&mut State|s.modal="").role("dialog").label(title.clone())
+            .fill(t.raised).sheet_in().modal(true,|s:&mut State|s.modal="").role("dialog").label(title.clone())
             .child(col().px(26.0).pt(24.0).pb(18.0).gap(18.0)
                 .child(row().gap(9.0).center_y()
                     .child(col().gap(6.0).grow(1.0).min_w(0.0).child(heading(t,title,24.0))

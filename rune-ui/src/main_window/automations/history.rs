@@ -282,6 +282,7 @@ fn picker(
         .fill(t.raised)
         .border(1.0, t.strong_border)
         .focus_border(t.accent)
+        .jelly()
         .role("combobox")
         .label(title)
         .child(
@@ -382,7 +383,7 @@ fn activity_row(s: &State, t: Theme, activity: &Value, selected: bool) -> El {
         .gap(14.0)
         .radius(if selected { 8.0 } else { 0.0 })
         .fill(if selected { t.accent_soft } else { t.surface })
-        .hover(t.hover)
+        .hover(if selected { t.accent_soft } else { t.hover })
         .border(
             1.0,
             if selected {
@@ -635,14 +636,18 @@ fn disclosure(
             .center_y()
             .gap(6.0)
             .role("button")
+            .expanded(open)
             .label(label)
             .hover(t.hover)
-            .child(icon(
-                if open { "CaretDown" } else { "CaretRight" },
-                13.0,
-                t.secondary,
-                false,
-            ))
+            .child(
+                icon("CaretRight", 13.0, t.secondary, false)
+                    .rotate(if open {
+                        std::f32::consts::FRAC_PI_2
+                    } else {
+                        0.0
+                    })
+                    .rotate_motion(rune::Curve::tween(0.16, rune::Easing::EASE_OUT)),
+            )
             .child(label_text(title, 13.0, 550.0, t.text))
             .on_press(move |s: &mut State| {
                 let mut shown = s.datum(DETAILS).clone();
@@ -651,7 +656,7 @@ fn disclosure(
             }),
     );
     if open {
-        section = section.child(body());
+        section = section.child(body().fold_in());
     }
     section
 }

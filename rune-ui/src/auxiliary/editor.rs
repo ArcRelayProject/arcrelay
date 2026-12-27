@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use super::{
     ButtonStyle, Palette, State, app_icon, button, c, icon, label, picker, toolbar_button,
 };
+use crate::motion::MotionExt;
 use crate::{Host, Preview};
 
 #[derive(Deserialize)]
@@ -877,7 +878,11 @@ fn save_button(
         .child(icon("Copy", 17.0, rune::Color::WHITE))
         .child(label(caption, 13.0, 550.0, rune::Color::WHITE));
     if enabled {
-        control.hover(c("#4f53e8")).on_press(action).focusable(true)
+        control
+            .hover(c("#4f53e8"))
+            .jelly()
+            .on_press(action)
+            .focusable(true)
     } else {
         control.disabled(true).opacity(0.45)
     }
@@ -886,12 +891,14 @@ fn save_button(
 pub(super) fn modal(p: Palette, title: &str, caption: &str, actions: El) -> El {
     col()
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .transition(rune::Transition::none())
         .fill(p.backdrop)
         .center()
         .occludes(true)
         .child(
             col()
                 .w(435.0)
+                .sheet_in()
                 .max_w(460.0)
                 .padding(24.0)
                 .gap(14.0)
@@ -936,6 +943,7 @@ fn field(edit: &TextEdit, title: &str, p: Palette) -> El {
 fn toggle(caption: &str, checked: bool, p: Palette, action: impl Fn(&mut State) + 'static) -> El {
     let check = el()
         .size(13.0, 13.0)
+        .tint_motion()
         .radius(3.0)
         .center()
         .border(1.0, if checked { p.accent } else { p.strong_border });
@@ -962,7 +970,12 @@ fn text_editor(s: &State, p: Palette, window_width: f32) -> El {
     let e = &s.editor;
     let frozen = e.frozen();
     let edit = e.mode != Mode::Preview;
-    let mut tabs = row().gap(3.0).padding(3.0).radius(10.0).fill(p.sunken);
+    let mut tabs = row()
+        .role("tablist")
+        .gap(3.0)
+        .padding(3.0)
+        .radius(10.0)
+        .fill(p.sunken);
     for (mode, name) in [
         (Mode::Edit, "编辑"),
         (Mode::Preview, "预览"),
@@ -970,24 +983,39 @@ fn text_editor(s: &State, p: Palette, window_width: f32) -> El {
         (Mode::Diff, "修改对比"),
     ] {
         let active = e.mode == mode;
+        let mut tab = row()
+            .key(name)
+            .h(32.0)
+            .px(if window_width <= 800.0 { 11.0 } else { 16.0 })
+            .center()
+            .radius(7.0)
+            .role("tab")
+            .checked(active)
+            .label(name)
+            .focusable(true)
+            .hover(if active {
+                rune::Color::TRANSPARENT
+            } else {
+                p.hover
+            })
+            .jelly()
+            .on_press(move |s: &mut State| s.editor.set_mode(mode, &s.host));
+        if active {
+            // While the highlight moves through adjacent tabs it belongs below their text.
+            tab = tab.paint_order(-1).child(
+                el().key("editor-mode-selection")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .matched("editor-mode")
+                    .matched_in_place()
+                    .matched_motion(rune::Spring::new(0.23, 0.09))
+                    .radius(7.0)
+                    .fill(p.surface)
+                    .a11y_hidden(),
+            );
+        }
         tabs = tabs.child(
-            row()
-                .h(32.0)
-                .px(if window_width <= 800.0 { 11.0 } else { 16.0 })
-                .center()
-                .radius(7.0)
-                .role("tab")
-                .checked(active)
-                .label(name)
-                .focusable(true)
-                .fill(if active {
-                    p.surface
-                } else {
-                    rune::Color::TRANSPARENT
-                })
-                .hover(if active { p.surface } else { p.hover })
-                .on_press(move |s: &mut State| s.editor.set_mode(mode, &s.host))
-                .child(label(
+            tab.child(
+                label(
                     name,
                     13.0,
                     if active { 600.0 } else { 400.0 },
@@ -996,7 +1024,9 @@ fn text_editor(s: &State, p: Palette, window_width: f32) -> El {
                     } else {
                         p.secondary
                     },
-                )),
+                )
+                .key("editor-mode-label"),
+            ),
         );
     }
     let toolbar = row()
@@ -1128,6 +1158,8 @@ fn text_editor(s: &State, p: Palette, window_width: f32) -> El {
         .child(sub);
     if e.show_find && edit {
         let mut search = row()
+            .key("editor-find-bar")
+            .fold_in()
             .w_full()
             .px(24.0)
             .py(6.0)

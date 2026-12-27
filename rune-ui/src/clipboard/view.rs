@@ -2,6 +2,7 @@ use super::{
     Action, Completion, Filter, Item, Kind, LIST_KEY, MenuPage, SEARCH_KEY, ScrollRequest, State,
     TimelineRequest, code_like, collection_view, icons::icon, toggle,
 };
+use crate::motion::MotionExt;
 use chrono::{Local, TimeZone};
 use rune::{
     Color, Cx, El, Key, ScrollSpec, SurfaceFit, TextEdit, TextStyle, Tx, col, el, row, text,
@@ -51,8 +52,8 @@ impl Palette {
         let pick = |light, dark_color| color(if dark { dark_color } else { light });
         Self {
             text: pick("#24262d", "#f3f4f8"),
-            secondary: pick("#737681", "#b8bbc7"),
-            muted: pick("#8a8d99", "#9296a5"),
+            secondary: pick("#636675", "#b8bbc7"),
+            muted: pick("#6a6e7c", "#9296a5"),
             accent: pick("#5b5ff0", "#7c82ff"),
             accent_strong: pick("#4f53e8", "#a7aaff"),
             accent_soft: pick("#f0f0ff", "#292b52"),
@@ -63,7 +64,7 @@ impl Palette {
             soft: pick("#f8f9fc", "#181a20"),
             sunken: pick("#f7f7fa", "#15171c"),
             hover: pick("#f2f2f7", "#292c34"),
-            danger: pick("#d54848", "#ff7474"),
+            danger: pick("#c53642", "#ff7474"),
             danger_soft: pick("#fff2f2", "#38242b"),
             overlay: pick("#f7f7fa", "#15171c").alpha(0.68),
             dark,
@@ -107,6 +108,7 @@ pub(super) fn button(
         ))
         .on_press(action);
     element
+        .jelly()
         .disabled(!enabled)
         .opacity(if enabled { 1.0 } else { 0.48 })
 }
@@ -241,6 +243,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         collection_view::view(s, p)
     } else {
         let main = col()
+            .transition(rune::Transition::none())
             .w_full()
             .h_full()
             .child(header(s, p))
@@ -327,6 +330,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if !s.notice.is_empty() {
         root = root.child(
             row()
+                .key("clipboard-notice")
+                .sheet_in()
                 .pin(Some(14.0), None, Some(14.0), Some(60.0))
                 .center()
                 .child(
@@ -453,6 +458,8 @@ fn header(s: &State, p: Palette) -> El {
         18.0,
         s.pinned,
     )
+    .jelly()
+    .tint_motion()
     .on_press(State::toggle_pinned);
     row()
         .key("clipboard-header")
@@ -516,6 +523,7 @@ fn header(s: &State, p: Palette) -> El {
         .child(
             icon_control(p, "search", s.tr("搜索", "Search"), 34.0, 20.0, false)
                 .fill(p.soft)
+                .jelly()
                 .border(1.0, p.border)
                 .on_press(|s: &mut State, tx: &mut Tx| {
                     s.focus_search(Some(tx), false);
@@ -560,23 +568,39 @@ fn filters(s: &State, p: Palette) -> El {
             20.0,
         ),
     ];
+    const SLOT: f32 = 40.0;
+    const INSET: f32 = 3.0;
+    let index = group
+        .iter()
+        .position(|entry| entry.0 == s.filter)
+        .unwrap_or_default();
+    // Only the highlight stretches. The six hit targets stay put while it travels.
     let choices = row()
+        .role("tablist")
         .center_y()
-        .padding(3.0)
+        .padding(INSET)
         .radius(12.0)
         .border(1.0, p.border)
         .fill(p.raised)
+        .child(
+            el().key("clipboard-filter-highlight")
+                .absolute(INSET + SLOT * index as f32, INSET)
+                .size(SLOT, SLOT)
+                .radius(9.0)
+                .fill(p.accent_soft)
+                .border(1.0, p.accent.alpha(0.48))
+                .lead(rune::Spring::new(0.19, 0.0), rune::Spring::new(0.25, 0.0))
+                .a11y_hidden(),
+        )
         .children(group.into_iter().map(|(filter, symbol, caption, size)| {
             let active = s.filter == filter;
-            icon_control(p, symbol, caption, 40.0, size, active)
-                .border(
-                    1.0,
-                    if active {
-                        p.accent.alpha(0.48)
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                )
+            icon_control(p, symbol, caption, SLOT, size, active)
+                .key(format!("clipboard-filter-{symbol}"))
+                .role("tab")
+                .checked(active)
+                .fill(Color::TRANSPARENT)
+                .hover(if active { Color::TRANSPARENT } else { p.hover })
+                .jelly()
                 .on_press(move |s: &mut State| s.set_filter(filter))
         }));
     let mut bar = row()
@@ -626,6 +650,8 @@ fn filters(s: &State, p: Palette) -> El {
                 },
             )
             .hover(p.hover)
+            .tint_motion()
+            .jelly()
             .label(s.tr("更多标签", "More Labels"))
             .child(icon(
                 if active { "label-fill" } else { "label" },
@@ -638,11 +664,15 @@ fn filters(s: &State, p: Palette) -> El {
                     .min_w(0.0)
                     .max_lines(1),
             )
-            .child(icon("down", 13.0, tag_color).rotate(if s.label_menu {
-                std::f32::consts::PI
-            } else {
-                0.0
-            }));
+            .child(
+                icon("down", 13.0, tag_color)
+                    .rotate(if s.label_menu {
+                        std::f32::consts::PI
+                    } else {
+                        0.0
+                    })
+                    .rotate_motion(rune::Spring::new(0.21, 0.08)),
+            );
         if !narrow && !s.labels.is_empty() {
             tags = tags.child(
                 row()
@@ -773,6 +803,7 @@ fn history(s: &State, p: Palette, env: rune::Env) -> El {
     let mut contents = col().w_full().px(10.0).pt(8.0).pb(12.0).gap(8.0);
     let mut view = col()
         .key(LIST_KEY)
+        .transition(rune::Transition::none())
         .on_layout_tx(|s: &mut State, [_, y, _, _], _| {
             s.side.list_y = y;
             s.follow_side();
@@ -1520,6 +1551,8 @@ fn multi_tools(s: &State, p: Palette) -> El {
         ),
     ];
     let mut tools = col()
+        .key("clipboard-selection-tools")
+        .sheet_in()
         .pin(None, None, Some(14.0), Some(58.0))
         .w(132.0)
         .padding(8.0)
@@ -1543,6 +1576,7 @@ fn multi_tools(s: &State, p: Palette) -> El {
                 .radius(10.0)
                 .fill(fill)
                 .hover(fill.alpha(0.8))
+                .jelly()
                 .label(caption)
                 .child(icon(symbol, 21.0, ink))
                 .child(label(caption, 12.0, 650.0, ink).min_w(0.0).wrap())
@@ -1562,6 +1596,8 @@ fn selection_status(s: &State, p: Palette) -> El {
         format!("{len} selected · In order 1 → {len}")
     };
     row()
+        .key("clipboard-selection-count")
+        .sheet_in()
         .pin(Some(14.0), None, None, Some(64.0))
         .h(30.0)
         .center_y()
@@ -1573,7 +1609,10 @@ fn selection_status(s: &State, p: Palette) -> El {
 }
 
 fn layer() -> El {
-    col().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+    // Animate the panel only. A dismissed preview must leave with its backdrop.
+    col()
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .transition(rune::Transition::none())
 }
 
 fn dialog(p: Palette, content: El, on_close: impl Fn(&mut State) + 'static) -> El {
@@ -1587,6 +1626,7 @@ fn dialog(p: Palette, content: El, on_close: impl Fn(&mut State) + 'static) -> E
         )
         .child(
             content
+                .sheet_in()
                 .fill(p.raised)
                 .radius(14.0)
                 .border(1.0, p.strong_border)
@@ -1658,6 +1698,8 @@ fn label_dropdown(s: &State, p: Palette) -> El {
         }))
         .child(
             col()
+                .key("clipboard-label-dropdown")
+                .sheet_in()
                 .pin(None, Some(119.0), Some(10.0), None)
                 .w(310.0)
                 .padding(12.0)
@@ -2102,6 +2144,8 @@ fn context_menu(s: &State, p: Palette) -> El {
             .child(el().w_full().h(1.0).fill(p.text.alpha(0.15)))
     };
     let mut panel = col()
+        .key(format!("clipboard-menu-{:?}", menu.page))
+        .sheet_in()
         .absolute(x, y)
         .w(width)
         .max_h(window_height - 16.0)
@@ -2148,6 +2192,7 @@ fn context_menu(s: &State, p: Palette) -> El {
             .center_y()
             .gap(12.0)
             .radius(5.0)
+            .tint_motion()
             .fill(if enabled && index == menu.active {
                 p.accent_soft
             } else {

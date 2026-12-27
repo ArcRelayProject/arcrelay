@@ -1,5 +1,6 @@
 //! ArcRelay native desktop surfaces.
 mod mask;
+mod motion;
 mod preview;
 pub use mask::{MaskPixels, privacy_badge};
 pub use preview::Preview;
