@@ -549,9 +549,13 @@ impl State {
     }
 
     fn request(&mut self, request: Request, command: &str, args: Value) {
-        self.serial = self.serial.wrapping_add(1);
-        self.requests.insert(self.serial, request);
-        self.host.call(self.serial.to_string(), command, args);
+        // A late host reply from a retired panel must not resolve a request
+        // in the next panel, whose local state starts from scratch.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
+        self.requests.insert(id, request);
+        self.host.call(id.to_string(), command, args);
     }
 
     fn action(&mut self, command: &str, args: Value, completion: Completion) {
@@ -3312,6 +3316,17 @@ pub(super) fn decode_image(value: &Value) -> Option<Rendered> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_panel_replies_cannot_consume_new_requests() {
+        let mut old = State::default();
+        old.request(Request::Ignore, "clipboard_labels", Value::Null);
+        let old_tag = old.requests.keys().next().unwrap().to_string();
+        let mut new = State::default();
+        new.request(Request::Ignore, "clipboard_labels", Value::Null);
+        new.reply(old_tag, Ok(Value::Null));
+        assert_eq!(new.requests.len(), 1);
+    }
 
     #[test]
     fn quick_paste_targets_only_rows_visible_in_scrollport() {

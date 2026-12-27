@@ -33,6 +33,7 @@ fn main() {
         }
     });
     let mut post = |msg| protocol::write(&mut sink, &msg).unwrap();
+    let mut presentations = Vec::new();
     for label in [
         "clipboard",
         "clipboard",
@@ -59,10 +60,13 @@ fn main() {
                 window: source,
                 command,
                 tag,
-                ..
+                args,
             } = req
             {
                 if command == "native_test_frame" && source == label {
+                    if label == "clipboard" {
+                        presentations.push(args.as_u64().unwrap());
+                    }
                     eprintln!("{label} frame drawn in {:?}", start.elapsed());
                     break;
                 }
@@ -85,8 +89,18 @@ fn main() {
         if label.starts_with("clipboard-editor-") || label.starts_with("gaze-calibration-") {
             post(Message::Destroy { window });
         }
-        thread::sleep(Duration::from_millis(200));
+        // Keep the first two shows close together. The last show must get
+        // a fresh panel after the macOS idle deadline, with the main app alive.
+        if cfg!(target_os = "macos") && label == "clipboard" && presentations.len() == 2 {
+            thread::sleep(Duration::from_secs(31));
+        } else {
+            thread::sleep(Duration::from_millis(200));
+        }
     }
+    assert_eq!(
+        presentations,
+        [1, 2, if cfg!(target_os = "macos") { 1 } else { 3 }]
+    );
     post(Message::Quit);
     drop(sink);
     let stop = Instant::now();

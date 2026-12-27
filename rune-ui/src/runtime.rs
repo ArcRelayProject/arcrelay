@@ -137,6 +137,37 @@ fn window<S: Surface>(app: App<S>, host: Host, options: WindowOptions) -> Window
     WindowSpec::from_app(label, app).options(options)
 }
 
+fn clipboard_window(
+    requests: Sender<Request>,
+) -> (WindowSpec<clipboard::State>, AppHandle<clipboard::State>) {
+    let picker = app::<clipboard::State>("ArcRelay 剪贴板", (540., 820.));
+    // Windowless implies keep_running, which would prevent closing a hidden
+    // panel. On macOS open an independent window lazily and retire it on idle.
+    #[cfg(not(target_os = "macos"))]
+    let picker = picker.windowless();
+    let handle = picker.handle();
+    let host = Host {
+        label: "clipboard".into(),
+        requests: Some(requests),
+        previews: Some(painter(handle.clone(), clipboard::State::rendered)),
+        ..Host::default()
+    };
+    let panel = WindowOptions::launcher_panel();
+    #[cfg(target_os = "macos")]
+    let panel = panel.macos(|preset| {
+        rune::MacWindowOptions::default()
+            .nonactivating_panel(true)
+            .collection_behavior(preset.panel_collection_behavior())
+    });
+    let options = panel
+        .always_on_top(cfg!(target_os = "windows"))
+        .resizable(true)
+        .min_size((420., 560.))
+        .windows(|w| w.tool_window(true).skip_taskbar(true).no_activate(true))
+        .linux(|l| l.skip_taskbar(true));
+    (window(picker, host, options), handle)
+}
+
 fn auxiliary_window(label: &str) -> (App<auxiliary::State>, WindowOptions) {
     let simple = WindowOptions::default();
     match label {
@@ -315,14 +346,16 @@ fn route<S: Surface>(handle: AppHandle<S>) -> Deliver {
         Message::Show { payload, .. } => {
             let focus = payload["focus"].as_bool().unwrap_or(true);
             handle.update(move |s, tx| {
-                s.host()
-                    .presentation
-                    .set(s.host().presentation.get().wrapping_add(1));
+                let previous = s.host().presentation.get();
+                s.host().presentation.set(previous.wrapping_add(1));
                 if let Ok(frame) = serde_json::from_value(payload["frame"].clone()) {
                     tx.instant();
                     tx.set_window_frame(frame);
                 }
-                if payload["resume"] != true || s.host().label.starts_with("clipboard-editor-") {
+                if payload["resume"] != true
+                    || s.host().label.starts_with("clipboard-editor-")
+                    || (previous == 0 && s.host().label == "clipboard")
+                {
                     s.shown(payload);
                 }
             });
@@ -401,48 +434,85 @@ struct Endpoint {
     visible: bool,
 }
 
+const CLIPBOARD_IDLE: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct ClipboardIdle {
+    deadline: Option<Instant>,
+}
+
+impl ClipboardIdle {
+    fn observe(&mut self, message: &Message, was_visible: bool, now: Instant) {
+        match message {
+            Message::Hide { .. } if was_visible => self.deadline = Some(now + CLIPBOARD_IDLE),
+            Message::Show { .. } | Message::Destroy { .. } => self.deadline = None,
+            _ => {}
+        }
+    }
+
+    fn expired(&mut self, now: Instant) -> bool {
+        self.deadline.take_if(|at| now >= *at).is_some()
+    }
+}
+
 fn dispatch(
     main: AppHandle<main_window::State>,
-    picker: AppHandle<clipboard::State>,
+    picker: Option<AppHandle<clipboard::State>>,
     requests: Sender<Request>,
     inbox: mpsc::Receiver<Message>,
 ) {
-    let mut windows: HashMap<String, Endpoint> = HashMap::from([
-        (
-            "main".into(),
-            Endpoint {
-                deliver: route(main.clone()),
-                visible: false,
-            },
-        ),
-        (
+    let mut windows = HashMap::from([(
+        "main".to_string(),
+        Endpoint {
+            deliver: route(main.clone()),
+            visible: false,
+        },
+    )]);
+    if let Some(picker) = picker {
+        windows.insert(
             "clipboard".into(),
             Endpoint {
                 deliver: route(picker),
                 visible: false,
             },
-        ),
-    ]);
+        );
+    }
+    let mut idle = ClipboardIdle::default();
     let interval = Duration::from_millis(500);
     let mut tick = Instant::now() + interval;
     loop {
-        let input = if windows
-            .iter()
-            .any(|(label, w)| label != "main" && w.visible)
+        // One deadline on the dispatcher, even when no window needs ticks.
+        // Reopening and expiry are serialized with all window messages.
+        let now = Instant::now();
+        if idle.expired(now)
+            && let Some(panel) = windows.remove("clipboard")
         {
-            if Instant::now() >= tick {
-                for (label, w) in &windows {
-                    if label != "main" && w.visible {
-                        (w.deliver)(Message::Event {
-                            window: None,
-                            name: "tick".into(),
-                            payload: Value::Null,
-                        });
-                    }
+            (panel.deliver)(Message::Destroy {
+                window: "clipboard".into(),
+            });
+        }
+        let ticking = windows
+            .iter()
+            .any(|(label, w)| label != "main" && w.visible);
+        if ticking && now >= tick {
+            for (label, w) in &windows {
+                if label != "main" && w.visible {
+                    (w.deliver)(Message::Event {
+                        window: None,
+                        name: "tick".into(),
+                        payload: Value::Null,
+                    });
                 }
-                tick = Instant::now() + interval;
             }
-            match inbox.recv_timeout(tick.saturating_duration_since(Instant::now())) {
+            tick = now + interval;
+        }
+        let wake = idle
+            .deadline
+            .into_iter()
+            .chain(ticking.then_some(tick))
+            .min();
+        let input = if let Some(at) = wake {
+            match inbox.recv_timeout(at.saturating_duration_since(Instant::now())) {
                 Ok(msg) => msg,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(_) => Message::Quit,
@@ -499,6 +569,15 @@ fn dispatch(
                 None
             };
             main.update(move |_, _| {
+                if label == "clipboard" {
+                    let (mut spec, handle) = clipboard_window(sender);
+                    // The previous panel may still be closing on this UI turn.
+                    // The host protocol always uses the stable "clipboard" label.
+                    spec.key = format!("clipboard-{}", uuid::Uuid::new_v4());
+                    rune::open_window(spec);
+                    let _ = send.send(route(handle));
+                    return;
+                }
                 let mut host = Host {
                     label,
                     requests: Some(sender),
@@ -514,15 +593,15 @@ fn dispatch(
                     host.previews = Some(painter(handle.clone(), auxiliary::State::rendered));
                 }
                 rune::open_window(window(app, host, options));
-                let _ = send.send(handle);
+                let _ = send.send(route(handle));
             });
-            let Ok(handle) = receive.recv_timeout(Duration::from_secs(5)) else {
+            let Ok(deliver) = receive.recv_timeout(Duration::from_secs(5)) else {
                 continue;
             };
             windows.insert(
                 target.clone(),
                 Endpoint {
-                    deliver: route(handle),
+                    deliver,
                     visible: false,
                 },
             );
@@ -530,6 +609,9 @@ fn dispatch(
         let Some(w) = windows.get_mut(&target) else {
             continue;
         };
+        if cfg!(target_os = "macos") && target == "clipboard" {
+            idle.observe(&input, w.visible, Instant::now());
+        }
         let destroy = matches!(input, Message::Destroy { .. });
         match &input {
             Message::Show { .. } => w.visible = true,
@@ -592,13 +674,10 @@ pub fn run() {
                     drag_regions: true,
                 })
                 .windowless();
-            // The main window can release its backing store when hidden. Keep the
-            // shortcut panel warm so another paste does not require GPU startup.
+            // The main window releases its backing store immediately on hide.
             #[cfg(target_os = "macos")]
             let primary = primary.release_gpu_when_closed();
-            let picker = app::<clipboard::State>("ArcRelay 剪贴板", (540., 820.)).windowless();
             let main_handle = primary.handle();
-            let picker_handle = picker.handle();
             // Only the visible diagnostic or calibration page needs a periodic
             // update. With no timer requested this thread sleeps indefinitely.
             let (timer, changes) = mpsc::channel::<Option<Duration>>();
@@ -627,43 +706,23 @@ pub fn run() {
                 requests: Some(requests.clone()),
                 ..Host::default()
             };
-            let picker_host = Host {
-                label: "clipboard".into(),
-                requests: Some(requests.clone()),
-                previews: Some(painter(picker_handle.clone(), clipboard::State::rendered)),
-                ..Host::default()
+            let mut windows = vec![rune::AnyWindowSpec::from(window(
+                primary,
+                main_host,
+                WindowOptions::default()
+                    .visible(false)
+                    .min_size((920., 620.))
+                    .borderless(!cfg!(target_os = "macos")),
+            ))];
+            let picker = if cfg!(target_os = "macos") {
+                None
+            } else {
+                let (spec, handle) = clipboard_window(requests.clone());
+                windows.push(spec.into());
+                Some(handle)
             };
-            thread::spawn(move || dispatch(main_handle, picker_handle, requests, inbox));
-            let panel = WindowOptions::launcher_panel();
-            // Preserve nonactivation and Spaces behavior, but allow Rune to
-            // shrink hidden Metal drawables and discard unused image textures.
-            #[cfg(target_os = "macos")]
-            let panel = panel.macos(|preset| {
-                rune::MacWindowOptions::default()
-                    .nonactivating_panel(true)
-                    .collection_behavior(preset.panel_collection_behavior())
-            });
-            vec![
-                rune::AnyWindowSpec::from(window(
-                    primary,
-                    main_host,
-                    WindowOptions::default()
-                        .visible(false)
-                        .min_size((920., 620.))
-                        .borderless(!cfg!(target_os = "macos")),
-                )),
-                window(
-                    picker,
-                    picker_host,
-                    panel
-                        .always_on_top(cfg!(target_os = "windows"))
-                        .resizable(true)
-                        .min_size((420., 560.))
-                        .windows(|w| w.tool_window(true).skip_taskbar(true).no_activate(true))
-                        .linux(|l| l.skip_taskbar(true)),
-                )
-                .into(),
-            ]
+            thread::spawn(move || dispatch(main_handle, picker, requests, inbox));
+            windows
         },
     );
 }
@@ -671,6 +730,41 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clipboard_idle_deadline_cancels_on_reopen_and_fires_once_per_hide() {
+        let mut idle = ClipboardIdle::default();
+        let start = Instant::now();
+        let hide = Message::Hide {
+            window: "clipboard".into(),
+        };
+        let show = Message::Show {
+            window: "clipboard".into(),
+            payload: Value::Null,
+        };
+        idle.observe(&hide, false, start);
+        assert!(idle.deadline.is_none());
+        idle.observe(&hide, true, start);
+        let almost = start + CLIPBOARD_IDLE - Duration::from_millis(1);
+        assert!(!idle.expired(almost));
+        idle.observe(&show, false, almost);
+        let later = start + CLIPBOARD_IDLE;
+        assert!(!idle.expired(later));
+        idle.observe(&hide, true, later);
+        idle.observe(&hide, false, later + Duration::from_secs(1));
+        assert!(!idle.expired(later + Duration::from_secs(1)));
+        assert!(idle.expired(later + CLIPBOARD_IDLE));
+        assert!(!idle.expired(later + CLIPBOARD_IDLE));
+        idle.observe(&hide, true, later);
+        idle.observe(
+            &Message::Destroy {
+                window: "clipboard".into(),
+            },
+            false,
+            later,
+        );
+        assert!(idle.deadline.is_none());
+    }
+
     #[test]
     fn clear_supersedes_queued_html_and_coalesces_selection() {
         let mut queue = Pending::default();
