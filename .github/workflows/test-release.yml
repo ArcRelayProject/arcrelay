@@ -7,6 +7,10 @@ on:
         description: "Build both macOS targets on Intel when the ARM64 pool is unavailable"
         type: boolean
         default: false
+      keep_draft_on_failure:
+        description: "Retain the unpublished draft and verified uploads to retry individual build jobs"
+        type: boolean
+        default: false
       sniptra_release:
         description: "Optional exact Sniptra release tag for rebuilding"
         type: string
@@ -287,7 +291,11 @@ jobs:
       - metadata
       - build
       - publish
-    if: ${{ always() && needs.metadata.result == 'success' && needs.publish.result != 'success' }}
+    # A retry reuses the release ID from metadata. Keep it only when requested
+    # and only for an incomplete build. Failed publication still runs cleanup.
+    if: >-
+      always() && needs.metadata.result == 'success' && needs.publish.result != 'success' &&
+      !(inputs.keep_draft_on_failure && needs.build.result != 'success')
     runs-on: ubuntu-22.04
     env:
       GH_TOKEN: ${{ github.token }}
