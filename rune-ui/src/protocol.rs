@@ -17,13 +17,10 @@ pub mod sound {
     pub fn mute_reason(
         enabled: bool,
         volume: u64,
-        privacy_muted: bool,
         temporarily_muted: bool,
     ) -> Option<&'static str> {
         if !enabled {
             Some(DISABLED)
-        } else if privacy_muted {
-            Some(PRIVACY)
         } else if temporarily_muted {
             Some(TEMPORARY)
         } else if volume == 0 {

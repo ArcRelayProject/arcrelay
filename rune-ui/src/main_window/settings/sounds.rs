@@ -1,10 +1,19 @@
 use super::*;
 use crate::protocol::sound;
 
+const MAIN: &str = "main";
+
+#[derive(Default)]
+pub(in crate::main_window) struct Preview {
+    generation: u64,
+    target: &'static str,
+    error: Option<String>,
+    expanded: bool,
+}
+
 fn preview_hint(reason: &str) -> &'static str {
     match reason {
         sound::DISABLED => "提示音已关闭。",
-        sound::PRIVACY => "投屏隐私已自动静音，暂时无法试听。",
         sound::TEMPORARY => "提示音已暂停，将自动恢复。",
         sound::ZERO_VOLUME => "请调高提示音音量后再试听。",
         "audio device did not respond" => "无法播放提示音，请检查音频输出设备。",
@@ -21,7 +30,6 @@ impl State {
         sound::mute_reason(
             flag(sounds, "enabled"),
             num(sounds, "volume"),
-            flag(sounds, "muteDuringPrivacy") && flag(&self.desktop["privacy"], "active"),
             self.sounds_muted(),
         )
     }
@@ -52,9 +60,37 @@ impl State {
         false
     }
 
-    pub(in crate::main_window) fn sound_preview_reply(&mut self, result: Result<Value, String>) {
+    fn audition(&mut self, target: &'static str) {
+        if self.sound_preview_block().is_some() {
+            return;
+        }
+        let generation = self.sound_preview.generation.wrapping_add(1);
+        self.sound_preview = Preview {
+            generation,
+            target,
+            ..Preview::default()
+        };
+        let event = if target == MAIN {
+            "actionSucceeded"
+        } else {
+            target
+        };
+        self.call(
+            format!("sound-preview:{generation}"),
+            "preview_sound",
+            json!({"event":event}),
+        );
+    }
+
+    pub(in crate::main_window) fn sound_preview_reply(
+        &mut self,
+        id: &str,
+        result: Result<Value, String>,
+    ) {
+        if id.parse() != Ok(self.sound_preview.generation) {
+            return;
+        }
         if let Err(error) = result {
-            // A second click or a change to the volume can cancel a pending cue.
             if matches!(
                 error.as_str(),
                 "sound was superseded" | "sound was superseded or muted"
@@ -62,19 +98,97 @@ impl State {
             {
                 return;
             }
-            self.feedback(self.tr(preview_hint(&error)), true);
+            self.sound_preview.error = Some(error);
         }
     }
 }
 
-fn preview_button(s: &State, t: Theme, kind: Button, event: &'static str) -> El {
-    button_icon(t, s.tr("试听"), kind, "Play", move |s| {
-        if s.sound_preview_block().is_none() {
-            s.call("sound-preview", "preview_sound", json!({"event":event}));
-        }
-    })
-    .key(format!("sound-preview-{event}"))
-    .disabled(s.sound_preview_block().is_some())
+fn preview_button(s: &State, t: Theme, kind: Button, target: &'static str) -> El {
+    button_icon(t, s.tr("试听"), kind, "Play", move |s| s.audition(target))
+        .key(format!("sound-preview-{target}"))
+        .disabled(s.sound_preview_block().is_some())
+}
+
+fn with_preview_error(s: &State, t: Theme, target: &'static str, control: El) -> El {
+    let item = col()
+        .key(format!("sound-row-{target}"))
+        .w_full()
+        .child(control);
+    let preview = &s.sound_preview;
+    let Some(error) = preview
+        .error
+        .as_deref()
+        .filter(|_| preview.target == target)
+    else {
+        return item;
+    };
+    let expanded = preview.expanded;
+    let mut content = col()
+        .min_w(0.)
+        .grow(1.)
+        .gap(4.)
+        .child(label_text(s.tr("试听失败"), 14., 650., t.text))
+        .child(copy(t, s.tr(preview_hint(error))).color(t.text));
+    if expanded {
+        content = content.child(
+            copy(t, error)
+                .w_full()
+                .selectable(true)
+                .key("sound-error-detail"),
+        );
+    }
+    let mut actions = row().gap(6.).center_y().shrink_by(0.);
+    if !matches!(
+        error,
+        sound::DISABLED | sound::TEMPORARY | sound::ZERO_VOLUME
+    ) {
+        actions = actions.child(
+            button(
+                t,
+                s.tr(if expanded { "收起" } else { "详细信息" }),
+                Button::Quiet,
+                |s| {
+                    s.sound_preview.expanded = !s.sound_preview.expanded;
+                },
+            )
+            .key("sound-error-toggle"),
+        );
+    }
+    actions = actions
+        .child(
+            button(t, s.tr("重试"), Button::Secondary, move |s| {
+                s.audition(target)
+            })
+            .key("sound-error-retry")
+            .disabled(s.sound_preview_block().is_some()),
+        )
+        .child(
+            icon_button(t, s.tr("关闭"), "X", |s| s.sound_preview.error = None)
+                .key("sound-error-close"),
+        );
+    let alert = row()
+        .key("sound-preview-error")
+        .role("alert")
+        .w_full()
+        .center_y()
+        .gap(12.)
+        .px(14.)
+        .py(12.)
+        .radius(10.)
+        .fill(t.danger.alpha(0.07))
+        .border(1., t.danger.alpha(0.22))
+        .on_mount(|_: &mut State, tx| tx.scroll_into_view("sound-preview-error"))
+        .child(icon("WarningCircle", 21., t.danger, false).shrink_by(0.))
+        .child(content)
+        .child(actions);
+    item.child(
+        col()
+            .key("preview-feedback")
+            .w_full()
+            .px(14.)
+            .pb(14.)
+            .child(alert),
+    )
 }
 
 pub(super) fn notifications(s: &State, t: Theme) -> El {
@@ -98,17 +212,22 @@ pub(super) fn notifications(s: &State, t: Theme) -> El {
     let mut audio = card(t);
     for &(key, label, _) in SOUNDS {
         let value = flag(sounds, key);
-        audio = audio.child(line(t)).child(item_row(
+        audio = audio.child(line(t)).child(with_preview_error(
+            s,
             t,
-            s.tr(label),
-            "",
-            row()
-                .gap(8.0)
-                .center_y()
-                .child(preview_button(s, t, Button::Quiet, key))
-                .child(switch(t, s.tr(label), value, move |s| {
-                    s.patch(json!({"sounds":{key:!value}}))
-                })),
+            key,
+            item_row(
+                t,
+                s.tr(label),
+                "",
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(preview_button(s, t, Button::Quiet, key))
+                    .child(switch(t, s.tr(label), value, move |s| {
+                        s.patch(json!({"sounds":{key:!value}}))
+                    })),
+            ),
         ));
     }
     for rule in list(s.datum("automations")) {
@@ -164,22 +283,32 @@ pub(super) fn notifications(s: &State, t: Theme) -> El {
         },
     )
     .disabled(!enabled);
+    let description = block.map(preview_hint).unwrap_or_else(|| {
+        if quiet && flag(&s.desktop["privacy"], "active") {
+            "投屏隐私已暂停自动提示音，仍可手动试听。"
+        } else {
+            "操作确认与重要结果使用轻提示音"
+        }
+    });
     let methods = card(t)
-        .child(setting_row(
+        .child(with_preview_error(
+            s,
             t,
-            "SpeakerHigh",
-            s.tr("提示音"),
-            s.tr(block
-                .map(preview_hint)
-                .unwrap_or("操作确认与重要结果使用轻提示音")),
-            row()
-                .gap(12.)
-                .center_y()
-                .child(volume(s, t).disabled(!enabled))
-                .child(preview_button(s, t, Button::Secondary, "actionSucceeded"))
-                .child(switch(t, s.tr("启用声音反馈"), enabled, move |s| {
-                    s.patch(json!({"sounds":{"enabled":!enabled}}))
-                })),
+            MAIN,
+            setting_row(
+                t,
+                "SpeakerHigh",
+                s.tr("提示音"),
+                s.tr(description),
+                row()
+                    .gap(12.)
+                    .center_y()
+                    .child(volume(s, t).disabled(!enabled))
+                    .child(preview_button(s, t, Button::Secondary, MAIN))
+                    .child(switch(t, s.tr("启用声音反馈"), enabled, move |s| {
+                        s.patch(json!({"sounds":{"enabled":!enabled}}))
+                    })),
+            ),
         ))
         .child(line(t))
         .child(setting_row(
@@ -270,7 +399,7 @@ pub(super) fn notifications(s: &State, t: Theme) -> El {
             t,
             "SpeakerSlash",
             s.tr("投屏隐私时自动静音"),
-            s.tr("隐私模式开启时暂停声音反馈，包括试听。"),
+            s.tr("暂停自动提示音，手动试听仍会播放。"),
             switch(t, s.tr("投屏隐私时自动静音"), quiet, move |s| {
                 s.patch(json!({"sounds":{"muteDuringPrivacy":!quiet}}))
             })
@@ -451,7 +580,7 @@ mod tests {
 
     #[cfg(feature = "headless")]
     #[test]
-    fn privacy_blocks_previews_until_unmuted_and_device_errors_fit_the_toast() {
+    fn privacy_allows_previews_and_errors_stay_with_the_clicked_control() {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut s = State {
             host: Host {
@@ -470,52 +599,92 @@ mod tests {
             rune::Env::new(false, 1.),
         );
         rt.frame(0.);
-        let key = "sound-preview-actionSucceeded";
+        let key = "sound-preview-main";
         let els = rt.elements();
         assert!(
             els.iter()
-                .any(|e| e.key.as_deref() == Some(key) && e.disabled)
+                .any(|e| e.key.as_deref() == Some(key) && !e.disabled)
         );
         assert!(
             els.iter()
-                .any(|e| e.text.as_deref() == Some(preview_hint(sound::PRIVACY)))
+                .any(|e| e.text.as_deref() == Some("投屏隐私已暂停自动提示音，仍可手动试听。"))
         );
-        let (x, y) = rt.find(key).unwrap();
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(0.01);
-        assert!(!rx.try_iter().any(
-            |r| matches!(r,crate::protocol::Request::Call {command,..} if command=="preview_sound")
-        ));
-        rt.update(|s, _| s.event("privacy-state", json!({"active":false})));
-        rt.frame(0.02);
+        let next_preview = || {
+            rx.try_iter()
+                .find_map(|request| match request {
+                    crate::protocol::Request::Call {
+                        command, tag, args, ..
+                    } if command == "preview_sound" => {
+                        assert_eq!(args["event"], "actionSucceeded");
+                        Some(tag)
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
         rt.click(key);
-        assert!(rx.try_iter().any(|r| matches!(r,crate::protocol::Request::Call {command,tag,..} if command=="preview_sound" && tag=="sound-preview")));
-        rt.update(|s, _| {
-            s.reply(
-                "sound-preview".into(),
-                Err("audio output unavailable: mock".into()),
-            )
-        });
-        rt.frame(0.03);
+        let tag = next_preview();
+        let failure = "audio output unavailable: mock";
+        rt.update(|s, _| s.reply(tag, Err(failure.into())));
+        rt.frame(0.02);
         let els = rt.elements();
-        let [x, y, w, h] = els
-            .iter()
-            .find(|e| e.key.as_deref() == Some("main-toast"))
-            .unwrap()
-            .rect;
-        assert!(w >= 400. && h < 80. && x + w <= 1180.);
-        let [cx, cy, cw, ch] = els
-            .iter()
-            .find(|e| e.key.as_deref() == Some("main-toast-close"))
-            .unwrap()
-            .rect;
-        assert!(cx >= x && cy >= y && cx + cw <= x + w && cy + ch <= y + h);
+        let rect = |key: &str| {
+            els.iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap()
+                .rect
+        };
+        let [x, y, w, h] = rect("sound-preview-error");
+        let [_, button_y, _, button_h] = rect(key);
+        assert!(
+            w > 600. && h < 100. && y >= button_y + button_h && y + h < 760.,
+            "alert {:?}, button {:?}",
+            rect("sound-preview-error"),
+            rect(key)
+        );
+        for k in [
+            "sound-error-close",
+            "sound-error-retry",
+            "sound-error-toggle",
+        ] {
+            let [cx, cy, cw, ch] = rect(k);
+            assert!(cx >= x && cy >= y && cx + cw <= x + w && cy + ch <= y + h);
+        }
         assert!(
             els.iter()
                 .any(|e| e.text.as_deref() == Some("无法播放提示音，请检查音频输出设备。"))
         );
-        rt.click("main-toast-close");
         assert!(rt.state.toast.is_none());
+        rt.click("sound-error-toggle");
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some(failure))
+        );
+        rt.click("sound-error-retry");
+        let retry = next_preview();
+        assert!(rt.find("sound-preview-error").is_none());
+        rt.click(key);
+        let latest = next_preview();
+        rt.update(|s, _| {
+            s.reply(retry, Err(failure.into()));
+            assert!(s.sound_preview.error.is_none());
+            s.reply(latest, Err(failure.into()));
+        });
+        rt.frame(0.04);
+        rt.click("sound-error-close");
+        assert!(rt.state.sound_preview.error.is_none());
+        rt.update(|s, _| {
+            s.event(
+                "sound-mute-changed",
+                json!(chrono::Utc::now().timestamp_millis() + 3600000),
+            )
+        });
+        rt.frame(0.05);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some(key) && e.disabled)
+        );
     }
 }

@@ -56,10 +56,14 @@ impl State {
         if let Some(reason) = arcrelay_rune_ui::protocol::sound::mute_reason(
             self.preferences.enabled,
             self.preferences.volume.into(),
-            self.preferences.mute_during_privacy && privacy,
             self.muted_until.is_some_and(|(until, _)| now < until),
         ) {
             return Err(reason);
+        }
+        // Screen privacy silences automatic feedback only. Explicit previews
+        // still respect the master switch, volume and one-hour mute.
+        if !preview && privacy && self.preferences.mute_during_privacy {
+            return Err(arcrelay_rune_ui::protocol::sound::PRIVACY);
         }
         if !preview && !event.enabled(&self.preferences) {
             return Err("sound event disabled");
@@ -319,6 +323,7 @@ impl AudioBackend for NativeAudio {
 fn worker(shared: Arc<Shared>, mut audio: impl AudioBackend) {
     let mut generation = 0;
     let mut active_priority = 0;
+    let mut active_preview = false;
     let mut device_deadline: Option<Instant> = None;
     let mut retry_after: Option<Instant> = None;
     loop {
@@ -329,7 +334,7 @@ fn worker(shared: Arc<Shared>, mut audio: impl AudioBackend) {
                 break;
             }
             let release = generation != state.generation
-                || (state.preferences.mute_during_privacy && privacy);
+                || (!active_preview && state.preferences.mute_during_privacy && privacy);
             generation = state.generation;
             let cue = state.pending.iter_mut().rev().find_map(Option::take);
             let allowed = cue.as_ref().map_or(Ok(()), |cue| {
@@ -372,6 +377,7 @@ fn worker(shared: Arc<Shared>, mut audio: impl AudioBackend) {
             active_priority = cue.event.priority();
             match audio.play(cue.event, volume) {
                 Ok(()) => {
+                    active_preview = cue.preview.is_some();
                     retry_after = None;
                     device_deadline = Some(Instant::now() + DEVICE_IDLE);
                     cue.finish(Ok(()));

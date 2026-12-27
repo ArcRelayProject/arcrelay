@@ -834,27 +834,44 @@ pub(super) fn toast(t: Theme, message: &str, error: bool, close: &str) -> El {
     let width = (t.width - t.sidebar_width - 2.0 * t.page_padding).clamp(0.0, 480.0);
     row()
         .key("main-toast")
+        .role(if error { "alert" } else { "status" })
         .absolute((t.width + t.sidebar_width - width) * 0.5, 46.0)
         .w(width)
-        .min_h(40.0)
-        .px(10.0)
+        .min_h(52.0)
+        .px(14.0)
         .py(5.0)
         .center_y()
-        .gap(7.0)
-        .radius(8.0)
-        .border(1.0, color.alpha(0.40))
+        .gap(12.0)
+        .radius(12.0)
+        .shadow(6., 22., Color::BLACK.alpha(0.15))
+        .border(1.0, t.strong_border)
         .fill(t.raised)
-        .child(icon(
-            if error {
-                "WarningCircle"
-            } else {
-                "CheckCircle"
-            },
-            17.0,
-            color,
-            false,
-        ))
-        .child(copy(t, message).min_w(0.).grow(1.0))
+        .child(
+            row()
+                .size(30., 30.)
+                .shrink_by(0.)
+                .radius(15.)
+                .fill(color.alpha(0.1))
+                .center_y()
+                .justify_center()
+                .child(icon(
+                    if error {
+                        "WarningCircle"
+                    } else {
+                        "CheckCircle"
+                    },
+                    19.0,
+                    color,
+                    false,
+                )),
+        )
+        .child(
+            label_text(message, 14., 500., t.text)
+                .wrap()
+                .selectable(true)
+                .min_w(0.)
+                .grow(1.0),
+        )
         .child(
             icon_button(t, close, "X", |s| s.toast = None)
                 .key("main-toast-close")

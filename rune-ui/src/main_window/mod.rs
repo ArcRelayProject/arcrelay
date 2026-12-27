@@ -80,6 +80,7 @@ pub struct State {
     modal: &'static str,
     confirm: Option<Confirmation>,
     toast: Option<(String, bool)>,
+    sound_preview: settings::sounds::Preview,
     open: bool,
     transfer_files: Vec<Value>,
     transfer_requests: Vec<String>,
@@ -485,8 +486,8 @@ impl State {
     }
 
     pub fn reply(&mut self, tag: String, result: Result<Value, String>) {
-        if tag == "sound-preview" {
-            return self.sound_preview_reply(result);
+        if let Some(id) = tag.strip_prefix("sound-preview:") {
+            return self.sound_preview_reply(id, result);
         }
         if tag.starts_with("automation-criteria:") {
             return automations::criteria::reply(self, &tag, result);

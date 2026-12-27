@@ -154,7 +154,7 @@ fn master_mute_privacy_and_automation_override_are_applied_before_queueing() {
 }
 
 #[test]
-fn previews_respect_privacy_and_report_the_specific_mute_reason() {
+fn previews_bypass_privacy_but_respect_explicit_mute_and_volume() {
     use arcrelay_rune_ui::protocol::sound;
     let service = SoundService::new(SoundPreferences::default(), Arc::new(|| true));
     let preview = || {
@@ -164,9 +164,13 @@ fn previews_respect_privacy_and_report_the_specific_mute_reason() {
             Some(oneshot::channel().0),
         )
     };
-    assert_eq!(preview().unwrap_err(), sound::PRIVACY);
+    assert_eq!(
+        service
+            .enqueue(SoundEvent::ActionSucceeded, None, None)
+            .unwrap_err(),
+        sound::PRIVACY
+    );
     let mut prefs = SoundPreferences {
-        mute_during_privacy: false,
         action_succeeded: false,
         ..Default::default()
     };
@@ -199,6 +203,53 @@ fn previews_respect_privacy_and_report_the_specific_mute_reason() {
         rx.recv_timeout(Duration::from_secs(2)).unwrap(),
         SoundEvent::ActionSucceeded
     );
+}
+
+#[test]
+fn privacy_does_not_cut_off_a_playing_preview_or_unmute_automatic_cues() {
+    struct PreviewAudio(mpsc::Sender<&'static str>, bool);
+    impl AudioBackend for PreviewAudio {
+        fn play(&mut self, _: SoundEvent, _: u8) -> Result<(), String> {
+            self.1 = true;
+            Ok(())
+        }
+        fn busy(&self) -> bool {
+            let _ = self.0.send("playing");
+            true
+        }
+        fn stop(&mut self) {
+            self.1 = false;
+        }
+        fn release(&mut self) {
+            if self.1 {
+                let _ = self.0.send("released");
+            }
+            self.stop();
+        }
+    }
+    let service = SoundService::new(SoundPreferences::default(), Arc::new(|| true));
+    let (tx, rx) = mpsc::channel();
+    service.start_with(move || PreviewAudio(tx, false)).unwrap();
+    let (reply, done) = oneshot::channel();
+    service
+        .enqueue(SoundEvent::ActionSucceeded, None, Some(reply))
+        .unwrap();
+    done.blocking_recv().unwrap().unwrap();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), "playing");
+    assert_eq!(
+        service
+            .enqueue(SoundEvent::TransferRequest, None, None)
+            .unwrap_err(),
+        arcrelay_rune_ui::protocol::sound::PRIVACY
+    );
+    service.mute(Some(Duration::from_secs(3600)));
+    let deadline = Instant::now() + Duration::from_millis(800);
+    while rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .unwrap()
+        != "released"
+    {}
+    service.stop();
 }
 
 #[test]
