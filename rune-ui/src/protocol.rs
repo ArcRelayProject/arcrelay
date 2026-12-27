@@ -6,6 +6,34 @@ use std::io::{self, Read, Write};
 
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 
+/// Stable reasons for a muted preview. The host checks again at playback
+/// time because settings can change while the request is in flight.
+pub mod sound {
+    pub const DISABLED: &str = "sound_disabled";
+    pub const ZERO_VOLUME: &str = "sound_zero_volume";
+    pub const PRIVACY: &str = "sound_privacy";
+    pub const TEMPORARY: &str = "sound_temporary_mute";
+
+    pub fn mute_reason(
+        enabled: bool,
+        volume: u64,
+        privacy_muted: bool,
+        temporarily_muted: bool,
+    ) -> Option<&'static str> {
+        if !enabled {
+            Some(DISABLED)
+        } else if privacy_muted {
+            Some(PRIVACY)
+        } else if temporarily_muted {
+            Some(TEMPORARY)
+        } else if volume == 0 {
+            Some(ZERO_VOLUME)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub enum Request {
     Call {

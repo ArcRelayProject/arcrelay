@@ -154,6 +154,54 @@ fn master_mute_privacy_and_automation_override_are_applied_before_queueing() {
 }
 
 #[test]
+fn previews_respect_privacy_and_report_the_specific_mute_reason() {
+    use arcrelay_rune_ui::protocol::sound;
+    let service = SoundService::new(SoundPreferences::default(), Arc::new(|| true));
+    let preview = || {
+        service.enqueue(
+            SoundEvent::ActionSucceeded,
+            None,
+            Some(oneshot::channel().0),
+        )
+    };
+    assert_eq!(preview().unwrap_err(), sound::PRIVACY);
+    let mut prefs = SoundPreferences {
+        mute_during_privacy: false,
+        action_succeeded: false,
+        ..Default::default()
+    };
+    service.configure(prefs.clone());
+    service.mute(Some(Duration::from_secs(3600)));
+    assert_eq!(preview().unwrap_err(), sound::TEMPORARY);
+    service.mute(None);
+    prefs.volume = 0;
+    service.configure(prefs.clone());
+    assert_eq!(preview().unwrap_err(), sound::ZERO_VOLUME);
+    prefs.enabled = false;
+    service.configure(prefs.clone());
+    assert_eq!(preview().unwrap_err(), sound::DISABLED);
+    prefs.enabled = true;
+    prefs.volume = 30;
+    service.configure(prefs);
+    assert!(service
+        .enqueue(SoundEvent::ActionSucceeded, None, None)
+        .is_err());
+    let (tx, rx) = mpsc::channel();
+    service
+        .start_with(move || FakeAudio {
+            plays: tx,
+            probes: Arc::new(AtomicUsize::new(0)),
+            fail: false,
+        })
+        .unwrap();
+    preview().unwrap();
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        SoundEvent::ActionSucceeded
+    );
+}
+
+#[test]
 fn burst_is_bounded_and_request_wins_over_clipboard_and_success() {
     let service = service();
     for _ in 0..1000 {

@@ -52,8 +52,12 @@ macro_rules! surface {
         }
     }
 }
-surface!(main_window, |s: &mut main_window::State, host| s.host =
-    host);
+surface!(
+    main_window,
+    |s: &mut main_window::State, host| s.host = host,
+    const POLL: Option<fn(&mut Self, f64, &mut Tx) -> bool> =
+        Some(main_window::State::poll_sound_mute);
+);
 surface!(
     clipboard,
     |s: &mut clipboard::State, host| s.host = host,

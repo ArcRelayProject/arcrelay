@@ -829,13 +829,16 @@ pub(super) fn drawer(
         )
 }
 
-pub(super) fn toast(t: Theme, message: &str, error: bool) -> El {
+pub(super) fn toast(t: Theme, message: &str, error: bool, close: &str) -> El {
     let color = if error { t.danger } else { t.success };
+    let width = (t.width - t.sidebar_width - 2.0 * t.page_padding).clamp(0.0, 480.0);
     row()
-        .absolute(t.sidebar_width + 10.0, 10.0)
-        .min_h(36.0)
-        .max_w(690.0)
+        .key("main-toast")
+        .absolute((t.width + t.sidebar_width - width) * 0.5, 46.0)
+        .w(width)
+        .min_h(40.0)
         .px(10.0)
+        .py(5.0)
         .center_y()
         .gap(7.0)
         .radius(8.0)
@@ -851,6 +854,10 @@ pub(super) fn toast(t: Theme, message: &str, error: bool) -> El {
             color,
             false,
         ))
-        .child(copy(t, message).grow(1.0))
-        .child(icon_button(t, "Close", "X", |s| s.toast = None))
+        .child(copy(t, message).min_w(0.).grow(1.0))
+        .child(
+            icon_button(t, close, "X", |s| s.toast = None)
+                .key("main-toast-close")
+                .shrink_by(0.),
+        )
 }

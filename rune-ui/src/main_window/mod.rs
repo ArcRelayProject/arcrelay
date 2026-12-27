@@ -485,6 +485,9 @@ impl State {
     }
 
     pub fn reply(&mut self, tag: String, result: Result<Value, String>) {
+        if tag == "sound-preview" {
+            return self.sound_preview_reply(result);
+        }
         if tag.starts_with("automation-criteria:") {
             return automations::criteria::reply(self, &tag, result);
         }
@@ -924,7 +927,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         ));
     }
     if let Some((message, error)) = &s.toast {
-        root = root.child(toast(t, message, *error));
+        root = root.child(toast(t, message, *error, &s.tr("关闭")));
     }
     root
 }
