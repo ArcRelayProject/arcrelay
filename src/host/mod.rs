@@ -10,7 +10,7 @@ use tao::event_loop::{EventLoopProxy, EventLoopWindowTarget};
 pub(crate) mod instance;
 mod monitors;
 pub(crate) mod shortcuts;
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, target_os = "windows"))]
 pub(crate) mod smoke;
 pub const VERSION: &str = match option_env!("ARCRELAY_BUILD_VERSION") {
     Some(version) => version,

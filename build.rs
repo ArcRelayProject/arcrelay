@@ -10,7 +10,10 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         println!("cargo:rerun-if-changed=icons/icon.ico");
         println!("cargo:rerun-if-changed=native/windows.rc");
-        embed_resource::compile("native/windows.rc", embed_resource::NONE)
+        println!("cargo:rerun-if-changed=native/windows.manifest");
+        // rfd links TaskDialogIndirect, which requires Common Controls v6
+        // at load time, even for test binaries that never open a dialog.
+        embed_resource::compile_for_everything("native/windows.rc", embed_resource::NONE)
             .manifest_required()
             .unwrap();
     }

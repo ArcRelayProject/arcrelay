@@ -28,7 +28,7 @@ cargo test --locked -p arcrelay-desktop --bin arcrelay-desktop
 cargo test --locked -p arcrelay-rune-ui --lib --features headless
 ```
 
-On a graphical runner, `cargo run --locked -p arcrelay-desktop -- --arcrelay-host-smoke` checks native dispatch, monitor enumeration and shutdown without opening the user profile. This argument is only available in debug builds.
+On a graphical runner, `cargo run --locked -p arcrelay-desktop -- --arcrelay-host-smoke` checks native dispatch, monitor enumeration and shutdown without opening the user profile. Windows release jobs also run this check on the compiled executable before bundling.
 
 The regular tests use synthetic data. To capture PNGs and view trees, set the output directory explicitly.
 

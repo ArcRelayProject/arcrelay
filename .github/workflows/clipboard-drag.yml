@@ -8,6 +8,8 @@ on:
       - Cargo.toml
       - Cargo.lock
       - build.rs
+      - native/windows.rc
+      - native/windows.manifest
       - desktop.json
       - rune-ui/**
       - rust-toolchain.toml
@@ -37,6 +39,8 @@ on:
       - Cargo.toml
       - Cargo.lock
       - build.rs
+      - native/windows.rc
+      - native/windows.manifest
       - desktop.json
       - rune-ui/**
       - rust-toolchain.toml

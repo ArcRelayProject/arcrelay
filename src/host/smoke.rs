@@ -1,4 +1,4 @@
-//! Debug-only check on a graphical runner. No user profile, network or hotkeys.
+//! Startup check on a graphical runner. No user profile, network or hotkeys.
 use super::{DesktopHost, Event, TARGET};
 use tao::{
     event::{Event as NativeEvent, StartCause},

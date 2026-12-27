@@ -20,7 +20,7 @@ const root = dirname(dirname(script));
 const config = JSON.parse(readFileSync(join(root, "desktop.json"), "utf8"));
 const env = process.env;
 
-function run(command, args, capture = false, signing = false) {
+function run(command, args, capture = false, signing = false, timeout = 0) {
   // The desktop binary and component builds do not need release credentials.
   const childEnv = { ...env };
   delete childEnv.NOTARY_APP_PASSWORD;
@@ -33,6 +33,7 @@ function run(command, args, capture = false, signing = false) {
   const result = spawnSync(command, args, {
     cwd: root,
     env: childEnv,
+    timeout,
     encoding: "utf8",
     stdio: capture ? ["ignore", "pipe", "inherit"] : "inherit",
   });
@@ -261,6 +262,10 @@ function main() {
     ]);
     return join(release(target), "arcrelay-desktop" + build.ext);
   });
+  if (build.windows && build.official) {
+    // Exercise the actual executable and Windows loader before signing an installer.
+    run(binaries[0], ["--arcrelay-host-smoke"], false, false, 30_000);
+  }
   if (options["no-bundle"]) return;
   const temp = mkdtempSync(join(tmpdir(), "arcrelay-bundle-"));
   try {

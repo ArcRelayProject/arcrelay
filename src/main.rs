@@ -72,7 +72,7 @@ fn main() {
     };
     let mut events = EventLoopBuilder::<host::Event>::with_user_event().build();
     let app = DesktopHost::new(events.create_proxy());
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, target_os = "windows"))]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--arcrelay-host-smoke"))
     {
         return host::smoke::run(events, app);

@@ -68,6 +68,12 @@ assert.equal(
   "Keep the existing application/data identity",
 );
 
+const resources = read("native/windows.rc").toString("utf8");
+assert.match(resources, /^1\s+24\s+"native\/windows\.manifest"$/m);
+const windowsManifest = read("native/windows.manifest").toString("utf8");
+assert.match(windowsManifest, /name="Microsoft\.Windows\.Common-Controls"\s+version="6\.0\.0\.0"/);
+assert.match(windowsManifest, /publicKeyToken="6595b64144ccf1df"/);
+
 const msixManifest = read("installer/msix/AppxManifest.xml.in").toString("utf8");
 for (const placeholder of [
   "@IDENTITY_NAME@",
