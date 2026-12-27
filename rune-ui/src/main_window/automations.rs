@@ -9,6 +9,26 @@ mod steps;
 mod trial;
 use description::*;
 
+#[derive(Default)]
+pub(super) struct Refresh {
+    generation: u64,
+    batch: Batch,
+    loading_activities: bool,
+    // A history command must release its own pending state, even if the
+    // next activity request is shared with background notifications.
+    queued_activities: Option<bool>,
+}
+
+#[derive(Default)]
+enum Batch {
+    #[default]
+    Idle,
+    Waiting,
+    Rules(Value),
+    Capabilities(Value),
+    Checking,
+}
+
 const TRIGGERS: [(&str, &str); 9] = [
     ("manual", "手动运行"),
     ("schedule", "定时"),
@@ -178,25 +198,122 @@ impl State {
         }
     }
 
-    pub(super) fn refresh_automations(&self) {
-        self.call("automations", "list_automations", Value::Null);
-        self.call(
-            "activities",
-            "list_automation_activities",
-            json!({"automationId":null,"limit":100}),
-        );
-        self.retrieve("automation_capabilities");
+    pub(super) fn refresh_automations(&mut self) {
+        self.refresh_rules();
+        self.refresh_activities(false);
     }
 
-    pub(super) fn check_loaded_automations(&self) {
-        let definitions = self.datum("automations");
-        let capabilities = self.datum("automation_capabilities");
-        if definitions.is_array() && capabilities.is_array() && !list(definitions).is_empty() {
+    fn refresh_rules(&mut self) {
+        let refresh = &mut self.automation_refresh;
+        refresh.generation = refresh.generation.wrapping_add(1);
+        let generation = refresh.generation;
+        refresh.batch = Batch::Waiting;
+        for (key, command) in [
+            ("rules", "list_automations"),
+            ("capabilities", "automation_capabilities"),
+        ] {
             self.call(
-                "automation-list-issues",
+                format!("automation-list:{generation}:{key}"),
+                command,
+                Value::Null,
+            );
+        }
+    }
+
+    // Keep the previous coherent list visible until both reads from this
+    // generation are ready. Issues are indexed by position in that exact list.
+    pub(super) fn automation_list_reply(
+        &mut self,
+        key: &str,
+        result: Result<Value, String>,
+    ) -> bool {
+        let Some((generation, part)) = key.split_once(':') else {
+            return false;
+        };
+        let refresh = &mut self.automation_refresh;
+        if generation.parse().ok() != Some(refresh.generation) {
+            return false;
+        }
+        let expected = match &refresh.batch {
+            Batch::Idle => false,
+            Batch::Waiting => matches!(part, "rules" | "capabilities"),
+            Batch::Rules(_) => part == "capabilities",
+            Batch::Capabilities(_) => part == "rules",
+            Batch::Checking => part == "issues",
+        };
+        if !expected {
+            return false;
+        }
+        let batch = std::mem::take(&mut refresh.batch);
+        let value = match result {
+            Ok(value) if value.is_array() => value,
+            Ok(_) => return false,
+            Err(error) => {
+                self.feedback(error, true);
+                return true;
+            }
+        };
+        let (definitions, capabilities) = match batch {
+            Batch::Waiting => {
+                refresh.batch = if part == "rules" {
+                    Batch::Rules(value)
+                } else {
+                    Batch::Capabilities(value)
+                };
+                return false;
+            }
+            Batch::Rules(rules) => (rules, value),
+            Batch::Capabilities(caps) => (value, caps),
+            Batch::Checking => {
+                self.store("automation-list-issues", value);
+                return true;
+            }
+            Batch::Idle => return false,
+        };
+        if !list(&definitions).is_empty() {
+            refresh.batch = Batch::Checking;
+            self.call(
+                format!("automation-list:{generation}:issues"),
                 "check_automations",
                 json!({"definitions":definitions,"capabilities":capabilities}),
             );
+        }
+        self.data.remove("automation-list-issues");
+        self.store("automations", definitions);
+        self.store("automation_capabilities", capabilities);
+        true
+    }
+
+    pub(super) fn refresh_activities(&mut self, history: bool) {
+        let refresh = &mut self.automation_refresh;
+        if refresh.loading_activities {
+            *refresh.queued_activities.get_or_insert(false) |= history;
+            return;
+        }
+        refresh.loading_activities = true;
+        self.call(
+            if history {
+                "automation-history:refresh"
+            } else {
+                "activities"
+            },
+            "list_automation_activities",
+            json!({"automationId":null,"limit":100}),
+        );
+    }
+
+    pub(super) fn activities_reply(&mut self, tag: &str, result: Result<Value, String>) {
+        self.automation_refresh.loading_activities = false;
+        if tag == "automation-history:refresh" {
+            history::reply(self, tag, result);
+        } else {
+            match result {
+                Ok(entries) => self.store("activities", entries),
+                Err(error) => self.feedback(error, true),
+            }
+        }
+        if let Some(history) = self.automation_refresh.queued_activities.take() {
+            self.refresh_activities(history);
         }
     }
 
@@ -890,4 +1007,101 @@ pub(super) fn dialog(s: &State, t: Theme) -> El {
         _ => return el(),
     };
     modal(t, title, body, |s| s.modal = "")
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+    use crate::protocol::Request;
+    use std::sync::mpsc::{self, Receiver};
+
+    fn setup() -> (State, Receiver<Request>) {
+        let (tx, rx) = mpsc::channel();
+        let mut s = State {
+            open: true,
+            page: Page::Automations,
+            ..Default::default()
+        };
+        s.host.requests = Some(tx);
+        (s, rx)
+    }
+
+    fn next(rx: &Receiver<Request>, expected: &str) -> (String, Value) {
+        let Request::Call {
+            tag, command, args, ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("missing {expected}")
+        };
+        assert_eq!(command, expected);
+        (tag, args)
+    }
+
+    fn start(s: &mut State, rx: &Receiver<Request>) -> (String, String) {
+        s.refresh_rules();
+        (
+            next(rx, "list_automations").0,
+            next(rx, "automation_capabilities").0,
+        )
+    }
+
+    #[test]
+    fn one_check_per_complete_generation_in_either_order_and_no_stale_issues() {
+        let (mut s, rx) = setup();
+        let (rules, caps) = start(&mut s, &rx);
+        assert!(!s.reply_changed(rules, Ok(json!([{"id":"old"}]))));
+        assert!(rx.try_recv().is_err());
+        s.reply(caps, Ok(json!(["old"])));
+        let (old, _) = next(&rx, "check_automations");
+        let (rules, caps) = start(&mut s, &rx);
+        assert!(!s.reply_changed(caps, Ok(json!(["new"]))));
+        assert_eq!(s.datum("automation_capabilities"), &json!(["old"]));
+        assert!(rx.try_recv().is_err());
+        s.reply(rules.clone(), Ok(json!([{"id":"new"}])));
+        let (latest, args) = next(&rx, "check_automations");
+        assert_eq!(
+            args,
+            json!({"definitions":[{"id":"new"}],"capabilities":["new"]})
+        );
+        assert!(!s.reply_changed(rules, Ok(json!([]))));
+        s.reply(latest, Ok(json!([["current"]])));
+        assert!(!s.reply_changed(old, Ok(json!([["obsolete"]]))));
+        assert_eq!(*s.datum("automation-list-issues"), json!([["current"]]));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn failed_superseded_and_empty_lists_never_validate_mixed_inputs() {
+        let (mut s, rx) = setup();
+        let (old, _) = start(&mut s, &rx);
+        let (rules, caps) = start(&mut s, &rx);
+        s.reply(caps, Ok(json!(["current"])));
+        s.reply(old, Ok(json!([{"id":"obsolete"}])));
+        s.reply(rules, Err("offline".into()));
+        assert!(s.datum("automations").is_null());
+        s.store("automation-list-issues", json!([["previous"]]));
+        let (rules, caps) = start(&mut s, &rx);
+        s.reply(rules, Ok(json!([])));
+        s.reply(caps, Ok(json!([])));
+        s.reply("sound-automations".into(), Ok(json!([{"id":"settings"}])));
+        assert!(s.datum("automation-list-issues").is_null());
+        assert_eq!(*s.datum("automations"), json!([]));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn activity_burst_requests_one_follow_up_even_after_error() {
+        let (mut s, rx) = setup();
+        for _ in 0..50 {
+            assert!(!s.event("automation-activity", Value::Null));
+        }
+        let (first, args) = next(&rx, "list_automation_activities");
+        assert_eq!(args, json!({"automationId":null,"limit":100}));
+        assert!(rx.try_recv().is_err());
+        s.reply(first, Err("offline".into()));
+        let (last, _) = next(&rx, "list_automation_activities");
+        s.reply(last, Ok(json!([{"id":"final"}])));
+        assert_eq!(s.datum("activities")[0]["id"], "final");
+        assert!(rx.try_recv().is_err());
+    }
 }

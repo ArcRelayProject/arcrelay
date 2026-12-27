@@ -7,12 +7,64 @@ pub(super) struct DraftUndo {
     files: Vec<Value>,
     requests: Vec<String>,
     peer: String,
-    expires: Instant,
+    pub(super) expires: Instant,
+}
+
+#[derive(Default)]
+pub(super) struct SyncState {
+    // A queried snapshot can include progress newer than the last broadcast
+    // baseline. It covers all earlier baselines, even after more deltas arrive.
+    covered: u64,
+    fetching: bool,
+    refresh_pending: bool,
+    missed: Option<u64>,
 }
 
 impl State {
+    pub(super) fn request_transfers(&mut self) {
+        if self.transfer_sync.fetching {
+            // An explicit refresh (e.g. a new send) may be newer than the
+            // in-flight reply, even without a progress event.
+            self.transfer_sync.refresh_pending = true;
+        } else {
+            self.transfer_sync.fetching = true;
+            self.call("transfers", "get_transfer_state", Value::Null);
+        }
+    }
+
+    fn recover_transfers(&mut self, revision: u64) {
+        if self.transfer_sync.fetching {
+            let missed = self.transfer_sync.missed.get_or_insert(revision);
+            *missed = (*missed).max(revision);
+        } else {
+            self.request_transfers();
+        }
+    }
+
+    pub(super) fn transfer_snapshot_reply(&mut self, result: Result<Value, String>) {
+        self.transfer_sync.fetching = false;
+        let missed = self.transfer_sync.missed.take();
+        let pending = std::mem::take(&mut self.transfer_sync.refresh_pending);
+        let success = result.is_ok();
+        match result {
+            Ok(value) => self.apply_transfers(value),
+            Err(error) => self.feedback(error, true),
+        }
+        // A second gap may have arrived after the host took its snapshot.
+        if pending
+            || (success
+                && self.open
+                && self.page == Page::Transfer
+                && missed.is_some_and(|r| r > num(self.datum("transfers"), "revision")))
+        {
+            self.request_transfers();
+        }
+    }
+
     pub(super) fn apply_transfers(&mut self, snapshot: Value) {
-        if num(&snapshot, "revision") >= num(self.datum("transfers"), "revision") {
+        let revision = num(&snapshot, "revision");
+        if revision >= num(self.datum("transfers"), "revision") {
+            self.transfer_sync.covered = revision;
             let mut peers = list(self.datum("known-transfer-peers")).to_vec();
             for peer in list(&snapshot["peers"]) {
                 if let Some(previous) = peers.iter_mut().find(|item| item["id"] == peer["id"]) {
@@ -27,29 +79,32 @@ impl State {
         }
     }
 
-    pub(super) fn transfer_progress(&mut self, progress: Value) {
+    pub(super) fn transfer_progress(&mut self, progress: Value) -> bool {
         if !self.open || self.page != Page::Transfer {
-            return;
+            return false;
         }
         let revision = num(&progress, "revision");
+        let current = num(self.datum("transfers"), "revision");
+        if revision <= current {
+            return false;
+        }
+        // A progress message carries only dirty files. Never skip a missing
+        // revision, including one emitted for a different transfer.
+        if revision != current + 1 || num(&progress, "baseRevision") > self.transfer_sync.covered {
+            self.recover_transfers(revision);
+            return false;
+        }
         let Some(snapshot) = self.data.get_mut("transfers") else {
-            self.call("transfers", "get_transfer_state", Value::Null);
-            return;
+            self.recover_transfers(revision);
+            return false;
         };
-        if revision <= num(snapshot, "revision") {
-            return;
-        }
-        if num(&progress, "baseRevision") != num(snapshot, "revision") {
-            self.call("transfers", "get_transfer_state", Value::Null);
-            return;
-        }
         let Some(transfer) = snapshot["transfers"].as_array_mut().and_then(|entries| {
             entries
                 .iter_mut()
                 .find(|entry| entry["id"] == progress["transferId"])
         }) else {
-            self.call("transfers", "get_transfer_state", Value::Null);
-            return;
+            self.recover_transfers(revision);
+            return false;
         };
         for key in [
             "completedBytes",
@@ -70,6 +125,7 @@ impl State {
             }
         }
         snapshot["revision"] = json!(revision);
+        true
     }
 
     pub(super) fn inspect_transfer_files(&mut self, paths: Value) {
@@ -236,7 +292,7 @@ impl State {
             .collect::<Vec<_>>();
         self.remember_transfer_batch(&transfer_id, str_at(&consumed, "targetPeerId"), &paths);
         self.remove_submitted_files(&paths);
-        self.call("transfers", "get_transfer_state", Value::Null);
+        self.request_transfers();
     }
 
     pub(super) fn finish_manual_transfer(&mut self, transfer_id: &Value) {
@@ -352,7 +408,7 @@ impl State {
                     );
                 }
                 self.modal = "";
-                self.call("transfers", "get_transfer_state", Value::Null);
+                self.request_transfers();
             }
             Err(error) => self.feedback(error, true),
         }
@@ -454,7 +510,6 @@ impl State {
         let Some(undo) = self.transfer_undo.take() else {
             return;
         };
-        self.host.input_timer(None);
         for request in undo.requests {
             self.forget_transfer_request(&request);
         }
@@ -482,7 +537,6 @@ impl State {
         let Some(undo) = self.transfer_undo.take() else {
             return;
         };
-        self.host.input_timer(None);
         self.transfer_files = merged;
         self.transfer_requests.extend(undo.requests);
         if self.transfer_peer.is_empty() {
@@ -552,7 +606,6 @@ impl State {
         });
         self.data.remove("transfer-expanded");
         self.transfer_notice(self.tr("已清空待发送列表，本地文件未删除"));
-        self.host.input_timer(Some(250));
     }
 }
 
@@ -922,7 +975,7 @@ pub(super) fn view(s: &State, t: Theme) -> El {
                 s.tr("刷新"),
                 Button::Quiet,
                 "ArrowClockwise",
-                |s| s.call("transfers", "refresh_transfer_devices", Value::Null),
+                |s| s.call("refreshed-devices", "refresh_transfer_devices", Value::Null),
             )),
     );
     if devices.is_empty() {
@@ -1597,13 +1650,113 @@ mod tests {
         assert_eq!(rt.state.transfer_requests, vec!["pending"]);
         assert!(receive.try_recv().is_err());
         rt.click_by_role("button", "清空");
-        rt.state.transfer_undo.as_mut().unwrap().expires = Instant::now();
-        rt.state.transfer_undo_tick();
+        rt.update(|s, tx| {
+            assert!(!s.poll(0., tx));
+            s.transfer_undo.as_mut().unwrap().expires = Instant::now();
+            assert!(s.poll(0., tx));
+            assert!(!s.poll(0., tx));
+        });
         assert!(rt.state.transfer_undo.is_none());
         assert!(
             matches!(receive.try_recv().unwrap(),crate::protocol::Request::Call {command,args,..}
             if command == "discard_system_share_request" && args["requestId"] == "pending")
         );
+    }
+
+    fn progress_state() -> (State, std::sync::mpsc::Receiver<crate::protocol::Request>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut state = State {
+            open: true,
+            page: Page::Transfer,
+            ..Default::default()
+        };
+        state.host.requests = Some(tx);
+        state.apply_transfers(json!({"revision":2,"transfers":[
+            {"id":"a","files":[{"id":1},{"id":2}]},
+            {"id":"b","files":[{"id":1}]}
+        ]}));
+        (state, rx)
+    }
+
+    #[test]
+    fn deltas_share_one_base_across_transfers_and_dirty_files_without_refetch() {
+        let (mut state, requests) = progress_state();
+        for revision in 3..=12 {
+            let (task, file) = match revision % 3 {
+                0 => ("a", 1),
+                1 => ("a", 2),
+                _ => ("b", 1),
+            };
+            let progress = json!({"revision":revision,"baseRevision":2,"transferId":task,
+                "completedBytes":revision,"files":[{"id":file,"completedBytes":revision}]});
+            assert!(state.event("transfer-progress", progress.clone()));
+            assert!(!state.event("transfer-progress", progress));
+        }
+        state.apply_transfers(json!({"revision":7,"transfers":[]}));
+        let snapshot = state.datum("transfers");
+        assert_eq!(snapshot["revision"], 12);
+        assert_eq!(snapshot["transfers"][0]["files"][0]["completedBytes"], 12);
+        assert_eq!(snapshot["transfers"][0]["files"][1]["completedBytes"], 10);
+        assert_eq!(snapshot["transfers"][1]["files"][0]["completedBytes"], 11);
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn gaps_have_one_inflight_recovery_and_recheck_progress_during_snapshot() {
+        let (mut state, requests) = progress_state();
+        let progress =
+            |r| json!({"revision":r,"baseRevision":2,"transferId":"a","completedBytes":r});
+        for revision in 4..=8 {
+            assert!(!state.transfer_progress(progress(revision)));
+        }
+        assert_eq!(state.datum("transfers")["revision"], 2);
+        let fetch = || {
+            assert!(
+                matches!(requests.try_recv(),Ok(crate::protocol::Request::Call{command, tag,..})
+                if command=="get_transfer_state" && tag=="transfers")
+            );
+            assert!(requests.try_recv().is_err());
+        };
+        fetch();
+        state.reply(
+            "transfers".into(),
+            Ok(json!({"revision":5,"transfers":[{"id":"a"}]})),
+        );
+        fetch();
+        state.reply(
+            "transfers".into(),
+            Ok(json!({"revision":8,"transfers":[{"id":"a"}]})),
+        );
+        assert!(state.transfer_progress(progress(9)));
+        assert!(requests.try_recv().is_err());
+        assert!(!state.transfer_progress(progress(11)));
+        fetch();
+        state.reply("transfers".into(), Err("offline".into()));
+        assert!(!state.transfer_progress(progress(12)));
+        fetch();
+        state.apply_transfers(json!({"revision":13,"transfers":[{"id":"a","status":"completed"}]}));
+        state.reply(
+            "transfers".into(),
+            Ok(json!({"revision":12,"transfers":[]})),
+        );
+        assert_eq!(
+            state.datum("transfers")["transfers"][0]["status"],
+            "completed"
+        );
+        assert!(!state.transfer_progress(progress(12)));
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn progress_outside_transfer_page_does_not_invalidate_or_fetch() {
+        let (mut state, requests) = progress_state();
+        state.page = Page::Notifications;
+        assert!(!state.event("transfer-progress", json!({"revision":10,"transferId":"a"})));
+        assert!(!state.event("gaze-preview", json!({"imageDataUrl":"unused"})));
+        assert!(!state.event("remote-file-transfer", json!({"id":"unrelated"})));
+        assert!(!state.reply_changed("quiet".into(), Ok(Value::Null)));
+        assert!(state.event("notification-count", json!(1)));
+        assert!(requests.try_recv().is_err());
     }
 
     #[test]

@@ -53,7 +53,7 @@ pub(super) struct Editor {
     copy_after_save: bool,
     error: String,
     close_confirm: bool,
-    access_locked: bool,
+    pub(super) access_locked: bool,
     access_pending: bool,
     last_access: Option<Instant>,
     closing: bool,

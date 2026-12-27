@@ -78,7 +78,7 @@ impl State {
         }
     }
 
-    pub fn event(&mut self, name: &str, payload: Value) {
+    pub fn event(&mut self, name: &str, payload: Value) -> bool {
         match name {
             "native-theme" => {
                 if let Some(dark) = payload.as_bool().or_else(|| payload["dark"].as_bool()) {
@@ -94,12 +94,16 @@ impl State {
             "native-resize" if self.window() == Window::Editor => {
                 self.editor.resize(&payload, &self.host)
             }
-            "tick" if self.visible => match self.window() {
-                Window::Editor => self.editor.tick(&self.host),
-                Window::Gaze => self.gaze.tick(&self.host),
-                Window::Permission => self.permission.tick(&self.host),
-                _ => {}
-            },
+            "tick" if self.visible => {
+                match self.window() {
+                    Window::Editor => self.editor.tick(&self.host),
+                    Window::Gaze => self.gaze.tick(&self.host),
+                    Window::Permission => self.permission.tick(&self.host),
+                    _ => {}
+                }
+                // These timers only issue commands. Responses update the view.
+                return false;
+            }
             "continuous-paste-changed" if self.window() == Window::PasteHud => {
                 self.hud.update(payload)
             }
@@ -113,10 +117,21 @@ impl State {
             },
             _ => match self.window() {
                 Window::Gaze => self.gaze.event(name, payload),
-                Window::Tray => self.tray.event(name, payload, &self.host),
-                _ => {}
+                Window::Tray => return self.tray.event(name, payload, &self.host),
+                _ => return false,
             },
         }
+        true
+    }
+
+    pub(crate) fn reply_changed(&mut self, tag: String, result: Result<Value, String>) -> bool {
+        let changed = match tag.as_str() {
+            "editor-access" => self.editor.access_locked != result.is_err(),
+            "tray-size" | "tray-hover" => false,
+            _ => true,
+        };
+        self.reply(tag, result);
+        self.visible && changed
     }
 
     pub fn reply(&mut self, tag: String, result: Result<Value, String>) {
@@ -519,6 +534,20 @@ mod tests {
             }
         }
         panic!("missing command {expected}");
+    }
+
+    #[test]
+    fn editor_access_timer_checks_permissions_but_only_transitions_redraw() {
+        let (mut s, requests) = window("clipboard-editor-1");
+        s.visible = true;
+        assert!(!s.event("tick", Value::Null));
+        call(&requests, "clipboard_editor_access");
+        assert!(!s.event("tick", Value::Null));
+        assert!(requests.try_recv().is_err());
+        assert!(!s.reply_changed("editor-access".into(), Ok(Value::Null)));
+        assert!(s.reply_changed("editor-access".into(), Err("locked".into())));
+        assert!(!s.reply_changed("editor-access".into(), Err("locked".into())));
+        assert!(s.reply_changed("editor-access".into(), Ok(Value::Null)));
     }
 
     #[test]

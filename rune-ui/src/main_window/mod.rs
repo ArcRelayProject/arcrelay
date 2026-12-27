@@ -72,6 +72,7 @@ pub struct State {
     selected_activity: String,
     action_draft: Value,
     automation_draft: Value,
+    automation_refresh: automations::Refresh,
     input_draft: Value,
     preview_generation: u64,
     gesture_debug: gesture_debug::GestureDebug,
@@ -82,6 +83,7 @@ pub struct State {
     toast: Option<(String, bool)>,
     sound_preview: settings::sounds::Preview,
     open: bool,
+    transfer_sync: transfer::SyncState,
     transfer_files: Vec<Value>,
     transfer_requests: Vec<String>,
     transfer_peer: String,
@@ -277,7 +279,7 @@ impl State {
             Page::Notifications => self.refresh_notifications(),
             Page::Automations => self.refresh_automations(),
             Page::Privacy => {}
-            Page::Transfer => self.call("transfers", "get_transfer_state", Value::Null),
+            Page::Transfer => self.request_transfers(),
             Page::Files => {
                 self.call("file-state", "get_remote_file_state", Value::Null);
                 self.call("file-transfers", "list_remote_file_transfers", Value::Null);
@@ -397,7 +399,33 @@ impl State {
         self.toast = Some((message.into(), error));
     }
 
-    pub fn event(&mut self, name: &str, payload: Value) {
+    pub(crate) fn poll(&mut self, dt: f64, tx: &mut Tx) -> bool {
+        if !self.open {
+            return false;
+        }
+        let due = match self.page {
+            Page::Transfer => self.transfer_undo.as_ref().map(|undo| undo.expires),
+            Page::Files => self.file_search_due,
+            _ => return self.poll_sound_mute(dt, tx),
+        };
+        let Some(due) = due else {
+            return false;
+        };
+        let now = std::time::Instant::now();
+        if now < due {
+            tx.wake_after_key(rune::WakeKey::new(2), due - now);
+            return false;
+        }
+        if self.page == Page::Files {
+            self.cancel_file_search();
+            self.read_directory(None);
+        } else {
+            self.discard_transfer_undo();
+        }
+        true
+    }
+
+    pub fn event(&mut self, name: &str, payload: Value) -> bool {
         match name {
             "close-requested" => self.host.hide(),
             "desktop-state" | "desktop-runtime" => self.apply_desktop(payload),
@@ -418,8 +446,14 @@ impl State {
             "desktop-notification" if self.open => {
                 self.feedback(str_at(&payload, "body"), flag(&payload, "error"))
             }
-            "transfer-state" => self.apply_transfers(payload),
-            "transfer-progress" => self.transfer_progress(payload),
+            "transfer-state" => {
+                if num(&payload, "revision") < num(self.datum("transfers"), "revision") {
+                    return false;
+                }
+                self.apply_transfers(payload);
+                return self.open && self.page == Page::Transfer;
+            }
+            "transfer-progress" => return self.transfer_progress(payload),
             "open-transfer-request" => {
                 self.navigate(Page::Transfer);
                 let id = payload
@@ -436,39 +470,45 @@ impl State {
                 self.feedback(str_at(&payload, "message"), true)
             }
             "automation-configuration" if self.page == Page::Automations => {
-                self.refresh_automations()
+                self.refresh_automations();
+                return false;
             }
-            "automation-activity" if self.page == Page::Automations => self.call(
-                "activities",
-                "list_automation_activities",
-                json!({"automationId":null,"limit":100}),
-            ),
+            "automation-activity" if self.page == Page::Automations => {
+                self.refresh_activities(false);
+                return false;
+            }
             "action-output" if payload["actionId"] == self.selected_action => {
                 self.store("action-output", payload)
             }
-            "arc-input-state" => self.accept_input(payload),
+            "arc-input-state" if self.open && self.page == Page::Input => {
+                self.accept_input(payload)
+            }
             "input-metrics" => {
                 self.store("input-metrics", payload);
+                return self.open && self.page == Page::Input;
             }
-            "gaze-state" => self.gaze_status(payload),
+            "gaze-state" if self.open && self.page == Page::Input && self.input_tab == "gaze" => {
+                self.gaze_status(payload)
+            }
             "gaze-calibration-cancel" if payload == self.calibration.session => {
                 self.cancel_calibration()
             }
             "tick" if self.open && self.page == Page::Automations => {
                 automations::criteria::tick(self)
             }
-            "tick" if self.open && self.page == Page::Transfer => self.transfer_undo_tick(),
-            "tick" if self.open && self.page == Page::Files => self.file_search_tick(),
             "tick" if self.open && self.page == Page::Input && self.input_tab == "gaze" => {
                 self.calibration_tick()
             }
             "tick" if self.open && self.page == Page::Input && self.input_tab == "gestures" => {
-                self.debug_event("tick", payload)
+                self.debug_event("tick", payload);
+                return false;
             }
             "gaze-preview" if self.open && self.page == Page::Input && self.input_tab == "gaze" => {
                 self.store("gaze-preview", payload)
             }
-            "remote-file-transfer" => self.remote_transfer_event(payload),
+            "remote-file-transfer" if self.open && self.page == Page::Files => {
+                self.remote_transfer_event(payload)
+            }
             "remote-file-edit-status" if self.page == Page::Files => {
                 let synced = payload["status"] == "synced";
                 self.feedback(str_at(&payload, "message"), !synced);
@@ -481,11 +521,37 @@ impl State {
                     self.read_directory(None);
                 }
             }
-            _ => {}
+            _ => return false,
         }
+        true
+    }
+
+    pub(crate) fn reply_changed(&mut self, tag: String, result: Result<Value, String>) -> bool {
+        if let Some(key) = tag.strip_prefix("automation-list:") {
+            return self.automation_list_reply(key, result)
+                && self.open
+                && self.page == Page::Automations;
+        }
+        if tag == "quiet" {
+            return false;
+        }
+        let redraw = self.open
+            && !(tag.starts_with("file-thumb:") && !self.file_thumbnail_jobs.contains(&tag));
+        self.apply_reply(tag, result);
+        redraw
     }
 
     pub fn reply(&mut self, tag: String, result: Result<Value, String>) {
+        self.reply_changed(tag, result);
+    }
+
+    fn apply_reply(&mut self, tag: String, result: Result<Value, String>) {
+        if matches!(tag.as_str(), "activities" | "automation-history:refresh") {
+            return self.activities_reply(&tag, result);
+        }
+        if tag == "transfers" {
+            return self.transfer_snapshot_reply(result);
+        }
         if let Some(id) = tag.strip_prefix("sound-preview:") {
             return self.sound_preview_reply(id, result);
         }
@@ -585,7 +651,9 @@ impl State {
             "navigation" => {
                 self.destination(&value);
             }
-            "pending-transfer" if !value.is_null() => self.event("open-transfer-request", value),
+            "pending-transfer" if !value.is_null() => {
+                self.event("open-transfer-request", value);
+            }
             "pending-transfer" => {}
             "system-share-list" => {
                 for request in list(&value) {
@@ -656,10 +724,6 @@ impl State {
                 self.data.remove("meeting-discovery");
             }
             "automation-template-action" => self.apply_desktop(value),
-            "automations" | "automation_capabilities" => {
-                self.store(tag, value);
-                self.check_loaded_automations();
-            }
             tag if tag.starts_with("automation-path:") => {
                 if let Some(path) = value.as_str() {
                     self.field(&tag["automation-path:".len()..], path);
@@ -677,18 +741,18 @@ impl State {
             "refresh-file-transfers" => {
                 self.call("file-transfers", "list_remote_file_transfers", Value::Null)
             }
-            "refresh-transfers" => self.call("transfers", "get_transfer_state", Value::Null),
-            "transfers" => self.apply_transfers(value),
+            "refresh-transfers" => self.request_transfers(),
+            "refreshed-devices" => self.apply_transfers(value),
             "transfer-picked" => self.inspect_transfer_files(value),
             "transfer-sent" => {
                 self.transfer_sending = false;
                 self.transfer_detail.clear();
                 self.finish_manual_transfer(&value);
-                self.call("transfers", "get_transfer_state", Value::Null);
+                self.request_transfers();
             }
             "transfer-resolved" => {
                 self.modal = "";
-                self.call("transfers", "get_transfer_state", Value::Null);
+                self.request_transfers();
             }
             "sound-defaults" => {
                 self.apply_settings(value);

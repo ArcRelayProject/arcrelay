@@ -90,7 +90,7 @@ impl State {
             }
             "notifications" => {
                 self.retrieve("get_sound_mute_until");
-                self.call("automations", "list_automations", Value::Null);
+                self.call("sound-automations", "list_automations", Value::Null);
             }
             "agent" => {
                 self.call("mcp-default", "native_agent_preset", Value::Null);

@@ -354,7 +354,7 @@ impl Tray {
         task.remaining_seconds = update.remaining_seconds;
     }
 
-    pub(super) fn event(&mut self, name: &str, payload: Value, host: &Host) {
+    pub(super) fn event(&mut self, name: &str, payload: Value, host: &Host) -> bool {
         match name {
             "tray-transfer-drop-changed" => self.take_drop(host),
             "transfer-state" => self.apply_snapshot(payload),
@@ -367,6 +367,7 @@ impl Tray {
                             .get(&update.transfer_id)
                             .is_none_or(|old| old.revision < update.revision)
                     {
+                        let visible = self.transfer_id == update.transfer_id;
                         let task = self
                             .snapshot
                             .as_mut()
@@ -391,12 +392,15 @@ impl Tray {
                             self.progress.remove(&oldest);
                         }
                         self.progress.insert(update.transfer_id.clone(), update);
+                        return visible;
                     }
                 }
+                return false;
             }
-            _ => return,
+            _ => return false,
         }
         self.resize(host);
+        true
     }
 
     pub(super) fn reply(&mut self, tag: &str, result: Result<Value, String>, host: &Host) {

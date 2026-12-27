@@ -38,6 +38,39 @@ struct Bridge {
 }
 
 impl Bridge {
+    fn broadcast(&self, name: &str, json: &str) {
+        let peers_only = {
+            let windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+            let mut listeners = windows
+                .iter()
+                .filter(|(label, status)| status.visible && protocol::subscribed(label, name));
+            let Some((label, _)) = listeners.next() else {
+                return;
+            };
+            name == "transfer-state" && label == "clipboard" && listeners.next().is_none()
+        };
+        // Skip deserializing the task list (including inline thumbnails) when
+        // the clipboard is the only subscriber. Never hold the window lock here.
+        let payload = if peers_only {
+            #[derive(serde::Deserialize)]
+            struct PeerSnapshot {
+                revision: u64,
+                peers: Value,
+            }
+            serde_json::from_str::<PeerSnapshot>(json)
+                .map(|s| serde_json::json!({"revision":s.revision, "peers":s.peers}))
+        } else {
+            serde_json::from_str(json)
+        };
+        if let Ok(payload) = payload {
+            let _ = self.send(Message::Event {
+                window: peers_only.then(|| "clipboard".to_owned()),
+                name: name.into(),
+                payload,
+            });
+        }
+    }
+
     fn send(&self, msg: Message) -> io::Result<()> {
         let sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
         sink.as_ref()
@@ -240,6 +273,12 @@ async fn dispatch(window: NativeWindow, command: &str, mut args: Value) -> Resul
             );
         return Ok(Value::Null);
     }
+    if command == "get_transfer_state" && window.label() == "clipboard" {
+        let state = crate::commands::get_transfer_state(app.state())
+            .await
+            .map_err(|error| error.to_string())?;
+        return Ok(serde_json::json!({"revision":state.revision, "peers":state.peers}));
+    }
     include!(concat!(env!("OUT_DIR"), "/native_dispatch.rs"))
 }
 
@@ -421,15 +460,7 @@ pub fn start(app: &AppHandle) -> io::Result<()> {
     ] {
         let handle = app.clone();
         app.listen(name, move |event| {
-            if !visible_labels(&handle).is_empty() {
-                if let Ok(payload) = serde_json::from_str(event.payload()) {
-                    let _ = handle.state::<Bridge>().send(Message::Event {
-                        window: None,
-                        name: name.into(),
-                        payload,
-                    });
-                }
-            }
+            handle.state::<Bridge>().broadcast(name, event.payload());
         });
     }
     Ok(())
@@ -446,6 +477,37 @@ pub fn shutdown(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bridge_omits_unobserved_events_and_projects_clipboard_snapshots_without_tokio() {
+        let bridge = Bridge::default();
+        let (tx, rx) = mpsc::channel();
+        *bridge.sink.lock().unwrap() = Some(tx);
+        let show = |label: &str| {
+            bridge.windows.lock().unwrap().insert(
+                label.into(),
+                Status {
+                    visible: true,
+                    ..Default::default()
+                },
+            );
+        };
+        show("clipboard");
+        show("clipboard-editor-1");
+        bridge.broadcast("transfer-progress", "{}");
+        assert!(rx.try_recv().is_err());
+        let snapshot = serde_json::json!({"revision":7,"transfers":[{"id":"private"}],"peers":[{"id":"peer"}]});
+        bridge.broadcast("transfer-state", &snapshot.to_string());
+        assert!(
+            matches!(rx.try_recv(), Ok(Message::Event { window: Some(label), payload, .. })
+            if label == "clipboard" && payload == protocol::peer_snapshot(&snapshot))
+        );
+        show("main");
+        bridge.broadcast("transfer-state", &snapshot.to_string());
+        assert!(
+            matches!(rx.try_recv(), Ok(Message::Event { window: None, payload, .. }) if payload == snapshot)
+        );
+    }
+
     #[test]
     fn permission_default_round_trips_without_an_async_runtime() {
         let dir = tempfile::tempdir().unwrap();

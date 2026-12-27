@@ -191,22 +191,10 @@ impl State {
 
     fn schedule_file_search(&mut self) {
         self.file_search_due = Some(Instant::now() + Duration::from_millis(250));
-        self.host.input_timer(Some(50));
     }
 
-    fn cancel_file_search(&mut self) {
-        if self.file_search_due.take().is_some() {
-            self.host.input_timer(None);
-        }
-    }
-
-    pub(super) fn file_search_tick(&mut self) {
-        if self
-            .file_search_due
-            .is_some_and(|due| Instant::now() >= due)
-        {
-            self.read_directory(None);
-        }
+    pub(super) fn cancel_file_search(&mut self) {
+        self.file_search_due = None;
     }
 
     pub(super) fn leave_file_browser(&mut self) {
@@ -2454,6 +2442,46 @@ pub(super) fn dialog(s: &State, t: Theme) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_deadline_queries_only_once_and_cancels_on_leave() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut state = State {
+            open: true,
+            page: Page::Files,
+            file_peer: "peer".into(),
+            file_share: "share".into(),
+            ..State::default()
+        };
+        state.host.requests = Some(tx);
+        let mut rt = rune::Runtime::new(
+            state,
+            super::super::view,
+            (1180., 950.),
+            rune::Env {
+                scale: 1.,
+                system_dark: false,
+            },
+        );
+        rt.update(|s, tx| {
+            s.schedule_file_search();
+            assert!(!s.poll(0., tx));
+            s.leave_file_browser();
+            assert!(s.file_search_due.is_none());
+            s.field("file-search", "latest");
+            s.schedule_file_search();
+            assert!(!s.poll(0., tx));
+            assert!(rx.try_recv().is_err());
+            s.file_search_due = Some(Instant::now());
+            assert!(s.poll(0., tx));
+            assert!(!s.poll(0., tx));
+        });
+        assert!(
+            matches!(rx.try_recv(), Ok(crate::protocol::Request::Call{command,args,..})
+            if command == "list_remote_directory" && args["search"] == "latest")
+        );
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn remote_browser_automatically_loads_connected_peer_and_first_share() {

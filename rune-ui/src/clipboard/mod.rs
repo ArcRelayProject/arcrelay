@@ -141,6 +141,7 @@ pub struct State {
     pending_move: Option<(u64, i32)>,
     interaction_until: Option<Instant>,
     last_target_query: Option<Instant>,
+    last_time_refresh: Option<Instant>,
     target: Option<Application>,
     peers: Vec<Peer>,
     peers_revision: u64,
@@ -216,6 +217,7 @@ enum ScrollRequest {
 impl State {
     pub fn shown(&mut self, payload: Value) {
         self.visible = true;
+        self.last_time_refresh = Some(Instant::now());
         self.reset_session();
         self.side_preference(&payload["previewSize"]);
         self.keyboard_search = self.auto_search();
@@ -319,7 +321,7 @@ impl State {
         self.queue_scroll(ScrollRequest::Offset(0.0));
     }
 
-    pub fn event(&mut self, name: &str, payload: Value) {
+    pub fn event(&mut self, name: &str, payload: Value) -> bool {
         match name {
             "clipboard-window-shown" => {
                 if !self.visible {
@@ -392,10 +394,14 @@ impl State {
                 self.keyboard_search = false;
                 self.close_menu();
             }
-            "transfer-state" => self.transfer_state(payload),
-            "tick" if self.visible => self.tick(),
-            _ => {}
+            "transfer-state" => {
+                self.transfer_state(payload);
+                return self.menu.is_some();
+            }
+            "tick" if self.visible => return self.tick(),
+            _ => return false,
         }
+        true
     }
 
     pub fn poll(&mut self, _: f64, tx: &mut Tx) -> bool {
@@ -403,11 +409,13 @@ impl State {
             return false;
         }
         let now = Instant::now();
-        let changed = self.apply_search(now);
+        let changed = self.apply_search(now) | self.expire_notices(now);
         #[cfg(target_os = "macos")]
         let changed = self.sync_side_direction() || changed;
-        if let Some(delay) = self
-            .search_due
+        if let Some(delay) = [self.search_due, self.notice_until, self.label_menu_close]
+            .into_iter()
+            .flatten()
+            .min()
             .and_then(|due| due.checked_duration_since(now))
         {
             tx.wake_after_key(SEARCH_WAKE, delay);
@@ -426,8 +434,23 @@ impl State {
         false
     }
 
-    fn tick(&mut self) {
-        self.check_side_bounds();
+    fn expire_notices(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        if self.notice_until.is_some_and(|due| now >= due) {
+            self.notice.clear();
+            self.notice_until = None;
+            changed = true;
+        }
+        if self.label_menu_close.is_some_and(|due| now >= due) {
+            self.label_menu = false;
+            self.label_menu_close = None;
+            changed = true;
+        }
+        changed
+    }
+
+    fn tick(&mut self) -> bool {
+        let mut changed = self.check_side_bounds();
         let now = Instant::now();
         if self.editing_release_at.is_some_and(|due| now >= due) {
             self.editing_release_at = None;
@@ -439,20 +462,14 @@ impl State {
                 );
             }
         }
-        self.apply_search(now);
-        if self.notice_until.is_some_and(|due| now >= due) {
-            self.notice.clear();
-            self.notice_until = None;
-        }
-        if self.label_menu_close.is_some_and(|due| now >= due) {
-            self.label_menu = false;
-            self.label_menu_close = None;
-        }
+        changed |= self.apply_search(now);
+        changed |= self.expire_notices(now);
         if self.labels_dirty {
             self.query_labels();
         }
         if self.refresh_dirty && self.search_due.is_none() && !self.loading && !self.interacting() {
             self.refresh_dirty = false;
+            changed = true;
             if self.filter == Filter::Collections {
                 self.refresh_collections();
             } else {
@@ -467,6 +484,14 @@ impl State {
             self.query_target();
         }
         self.collection_tick();
+        if self
+            .last_time_refresh
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(60))
+        {
+            self.last_time_refresh = Some(now);
+            changed |= !self.items.is_empty() || !self.app_pins.is_empty();
+        }
+        changed || self.filter == Filter::Collections || self.collection.capture.is_some()
     }
 
     fn interacting(&self) -> bool {
@@ -2422,7 +2447,7 @@ impl State {
         self.request(Request::DragPrepare(serial), "clipboard_prepare_drag", args);
     }
 
-    pub fn event_tx(&mut self, name: &str, payload: Value, tx: &mut Tx) {
+    pub fn event_tx(&mut self, name: &str, payload: Value, tx: &mut Tx) -> bool {
         if name == "clipboard-navigation-key" {
             let key: Shortcut = parsed(payload);
             if self.visible && key.generation == self.navigation_generation {
@@ -2438,8 +2463,9 @@ impl State {
                 tx.handoff_drag_out(item);
             }
         } else {
-            self.event(name, payload);
+            return self.event(name, payload);
         }
+        true
     }
 
     fn cancel_drag(&mut self) {
@@ -2534,6 +2560,25 @@ impl State {
     fn click_suppressed(&self) -> bool {
         self.suppress_click_until
             .is_some_and(|until| Instant::now() < until)
+    }
+
+    pub(crate) fn reply_changed(&mut self, tag: String, result: Result<Value, String>) -> bool {
+        let Some(request) = tag.parse().ok().and_then(|id| self.requests.get(&id)) else {
+            return false;
+        };
+        let changed = match request {
+            Request::Ignore => false,
+            Request::Peers => self.menu.is_some(),
+            Request::Application => result.as_ref().is_ok_and(|value| {
+                value["id"].as_str() != self.target.as_ref().map(|app| app.id.as_str())
+            }),
+            Request::History(generation, _) | Request::Origins(generation) => {
+                *generation == self.generation
+            }
+            _ => true,
+        };
+        self.reply(tag, result);
+        self.visible && changed
     }
 
     pub fn reply(&mut self, tag: String, result: Result<Value, String>) {
@@ -3384,6 +3429,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn idle_ticks_and_unchanged_target_preserve_the_view() {
+        let mut s = State::default();
+        s.shown(Value::Null);
+        let target = |s: &State| {
+            s.requests
+                .iter()
+                .find_map(|(id, r)| matches!(r, Request::Application).then(|| id.to_string()))
+                .unwrap()
+        };
+        assert!(!s.event("tick", Value::Null));
+        assert!(!s.reply_changed(target(&s), Ok(Value::Null)));
+        s.query_target();
+        assert!(s.reply_changed(target(&s), Ok(json!({"id":"app","name":"App"}))));
+        s.query_target();
+        assert!(!s.reply_changed(target(&s), Ok(json!({"id":"app","name":"App"}))));
+        assert!(!s.event("tick", Value::Null));
+        s.notice = "test".into();
+        s.notice_until = Some(Instant::now());
+        assert!(s.event("tick", Value::Null));
+        assert!(s.notice.is_empty());
+        assert!(!s.event("tick", Value::Null));
+        s.items.push(Item::default());
+        s.last_time_refresh = Some(Instant::now() - Duration::from_secs(61));
+        assert!(s.event("tick", Value::Null));
+        assert!(!s.event("tick", Value::Null));
+    }
+
+    #[test]
     fn retired_panel_replies_cannot_consume_new_requests() {
         let mut old = State::default();
         old.request(Request::Ignore, "clipboard_labels", Value::Null);
@@ -3710,7 +3783,7 @@ mod native_tests {
         runtime.update(|state, tx| {
             state.event_tx("native-drag", json!({
             "token": "prepared", "text": "Example", "html": "<strong>Example</strong>", "files": []
-        }), tx)
+        }), tx);
         });
         let native = runtime.take_drag_out().expect("Rune system drag");
         assert_eq!(native.item.plain_text(), Some("Example"));

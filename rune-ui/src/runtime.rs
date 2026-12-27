@@ -30,11 +30,11 @@ trait Surface: Default + 'static {
             focused,
         });
     }
-    fn event(&mut self, name: &str, payload: Value);
-    fn event_tx(&mut self, name: &str, payload: Value, _tx: &mut Tx) {
-        self.event(name, payload);
+    fn event(&mut self, name: &str, payload: Value) -> bool;
+    fn event_tx(&mut self, name: &str, payload: Value, _tx: &mut Tx) -> bool {
+        self.event(name, payload)
     }
-    fn reply(&mut self, tag: String, result: Result<Value, String>);
+    fn reply(&mut self, tag: String, result: Result<Value, String>) -> bool;
 }
 
 macro_rules! surface {
@@ -47,22 +47,21 @@ macro_rules! surface {
             fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool { self.key(ev, tx) }
             fn shown(&mut self, payload: Value) { self.shown(payload); }
             fn hidden(&mut self) { self.hidden(); }
-            fn event(&mut self, name: &str, payload: Value) { self.event(name, payload); }
-            fn reply(&mut self, tag: String, result: Result<Value, String>) { self.reply(tag, result); }
+            fn event(&mut self, name: &str, payload: Value) -> bool { self.event(name, payload) }
+            fn reply(&mut self, tag: String, result: Result<Value, String>) -> bool { self.reply_changed(tag, result) }
         }
     }
 }
 surface!(
     main_window,
     |s: &mut main_window::State, host| s.host = host,
-    const POLL: Option<fn(&mut Self, f64, &mut Tx) -> bool> =
-        Some(main_window::State::poll_sound_mute);
+    const POLL: Option<fn(&mut Self, f64, &mut Tx) -> bool> = Some(main_window::State::poll);
 );
 surface!(
     clipboard,
     |s: &mut clipboard::State, host| s.host = host,
-    fn event_tx(&mut self, name: &str, payload: Value, tx: &mut Tx) {
-        clipboard::State::event_tx(self, name, payload, tx);
+    fn event_tx(&mut self, name: &str, payload: Value, tx: &mut Tx) -> bool {
+        clipboard::State::event_tx(self, name, payload, tx)
     },
     fn focus(&mut self, focused: bool) {
         self.panel_focus(false, focused);
@@ -407,7 +406,7 @@ fn route<S: Surface>(handle: AppHandle<S>) -> Deliver {
             });
         }
         Message::Destroy { .. } => handle.close(),
-        Message::Reply { tag, result, .. } => handle.update(move |s, _| s.reply(tag, result)),
+        Message::Reply { tag, result, .. } => handle.update_if(move |s, _| s.reply(tag, result)),
         Message::Event { name, payload, .. } => match name.as_str() {
             "remote-drag-ready" => handle.update(move |s, tx| {
                 if let (Some(peer), Some(share), Some(path)) = (
@@ -432,7 +431,7 @@ fn route<S: Surface>(handle: AppHandle<S>) -> Deliver {
                 }
             }),
             "native-drag-window" => handle.update(|_, tx| tx.drag_window()),
-            _ => handle.update(move |s, tx| {
+            _ => handle.update_if(move |s, tx| {
                 if name == "clipboard-window-pin-changed"
                     && let Some(window) = s.host().native.borrow().as_ref()
                 {
@@ -470,6 +469,49 @@ impl ClipboardIdle {
 
     fn expired(&mut self, now: Instant) -> bool {
         self.deadline.take_if(|at| now >= *at).is_some()
+    }
+}
+
+fn needs_tick(label: &str) -> bool {
+    matches!(label, "clipboard" | "permission-guide")
+        || label.starts_with("gaze-calibration-")
+        || label.starts_with("clipboard-editor-")
+}
+
+fn broadcast(windows: &HashMap<String, Endpoint>, name: String, payload: Value) {
+    // Deliver the small projection first so the original snapshot can
+    // always be moved into the final full listener.
+    let peers_only = name == "transfer-state";
+    if peers_only && let Some(panel) = windows.get("clipboard").filter(|w| w.visible) {
+        (panel.deliver)(Message::Event {
+            window: None,
+            name: name.clone(),
+            payload: protocol::peer_snapshot(&payload),
+        });
+    }
+    let mut targets = windows
+        .iter()
+        .filter(|(label, w)| {
+            w.visible
+                && !(peers_only && *label == "clipboard")
+                && protocol::subscribed(label, &name)
+        })
+        .peekable();
+    while let Some((_, w)) = targets.next() {
+        if targets.peek().is_none() {
+            (w.deliver)(Message::Event {
+                window: None,
+                name,
+                payload,
+            });
+            break;
+        } else {
+            (w.deliver)(Message::Event {
+                window: None,
+                name: name.clone(),
+                payload: payload.clone(),
+            });
+        }
     }
 }
 
@@ -511,10 +553,10 @@ fn dispatch(
         }
         let ticking = windows
             .iter()
-            .any(|(label, w)| label != "main" && w.visible);
+            .any(|(label, w)| needs_tick(label) && w.visible);
         if ticking && now >= tick {
             for (label, w) in &windows {
-                if label != "main" && w.visible {
+                if needs_tick(label) && w.visible {
                     (w.deliver)(Message::Event {
                         window: None,
                         name: "tick".into(),
@@ -538,14 +580,16 @@ fn dispatch(
         } else {
             inbox.recv().unwrap_or(Message::Quit)
         };
-        let target = match &input {
+        let target = match input {
             Message::Quit => {
                 main.quit();
                 return;
             }
-            Message::Reply { window, tag, .. }
-                if window == "main" && tag.starts_with("promise:") =>
-            {
+            Message::Reply {
+                ref window,
+                ref tag,
+                ..
+            } if window == "main" && tag.starts_with("promise:") => {
                 if let Message::Reply { tag, result, .. } = input {
                     crate::promises::complete(&tag, result);
                 }
@@ -556,23 +600,21 @@ fn dispatch(
                 name,
                 payload,
             } => {
-                for w in windows.values().filter(|w| w.visible) {
-                    (w.deliver)(Message::Event {
-                        window: None,
-                        name: name.clone(),
-                        payload: payload.clone(),
-                    });
-                }
+                broadcast(&windows, name, payload);
                 continue;
             }
             Message::Event {
-                window: Some(label),
+                window: Some(ref label),
                 ..
             }
-            | Message::Reply { window: label, .. }
-            | Message::Show { window: label, .. }
-            | Message::Hide { window: label }
-            | Message::Destroy { window: label } => label.clone(),
+            | Message::Reply {
+                window: ref label, ..
+            }
+            | Message::Show {
+                window: ref label, ..
+            }
+            | Message::Hide { window: ref label }
+            | Message::Destroy { window: ref label } => label.clone(),
         };
         if matches!(input, Message::Show { .. }) && !windows.contains_key(&target) {
             let (send, receive) = mpsc::sync_channel(1);
@@ -711,7 +753,7 @@ pub fn run() {
                         Some(delay) => match changes.recv_timeout(delay) {
                             Ok(value) => interval = value,
                             Err(mpsc::RecvTimeoutError::Timeout) => {
-                                target.update(|s, _| s.event("tick", Value::Null))
+                                target.update_if(|s, _| s.event("tick", Value::Null))
                             }
                             Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         },
@@ -748,6 +790,72 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn subscriptions_keep_native_windows_isolated() {
+        use protocol::subscribed;
+        for label in [
+            "clipboard",
+            "permission-guide",
+            "clipboard-editor-5",
+            "gaze-calibration-2",
+        ] {
+            assert!(needs_tick(label));
+            assert!(!subscribed(label, "transfer-progress"));
+            assert!(!subscribed(label, "gaze-preview"));
+        }
+        for label in ["main", "continuous-paste-hud", "tray-transfer"] {
+            assert!(!needs_tick(label));
+        }
+        assert!(subscribed("main", "gaze-preview"));
+        assert!(subscribed("main", "gaze-calibration-cancel"));
+        assert!(subscribed("tray-transfer", "transfer-progress"));
+        assert!(subscribed("clipboard-editor-5", "app-settings-changed"));
+        assert!(subscribed("gaze-calibration-2", "gaze-calibration-flow"));
+        assert!(subscribed("clipboard", "transfer-state"));
+        assert!(!subscribed("continuous-paste-hud", "transfer-state"));
+        let peers = serde_json::json!({"revision":9,"peers":[{"id":"peer"}]});
+        let mut full = peers.clone();
+        full["transfers"] = serde_json::json!([{"files":[{"name":"private"}]}]);
+        assert_eq!(protocol::peer_snapshot(&full), peers);
+    }
+
+    #[test]
+    fn broadcasts_skip_hidden_and_unrelated_windows_and_only_share_peers_with_clipboard() {
+        let (send, events) = mpsc::channel();
+        let windows = ["main", "clipboard", "tray-transfer", "clipboard-editor-1"]
+            .into_iter()
+            .map(|label| {
+                let tx = send.clone();
+                (
+                    label.to_owned(),
+                    Endpoint {
+                        visible: label != "tray-transfer",
+                        deliver: Box::new(move |msg| {
+                            let Message::Event { payload, .. } = msg else {
+                                panic!("expected event")
+                            };
+                            tx.send((label, payload)).unwrap();
+                        }),
+                    },
+                )
+            })
+            .collect();
+        for n in 1..=25 {
+            broadcast(&windows, "transfer-progress".into(), serde_json::json!(n));
+            assert_eq!(events.try_recv().unwrap(), ("main", serde_json::json!(n)));
+        }
+        assert!(events.try_recv().is_err());
+        let snapshot = serde_json::json!({"revision":26,"peers":[],"transfers":[{"id":"a"}]});
+        broadcast(&windows, "transfer-state".into(), snapshot.clone());
+        let received = events.try_iter().collect::<HashMap<_, _>>();
+        assert_eq!(received.len(), 2);
+        assert_eq!(received["main"], snapshot);
+        assert_eq!(
+            received["clipboard"],
+            serde_json::json!({"revision":26,"peers":[]})
+        );
+    }
+
     #[test]
     fn clipboard_idle_deadline_cancels_on_reopen_and_fires_once_per_hide() {
         let mut idle = ClipboardIdle::default();

@@ -89,12 +89,8 @@ fn refresh(s: &mut State) {
         return;
     }
     s.store(PENDING, json!({"kind":"refresh"}));
-    s.call(
-        "automation-history:refresh",
-        "list_automation_activities",
-        json!({"automationId":null,"limit":100}),
-    );
-    s.call("automations", "list_automations", Value::Null);
+    s.refresh_activities(true);
+    s.refresh_rules();
 }
 
 fn command(s: &mut State, kind: &str, activity: &str, expected: Value) {
@@ -1151,6 +1147,38 @@ mod tests {
     }
 
     #[test]
+    fn manual_history_refresh_joins_pending_activity_updates_and_releases_controls() {
+        let (mut s, rx) = setup(json!([]));
+        s.refresh_activities(false);
+        refresh(&mut s);
+        s.refresh_activities(false);
+        assert!(busy(&s));
+        let queries = || {
+            rx.try_iter()
+                .filter_map(|req| match req {
+                    Request::Call { command, tag, .. }
+                        if command == "list_automation_activities" =>
+                    {
+                        Some(tag)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(queries(), ["activities"]);
+        s.reply("activities".into(), Ok(json!([])));
+        assert!(busy(&s));
+        assert_eq!(queries(), ["automation-history:refresh"]);
+        s.reply(
+            "automation-history:refresh".into(),
+            Ok(json!([{"id":"latest"}])),
+        );
+        assert!(!busy(&s));
+        assert_eq!(s.datum("activities")[0]["id"], "latest");
+        assert!(queries().is_empty());
+    }
+
+    #[test]
     fn approval_requires_the_current_snapshot_and_cannot_repeat() {
         let first = awaiting(1, &[]);
         let second = awaiting(2, &[1]);
@@ -1170,7 +1198,7 @@ mod tests {
             "list_automation_activities",
             json!({"automationId":null,"limit":100})
         ));
-        reply(&mut state, "automation-history:refresh", Ok(json!([first])));
+        state.reply("automation-history:refresh".into(), Ok(json!([first])));
         rx.try_iter().for_each(drop);
         command(&mut state, "confirm", "run", old.clone());
         assert!(rx.try_recv().is_err());
@@ -1197,7 +1225,7 @@ mod tests {
         ));
         reply(&mut state, "automation-history:command", Ok(Value::Null));
         rx.try_iter().for_each(drop);
-        reply(&mut state, "automation-history:refresh", Ok(json!([entry])));
+        state.reply("automation-history:refresh".into(), Ok(json!([entry])));
         command(&mut state, "confirm", "run", approval(&entry).unwrap());
         command(&mut state, "cancel", "run", Value::Null);
         assert!(rx.try_recv().is_err());

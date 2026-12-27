@@ -267,14 +267,14 @@ impl State {
         true
     }
 
-    pub(super) fn check_side_bounds(&mut self) {
+    pub(super) fn check_side_bounds(&mut self) -> bool {
         // The native observer handles live flips. Defer size changes and
         // text reflow until release, especially on narrow displays.
         #[cfg(target_os = "macos")]
         if self.side.handle.as_ref().is_some_and(macos::tracking) {
-            return;
+            return false;
         }
-        self.follow_side();
+        self.follow_side()
     }
 
     pub(super) fn follow_side(&mut self) -> bool {

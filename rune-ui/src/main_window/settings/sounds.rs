@@ -230,7 +230,7 @@ pub(super) fn notifications(s: &State, t: Theme) -> El {
             ),
         ));
     }
-    for rule in list(s.datum("automations")) {
+    for rule in list(s.datum("sound-automations")) {
         let id = id(rule);
         let enabled = !list(&sounds["mutedAutomationIds"])
             .iter()
@@ -678,7 +678,7 @@ mod tests {
             s.event(
                 "sound-mute-changed",
                 json!(chrono::Utc::now().timestamp_millis() + 3600000),
-            )
+            );
         });
         rt.frame(0.05);
         assert!(

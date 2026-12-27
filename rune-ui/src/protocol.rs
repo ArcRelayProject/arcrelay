@@ -74,6 +74,28 @@ pub enum Message {
     Quit,
 }
 
+/// Global event subscriptions shared by both ends of the pipe. Explicitly
+/// addressed messages (including native drag and focus events) bypass this.
+pub fn subscribed(window: &str, event: &str) -> bool {
+    match event {
+        "app-settings-changed" => {
+            matches!(
+                window,
+                "main" | "clipboard" | "tray-transfer" | "permission-guide"
+            ) || window.starts_with("clipboard-editor-")
+        }
+        "transfer-state" => matches!(window, "main" | "clipboard" | "tray-transfer"),
+        "transfer-progress" => matches!(window, "main" | "tray-transfer"),
+        "gaze-calibration-flow" => window.starts_with("gaze-calibration-"),
+        "clipboard-continuous-paste-error" => window == "clipboard",
+        _ => window == "main",
+    }
+}
+
+pub fn peer_snapshot(snapshot: &Value) -> Value {
+    serde_json::json!({"revision":snapshot["revision"], "peers":snapshot["peers"]})
+}
+
 pub fn write(out: &mut impl Write, msg: &impl Serialize) -> io::Result<()> {
     let buf = serde_json::to_vec(msg)?;
     if buf.len() > MAX_FRAME {
