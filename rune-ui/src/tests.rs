@@ -114,10 +114,17 @@ fn picker(theme: &str, mut fixture: Value) -> clipboard::State {
     assert!(history && labels && settings);
     let mut painted = false;
     while let Ok(task) = tasks.try_recv() {
-        if let crate::Paint::Render(tag, layout) = task {
-            let mut document = crate::preview::Document::new(layout).unwrap();
-            state.rendered(tag, Ok(document.paint()));
-            painted = true;
+        match task {
+            crate::Paint::Render(tag, layout) => {
+                let mut document = crate::preview::Document::new(layout).unwrap();
+                state.rendered(tag, Ok(document.paint()));
+                painted = true;
+            }
+            crate::Paint::Thumbnail(tag, value) => state.rendered(
+                tag,
+                Ok(clipboard::decode_image(&value).expect("fixture thumbnail")),
+            ),
+            _ => {}
         }
     }
     if !fixture.is_null() {

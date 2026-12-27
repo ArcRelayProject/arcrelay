@@ -20,6 +20,7 @@ pub struct Host {
 }
 
 enum Paint {
+    Thumbnail(String, Value),
     Render(String, preview::Layout),
     Select(String, (f32, f32), (f32, f32)),
     Word(String, (f32, f32)),

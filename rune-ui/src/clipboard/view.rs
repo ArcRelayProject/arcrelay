@@ -750,8 +750,9 @@ fn navigation(s: &State, p: Palette) -> El {
 }
 
 fn history(s: &State, p: Palette, env: rune::Env) -> El {
-    let quick = s.quick_ids();
-    let records = s.rows();
+    let layout = s.layout();
+    let viewport = s.list_height();
+    let quick = layout.quick(s.scroll, viewport);
     let mut contents = col().w_full().px(10.0).pt(8.0).pb(12.0).gap(8.0);
     let mut view = col()
         .key(LIST_KEY)
@@ -761,43 +762,35 @@ fn history(s: &State, p: Palette, env: rune::Env) -> El {
         .fill(p.sunken)
         .label(s.tr("剪贴板记录", "Clipboard Records"))
         .scroll(ScrollSpec::default())
-        .on_scroll_offset_state(move |s: &mut State, pos, _| {
-            s.viewport_changed(pos.viewport[0], pos.viewport[1], env.scale, env.system_dark);
-            s.scrolled(pos.offset[1]);
-        });
-    if s.error.is_empty() && !records.is_empty() {
-        let mut position = 8.0;
-        let mut skipped: Option<(u64, f32)> = None;
-        let viewport = s.list_height();
-        for record in records {
-            let height = s.row_height(record);
-            let visible = position + height >= s.scroll - viewport * 1.5
-                && position <= s.scroll + viewport * 2.5;
-            if visible || s.selected == Some(record.id) {
-                if let Some((first, height)) = skipped.take() {
-                    contents = contents.child(
-                        el().key(format!("clipboard-unmounted-{first}"))
-                            .w_full()
-                            .h(height - 8.0),
-                    );
-                }
-                let index = quick
-                    .iter()
-                    .position(|id| *id == record.id)
-                    .map(|index| index + 1);
-                contents = contents.child(history_row(s, p, record, index));
-            } else {
-                let (_, skipped_height) = skipped.get_or_insert((record.id, 0.0));
-                *skipped_height += height;
+        .on_scroll_offset_state(move |s: &mut State, pos, tx| {
+            let resized =
+                s.viewport_changed(pos.viewport[0], pos.viewport[1], env.scale, env.system_dark);
+            if !s.scrolled(pos.offset[1]) && !resized {
+                tx.live_only();
             }
-            position += height;
+        });
+    if s.error.is_empty() && layout.len() != 0 {
+        // Keep the selected row mounted for keyboard focus and scroll-to-key.
+        let range = layout.mounted(s.scroll, viewport);
+        let selected = s.selected.and_then(|id| layout.index(id));
+        let before = selected.filter(|i| *i < range.start);
+        let after = selected.filter(|i| *i >= range.end);
+        let spacer = |start, end| {
+            el().key(format!("clipboard-unmounted-{}", layout.item(s, start).id))
+                .w_full()
+                .h(layout.top(end) - layout.top(start) - 8.)
+        };
+        let mut next = 0;
+        for i in before.into_iter().chain(range).chain(after) {
+            if i > next {
+                contents = contents.child(spacer(next, i));
+            }
+            let rank = quick.contains(&i).then(|| i - quick.start + 1);
+            contents = contents.child(history_row(s, p, layout.item(s, i), rank));
+            next = i + 1;
         }
-        if let Some((first, height)) = skipped {
-            contents = contents.child(
-                el().key(format!("clipboard-unmounted-{first}"))
-                    .w_full()
-                    .h(height - 8.0),
-            );
+        if next < layout.len() {
+            contents = contents.child(spacer(next, layout.len()));
         }
     } else {
         let text = if !s.error.is_empty() {

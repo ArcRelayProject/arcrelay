@@ -3,6 +3,7 @@ mod collections;
 #[cfg(all(test, feature = "headless"))]
 mod contract_tests;
 mod icons;
+mod layout;
 mod model;
 mod view;
 
@@ -149,6 +150,7 @@ pub struct State {
     focus_request: u64,
     editing_release_at: Option<Instant>,
     scroll: f32,
+    layout: std::cell::OnceCell<layout::Layout>,
     viewport_height: f32,
     viewport_width: f32,
     scroll_request: Option<ScrollRequest>,
@@ -266,6 +268,7 @@ impl State {
         self.focus_search_pending = false;
         self.editing_release_at = None;
         self.search_due = None;
+        self.layout.take();
         self.filter = Filter::All;
         self.label = None;
         self.items.clear();
@@ -583,6 +586,7 @@ impl State {
                 self.queue_scroll(ScrollRequest::Offset(0.0));
                 self.selected = None;
                 self.multi.clear();
+                self.layout.take();
                 self.app_pins.clear();
                 self.app_pin_ids.clear();
                 self.items.clear();
@@ -672,6 +676,7 @@ impl State {
         self.cursor = page.next_cursor;
         self.total = page.total_count.or(self.total);
         self.history_revision = page.revision;
+        self.layout.take();
         if preserve || requested.is_none() {
             self.items.clear();
         }
@@ -784,6 +789,7 @@ impl State {
 
     fn abandon_navigation(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        self.layout.take();
         self.nearby = None;
         self.timeline_target = None;
         self.pending_snapshot = None;
@@ -798,6 +804,7 @@ impl State {
         }
         self.abandon_navigation();
         self.search_due = None;
+        self.layout.take();
         self.filter = filter;
         self.app_pins.clear();
         self.items.clear();
@@ -1083,9 +1090,19 @@ impl State {
         content + 44.0
     }
 
-    fn viewport_changed(&mut self, width: f32, height: f32, scale: f32, system_dark: bool) {
+    fn viewport_changed(&mut self, width: f32, height: f32, scale: f32, system_dark: bool) -> bool {
+        if self.viewport_width == width
+            && self.viewport_height == height
+            && self.scale == scale
+            && self.system_dark == system_dark
+        {
+            return false;
+        }
         let rerender =
             (self.list_width() - width).abs() >= 0.5 || (self.scale - scale).abs() > 0.05;
+        if self.list_width() != width {
+            self.layout.take();
+        }
         let dark = self.dark();
         self.viewport_width = width;
         self.viewport_height = height;
@@ -1095,58 +1112,53 @@ impl State {
             self.invalidate_html();
         }
         self.prefetch();
+        true
     }
 
-    fn scrolled(&mut self, offset: f32) {
-        self.scroll = offset.max(0.0);
-        self.prefetch();
+    // Rune can move an existing scroll layer without committing a new view.
+    // Rebuild only when mounted cards, number shortcuts, or paging change.
+    fn scrolled(&mut self, offset: f32) -> bool {
+        let previous = self.scroll;
+        self.scroll = offset.max(0.);
         let height = self.list_height();
-        let end: f32 = self.rows().iter().map(|row| self.row_height(row)).sum();
-        if offset + height * 1.75 >= end {
+        let span = height.max(320.);
+        let layout = self.layout();
+        let end = layout.top(layout.len()) - 8.;
+        let ranks = layout.quick(previous, height) != layout.quick(self.scroll, height);
+        let moved = layout.mounted(previous, height) != layout.mounted(self.scroll, height);
+        if ranks || moved || layout.buffered(previous, span) != layout.buffered(self.scroll, span) {
+            self.prefetch();
+        }
+        let loading = self.loading;
+        if self.scroll + height * 1.75 >= end {
             self.load_older();
         }
-        if offset < height * 0.75 && self.nearby.is_some() {
+        if self.scroll < height * 0.75 && self.nearby.is_some() {
             self.load_timeline(TimelineRequest::Newer, None);
         }
+        ranks || moved || loading != self.loading
     }
 
     fn quick_ids(&self) -> Vec<u64> {
-        let mut y = 8.0;
-        let height = self.list_height();
-        let mut ids = Vec::new();
-        for item in self.rows() {
-            let row_height = self.row_height(item);
-            let visible = (y + row_height - 8.0).min(self.scroll + height) - y.max(self.scroll);
-            if visible >= (row_height - 8.0).min(height) * 0.5 {
-                ids.push(item.id);
-                if ids.len() >= 9 {
-                    break;
-                }
-            }
-            y += row_height;
-            if y >= self.scroll + height {
-                break;
-            }
-        }
-        ids
+        let layout = self.layout();
+        layout
+            .quick(self.scroll, self.list_height())
+            .map(|i| layout.item(self, i).id)
+            .collect()
     }
 
     fn prefetch(&mut self) {
-        let mut offset = 8.0;
-        let span = self.list_height().max(320.0);
-        let ids: Vec<_> = self
-            .rows()
-            .into_iter()
-            .filter_map(|item| {
-                let height = self.row_height(item);
-                let visible = offset + height >= self.scroll - span * 0.5
-                    && offset <= self.scroll + span * 1.75;
-                offset += height;
-                if visible && !item.sensitive && item.kind != Kind::Text {
-                    Some((item.id, item.updated_at_ms, item.kind))
-                } else {
-                    None
-                }
+        let span = self.list_height().max(320.);
+        let layout = self.layout();
+        let ids: Vec<_> = layout
+            .buffered(self.scroll, span)
+            .filter_map(|i| {
+                let item = layout.item(self, i);
+                (!item.sensitive && item.kind != Kind::Text).then_some((
+                    item.id,
+                    item.updated_at_ms,
+                    item.kind,
+                ))
             })
             .collect();
         for (id, revision, kind) in ids {
@@ -1179,45 +1191,53 @@ impl State {
             );
         }
         self.prefetch_html();
-        if self.row_assets.len() > 144 {
-            let mut offset = 8.0;
-            let live: HashSet<_> = self
-                .rows()
-                .into_iter()
-                .filter_map(|item| {
-                    let top = offset;
-                    offset += self.row_height(item);
-                    (offset >= self.scroll - span * 2.0 && top <= self.scroll + span * 3.0)
-                        .then_some(item.id)
-                })
-                .collect();
-            self.row_assets.retain(|id, _| live.contains(id));
-            self.rendered_rows.retain(|id, _| live.contains(id));
-            self.rendering_rows.retain(|id| live.contains(id));
-        }
+        self.trim_row_assets();
+    }
+
+    fn trim_row_assets(&mut self) {
+        // Leave room for reversing direction without keeping a bitmap for
+        // every history entry. Visible and overscan rows take priority.
+        const CACHE_BYTES: u64 = 12 * 1024 * 1024;
+        let cost = |frame: &Rendered| {
+            let (width, height) = frame.pixels.size();
+            u64::from(width) * u64::from(height) * 4
+        };
+        let Some(layout) = self.layout.get() else {
+            return;
+        };
+        let span = self.list_height().max(320.);
+        let bytes = self
+            .row_assets
+            .values()
+            .map(|row| {
+                row.image.as_ref().map_or(0, cost)
+                    + row.html.as_ref().map_or(0, |html| html.len() as u64)
+            })
+            .sum::<u64>()
+            + self.rendered_rows.values().map(cost).sum::<u64>();
+        let range = if bytes > CACHE_BYTES {
+            layout.buffered(self.scroll, span)
+        } else {
+            layout.retained(self.scroll, span)
+        };
+        let keep = |id: &u64| layout.index(*id).is_some_and(|i| range.contains(&i));
+        self.row_assets.retain(|id, _| keep(id));
+        self.rendered_rows.retain(|id, _| keep(id));
+        self.rendering_rows.retain(keep);
     }
 
     fn visible_anchor(&self) -> Option<(u64, f32)> {
-        let mut y = 8.0;
-        for item in self.rows() {
-            let end = y + self.row_height(item);
-            if end > self.scroll {
-                return Some((item.id, y - self.scroll));
-            }
-            y = end;
+        let layout = self.layout();
+        let i = layout.first_at(self.scroll);
+        if layout.top(layout.len()) <= self.scroll || i >= layout.len() {
+            return None;
         }
-        None
+        Some((layout.item(self, i).id, layout.top(i) - self.scroll))
     }
 
     fn row_start(&self, id: u64) -> Option<f32> {
-        let mut y = 8.0;
-        for item in self.rows() {
-            if item.id == id {
-                return Some(y);
-            }
-            y += self.row_height(item);
-        }
-        None
+        let layout = self.layout();
+        layout.index(id).map(|index| layout.top(index))
     }
 
     fn restore_anchor(&mut self, anchor: Option<(u64, f32)>) {
@@ -1355,6 +1375,7 @@ impl State {
                 self.filter = Filter::All;
                 self.label = None;
                 self.multi.clear();
+                self.layout.take();
                 self.items = page.entries;
                 self.selected = Some(anchor.id);
                 self.timeline_target = Some(anchor.id);
@@ -1366,6 +1387,7 @@ impl State {
                     self.return_to_search();
                     return;
                 };
+                self.layout.take();
                 self.items = page.entries;
                 if let Some(nearby) = &mut self.nearby {
                     nearby.newer = page.newer_cursor;
@@ -1386,6 +1408,7 @@ impl State {
                     .into_iter()
                     .filter(|item| seen.insert(item.id))
                     .collect();
+                self.layout.take();
                 if newer {
                     let mut entries = added;
                     entries.append(&mut self.items);
@@ -1428,6 +1451,7 @@ impl State {
         self.inputs.remove(SEARCH_KEY);
         self.filter = previous.filter;
         self.label = previous.label;
+        self.layout.take();
         self.items = previous.items;
         self.cursor = previous.cursor;
         self.total = previous.total;
@@ -1645,6 +1669,18 @@ impl State {
         }
         let mut fields = tag.split(':');
         match (fields.next(), fields.next()) {
+            (Some("thumb"), Some(id)) => {
+                if let Ok(id) = id.parse::<u64>()
+                    && let Some(row) = self.row_assets.get_mut(&id)
+                    && fields
+                        .next()
+                        .and_then(|revision| revision.parse::<i64>().ok())
+                        == Some(row.revision)
+                {
+                    row.image = result.ok();
+                    self.trim_row_assets();
+                }
+            }
             (Some("row"), Some(id)) => {
                 let Ok(id) = id.parse::<u64>() else {
                     return;
@@ -1655,6 +1691,7 @@ impl State {
                     self.rendering_rows.remove(&id);
                     if let Ok(pixels) = result {
                         self.rendered_rows.insert(id, pixels);
+                        self.trim_row_assets();
                     }
                 }
             }
@@ -2472,6 +2509,7 @@ impl State {
                 if let Ok(value) = result {
                     let target: Option<Application> = parsed(value);
                     if target.as_ref().map(|v| &v.id) != self.target.as_ref().map(|v| &v.id) {
+                        self.layout.take();
                         self.target = target;
                         self.app_pins.clear();
                         self.app_pin_ids.clear();
@@ -2499,6 +2537,7 @@ impl State {
                         .then(|| self.visible_anchor())
                         .flatten();
                     let old_first = self.rows().first().map(|item| item.id);
+                    self.layout.take();
                     self.app_pins = parsed(value);
                     self.app_pin_ids = self.app_pins.iter().map(|item| item.id).collect();
                     if self.scroll < 8.0
@@ -2597,7 +2636,18 @@ impl State {
                                     self.render_row(id, revision, html);
                                 }
                             }
-                            Kind::Image => row.image = decode_image(&value),
+                            Kind::Image => {
+                                if let Some(queue) = &self.host.previews {
+                                    if value.is_string() {
+                                        queue(crate::Paint::Thumbnail(
+                                            format!("thumb:{id}:{revision}"),
+                                            value,
+                                        ));
+                                    }
+                                } else {
+                                    row.image = decode_image(&value);
+                                }
+                            }
                             Kind::Files => {
                                 row.files = parsed(value);
                                 row.file_error = false;
@@ -3236,7 +3286,7 @@ fn code_like(value: &str) -> bool {
             .any(|prefix| value.trim_start().starts_with(prefix))
 }
 
-fn decode_image(value: &Value) -> Option<Rendered> {
+pub(super) fn decode_image(value: &Value) -> Option<Rendered> {
     use base64::Engine as _;
     let value = value.as_str()?;
     let bytes = if let Some((_, data)) = value
@@ -3283,6 +3333,79 @@ mod tests {
     }
 
     #[test]
+    fn indexed_shortcuts_follow_pinned_rows_and_width_changes() {
+        let mut state = State {
+            items: (1..=500)
+                .map(|id| Item {
+                    id,
+                    kind: if id % 3 == 0 { Kind::Image } else { Kind::Text },
+                    preview: "文".repeat(30),
+                    ..Item::default()
+                })
+                .collect(),
+            ..State::default()
+        };
+        state.app_pins.push(state.items[6].clone());
+        assert_eq!(state.layout().len(), 500);
+        assert_eq!(state.row_start(7), Some(8.));
+        let wide = state.row_start(1).unwrap();
+        assert!(state.viewport_changed(360., 550., 1., false));
+        assert!(state.row_start(1).unwrap() > wide);
+        assert!(!state.viewport_changed(360., 550., 1., false));
+        for scroll in [0., 8., 67., 111., 301., 19500., 45123.] {
+            state.scroll = scroll;
+            let mut expected = vec![];
+            let mut top = 8.;
+            for item in state.rows() {
+                let height = state.row_height(item) - 8.;
+                let visible = (top + height).min(scroll + 550.) - top.max(scroll);
+                if visible >= height / 2. {
+                    expected.push(item.id);
+                }
+                top += height + 8.;
+            }
+            assert_eq!(state.quick_ids(), expected);
+            let (id, offset) = state.visible_anchor().unwrap();
+            assert_eq!(state.row_start(id), Some(scroll + offset));
+        }
+    }
+
+    #[test]
+    fn small_scroll_reuses_cards_and_late_thumbnails_do_not_repopulate_cache() {
+        let mut state = State {
+            visible: true,
+            items: (1..=500)
+                .map(|id| Item {
+                    id,
+                    kind: Kind::Image,
+                    updated_at_ms: 7,
+                    ..Item::default()
+                })
+                .collect(),
+            ..State::default()
+        };
+        let image = || {
+            Ok(Rendered {
+                pixels: rune::Pixels::from_rgba(1, 1, vec![0; 4]),
+                width: 1.,
+                height: 1.,
+                selection: None,
+            })
+        };
+        state.prefetch();
+        assert!(!state.scrolled(1.));
+        assert!(state.row_assets.contains_key(&1));
+        assert!(state.scrolled(30000.));
+        state.rendered("thumb:1:7".into(), image());
+        assert!(!state.row_assets.contains_key(&1));
+        let id = state.quick_ids()[0];
+        state.rendered(format!("thumb:{id}:6"), image());
+        assert!(state.row_assets[&id].image.is_none());
+        state.rendered(format!("thumb:{id}:7"), image());
+        assert!(state.row_assets[&id].image.is_some());
+    }
+
+    #[test]
     fn multi_selection_preserves_order_when_toggled() {
         let mut ids = vec![3, 1, 2];
         toggle(&mut ids, 1);
@@ -3322,6 +3445,18 @@ mod native_tests {
         let mut runtime = Runtime::new(state, view, (540.0, 820.0), Env::new(false, 1.0));
         runtime.frame(0.0);
         (runtime, rx)
+    }
+
+    #[test]
+    fn wheel_updates_shortcuts_without_moving_the_keyboard_selection() {
+        let (mut runtime, _commands) = runtime();
+        runtime.wheel(250., 350., -2000.);
+        for step in 1..=30 {
+            runtime.frame(f64::from(step) / 60.);
+        }
+        assert!(runtime.state.scroll > 0.);
+        assert!(runtime.state.quick_ids()[0] > 1);
+        assert_eq!(runtime.state.selected, Some(1));
     }
 
     #[test]

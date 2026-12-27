@@ -42,6 +42,7 @@ fn main() {
         "clipboard-editor-1",
         "continuous-paste-hud",
         "gaze-calibration-0",
+        "main",
         "clipboard",
     ] {
         let start = Instant::now();

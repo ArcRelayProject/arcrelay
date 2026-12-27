@@ -190,9 +190,10 @@ impl Pending {
                 self.tasks
                     .retain(|p| !matches!(p, Paint::Select(..) | Paint::Word(..) | Paint::All(..)));
             }
-            Paint::Render(tag, _) => {
-                self.tasks
-                    .retain(|p| !matches!(p,Paint::Render(old,_) if old==tag));
+            Paint::Render(tag, _) | Paint::Thumbnail(tag, _) => {
+                self.tasks.retain(
+                    |p| !matches!(p,Paint::Render(old,_) | Paint::Thumbnail(old,_) if old==tag),
+                );
             }
         }
         self.tasks.push_back(task);
@@ -200,8 +201,8 @@ impl Pending {
             && let Some(index) = self
                 .tasks
                 .iter()
-                .position(|p| matches!(p, Paint::Render(..)))
-            && let Some(Paint::Render(tag, _)) = self.tasks.remove(index)
+                .position(|p| matches!(p, Paint::Render(..) | Paint::Thumbnail(..)))
+            && let Some(Paint::Render(tag, _) | Paint::Thumbnail(tag, _)) = self.tasks.remove(index)
         {
             return Some(tag);
         }
@@ -218,7 +219,7 @@ fn painter<S: Surface>(
     let queue = pending.clone();
     let skipped = handle.clone();
     thread::Builder::new()
-        .name("arcrelay-html".into())
+        .name("arcrelay-previews".into())
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
             let mut detail: Option<(String, preview::Document)> = None;
@@ -233,6 +234,7 @@ fn painter<S: Surface>(
                     };
                     let tag = match &task {
                         Paint::Render(tag, _)
+                        | Paint::Thumbnail(tag, _)
                         | Paint::All(tag)
                         | Paint::Word(tag, _)
                         | Paint::Select(tag, ..) => tag.clone(),
@@ -245,6 +247,8 @@ fn painter<S: Surface>(
                     // render so subsequent items and the native UI remain usable.
                     let result: Result<Preview, String> =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match task {
+                            Paint::Thumbnail(_, value) => clipboard::decode_image(&value)
+                                .ok_or_else(|| "Thumbnail unavailable".to_owned()),
                             Paint::Render(key, input) => {
                                 let retain = input.max_height > 150;
                                 let mut doc = preview::Document::new(input)?;
@@ -588,6 +592,10 @@ pub fn run() {
                     drag_regions: true,
                 })
                 .windowless();
+            // The main window can release its backing store when hidden. Keep the
+            // shortcut panel warm so another paste does not require GPU startup.
+            #[cfg(target_os = "macos")]
+            let primary = primary.release_gpu_when_closed();
             let picker = app::<clipboard::State>("ArcRelay 剪贴板", (540., 820.)).windowless();
             let main_handle = primary.handle();
             let picker_handle = picker.handle();
@@ -626,6 +634,15 @@ pub fn run() {
                 ..Host::default()
             };
             thread::spawn(move || dispatch(main_handle, picker_handle, requests, inbox));
+            let panel = WindowOptions::launcher_panel();
+            // Preserve nonactivation and Spaces behavior, but allow Rune to
+            // shrink hidden Metal drawables and discard unused image textures.
+            #[cfg(target_os = "macos")]
+            let panel = panel.macos(|preset| {
+                rune::MacWindowOptions::default()
+                    .nonactivating_panel(true)
+                    .collection_behavior(preset.panel_collection_behavior())
+            });
             vec![
                 rune::AnyWindowSpec::from(window(
                     primary,
@@ -638,7 +655,7 @@ pub fn run() {
                 window(
                     picker,
                     picker_host,
-                    WindowOptions::launcher_panel()
+                    panel
                         .always_on_top(cfg!(target_os = "windows"))
                         .resizable(true)
                         .min_size((420., 560.))
