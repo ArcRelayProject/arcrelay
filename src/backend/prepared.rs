@@ -138,7 +138,7 @@ impl PreparedBackend {
         let remote_files = RemoteFileManager::load_with_resources(&config_dir, resources.clone())?;
         let web_gateway = arcrelay_web_gateway::WebGatewaySupervisor::new(
             remote_files.service(),
-            env!("CARGO_PKG_VERSION"),
+            crate::host::VERSION,
         );
         let clipboard_sync = ClipboardSyncManager::new(
             service.clipboard.clone(),
@@ -202,13 +202,13 @@ impl PreparedBackend {
 
     pub fn start(
         self,
-        app: AppHandle,
+        app: DesktopHost,
         input_sessions: oneshot::Sender<broadcast::Receiver<Arc<arcrelay_network::Session>>>,
         workspace_input_router: Arc<dyn arcrelay_protocol::server::WorkspaceInputRouter>,
     ) {
         crate::app_update::start_scheduler(app.clone());
         // Preparation and long-lived services share the application runtime.
-        tauri::async_runtime::spawn(run_backend(
+        crate::application_runtime::spawn(run_backend(
             self,
             app,
             input_sessions,

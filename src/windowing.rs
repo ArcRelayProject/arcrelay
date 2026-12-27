@@ -1,9 +1,8 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use tauri::image::Image;
-use tauri::menu::{Menu, MenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{App, AppHandle, Manager};
+use crate::host::DesktopHost;
+use tray_icon::menu::{Menu, MenuItem};
+use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
 use crate::backend::DesktopState;
 
@@ -48,10 +47,10 @@ struct ClipboardWindowSize {
 
 #[cfg(target_os = "macos")]
 fn dispatch_appkit<T: Send + 'static>(
-    app: &AppHandle,
+    app: &DesktopHost,
     operation: &'static str,
-    task: impl FnOnce(AppHandle) -> tauri::Result<T> + Send + 'static,
-) -> tauri::Result<T> {
+    task: impl FnOnce(DesktopHost) -> crate::host::Result<T> + Send + 'static,
+) -> crate::host::Result<T> {
     const MAIN_THREAD_DISPATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
     let app = app.clone();
     if objc2::MainThreadMarker::new().is_some() {
@@ -65,7 +64,7 @@ fn dispatch_appkit<T: Send + 'static>(
     result_rx
         .recv_timeout(MAIN_THREAD_DISPATCH_TIMEOUT)
         .map_err(|error| {
-            tauri::Error::Io(std::io::Error::new(
+            crate::host::Error::Io(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 format!("{operation} main-thread dispatch timed out: {error}"),
             ))
@@ -93,7 +92,7 @@ pub fn main_window_exists() -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn set_main_dock_visibility(app: &AppHandle, visible: bool) {
+fn set_main_dock_visibility(app: &DesktopHost, visible: bool) {
     let revision = MAIN_DOCK_VISIBILITY_REVISION.fetch_add(1, Ordering::SeqCst) + 1;
     let changed = MAIN_DOCK_VISIBLE.swap(visible, Ordering::SeqCst) != visible;
     if changed {
@@ -111,7 +110,7 @@ fn set_main_dock_visibility(app: &AppHandle, visible: bool) {
     // a stale running-app icon behind. The revision prevents an old retry from
     // hiding the icon after the main window has been reopened.
     let app = app.clone();
-    tauri::async_runtime::spawn(async move {
+    crate::application_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
         if MAIN_DOCK_VISIBILITY_REVISION.load(Ordering::SeqCst) != revision || main_window_exists()
         {
@@ -123,13 +122,13 @@ fn set_main_dock_visibility(app: &AppHandle, visible: bool) {
     });
 }
 
-pub fn main_window_destroyed(_app: &AppHandle) {
+pub fn main_window_destroyed(_app: &DesktopHost) {
     set_main_window_exists(false);
     #[cfg(target_os = "macos")]
     set_main_dock_visibility(_app, false);
 }
 
-pub fn setup_main_window(app: &AppHandle) -> tauri::Result<()> {
+pub fn setup_main_window(app: &DesktopHost) -> crate::host::Result<()> {
     let settings = app.state::<DesktopState>().settings.snapshot();
     if !settings.launch_silently {
         return ensure_main_window(app);
@@ -142,7 +141,7 @@ pub fn setup_main_window(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-pub fn ensure_main_window(app: &AppHandle) -> tauri::Result<()> {
+pub fn ensure_main_window(app: &DesktopHost) -> crate::host::Result<()> {
     #[cfg(target_os = "macos")]
     {
         dispatch_appkit(app, "ensure main window", |app| {
@@ -153,7 +152,7 @@ pub fn ensure_main_window(app: &AppHandle) -> tauri::Result<()> {
     ensure_main_window_on_main(app)
 }
 
-fn ensure_main_window_on_main(app: &AppHandle) -> tauri::Result<()> {
+fn ensure_main_window_on_main(app: &DesktopHost) -> crate::host::Result<()> {
     #[cfg(target_os = "macos")]
     debug_assert!(objc2::MainThreadMarker::new().is_some());
     #[cfg(target_os = "macos")]
@@ -163,12 +162,12 @@ fn ensure_main_window_on_main(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-pub fn request_main_window(app: AppHandle) {
+pub fn request_main_window(app: DesktopHost) {
     if let Err(error) = ensure_main_window(&app) {
         tracing::error!(%error, "Failed to request ArcRelay window");
     }
 }
 
-pub fn open_clipboard_settings(app: &AppHandle) -> Result<(), String> {
+pub fn open_clipboard_settings(app: &DesktopHost) -> Result<(), String> {
     tray::navigate(app, "settings:clipboard")
 }

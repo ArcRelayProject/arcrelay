@@ -4,6 +4,7 @@ use super::{
     journal::{Reservation, StoredReply},
     types::*,
 };
+use crate::host::DesktopHost;
 use crate::{
     application::{action_service::normalize_action, configuration},
     backend::DesktopState,
@@ -12,12 +13,11 @@ use crate::{
 use arcrelay_automation::{AutomationDefinition, AutomationStep};
 use rmcp::{service::RequestContext, Json, RoleServer};
 use serde::{de::DeserializeOwned, Serialize};
-use tauri::AppHandle;
 
 #[derive(Clone)]
 pub struct McpHost {
     pub state: DesktopState,
-    pub app: AppHandle,
+    pub app: DesktopHost,
 }
 
 pub fn tool_permission(name: &str) -> Option<&'static str> {

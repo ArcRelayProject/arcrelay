@@ -1,10 +1,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tauri::AppHandle;
+use crate::host::DesktopHost;
 
 static DISPATCHING: AtomicBool = AtomicBool::new(false);
 
-pub fn start(app: AppHandle, fallback_shortcut: &str) -> String {
+pub fn start(app: DesktopHost, fallback_shortcut: &str) -> String {
     stop();
     match platform::start(app) {
         Ok(()) => native_shortcut_label().to_string(),
@@ -20,7 +20,7 @@ pub fn stop() {
     DISPATCHING.store(false, Ordering::Release);
 }
 
-fn dispatch_after_modifier_release(app: AppHandle) -> bool {
+fn dispatch_after_modifier_release(app: DesktopHost) -> bool {
     if !crate::commands::clipboard_continuous_paste_active()
         || DISPATCHING
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -29,7 +29,7 @@ fn dispatch_after_modifier_release(app: AppHandle) -> bool {
         return false;
     }
 
-    tauri::async_runtime::spawn(async move {
+    crate::application_runtime::spawn(async move {
         // Event hooks run before the target application observes modifier-up.
         // Let the operating system settle its physical modifier state before
         // injecting ArcRelay's tagged paste event.
@@ -39,7 +39,7 @@ fn dispatch_after_modifier_release(app: AppHandle) -> bool {
         if let Err(error) = result {
             tracing::warn!(%error, "Failed to execute continuous clipboard paste");
             let _ = crate::commands::clipboard_stop_continuous_paste(app.clone()).await;
-            let _ = tauri::Emitter::emit(&app, "clipboard-continuous-paste-error", error);
+            let _ = app.emit("clipboard-continuous-paste-error", error);
         }
     });
     true
@@ -76,7 +76,7 @@ mod platform {
     use std::sync::{mpsc, Arc, Mutex, OnceLock};
     use std::thread::JoinHandle;
 
-    use tauri::AppHandle;
+    use crate::host::DesktopHost;
 
     const KEY_DOWN: u32 = 10;
     const KEY_UP: u32 = 11;
@@ -134,7 +134,7 @@ mod platform {
     }
 
     struct Context {
-        app: AppHandle,
+        app: DesktopHost,
         pending: AtomicBool,
         suppress_v_up: AtomicBool,
         tap: AtomicUsize,
@@ -205,7 +205,7 @@ mod platform {
         event
     }
 
-    pub fn start(app: AppHandle) -> Result<(), String> {
+    pub fn start(app: DesktopHost) -> Result<(), String> {
         let mut active = handle().lock().unwrap_or_else(|error| error.into_inner());
         if active.is_some() {
             return Ok(());
@@ -312,7 +312,7 @@ mod platform {
     use std::sync::{mpsc, Arc, Mutex, OnceLock};
     use std::thread::JoinHandle;
 
-    use tauri::AppHandle;
+    use crate::host::DesktopHost;
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -332,7 +332,7 @@ mod platform {
     const MOD_WIN: usize = 1 << 3;
 
     struct Context {
-        app: AppHandle,
+        app: DesktopHost,
         modifiers: AtomicUsize,
         pending: AtomicBool,
         suppress_v_up: AtomicBool,
@@ -432,7 +432,7 @@ mod platform {
         CallNextHookEx(None, code, wparam, lparam)
     }
 
-    pub fn start(app: AppHandle) -> Result<(), String> {
+    pub fn start(app: DesktopHost) -> Result<(), String> {
         let mut active_handle = handle().lock().unwrap_or_else(|error| error.into_inner());
         if active_handle.is_some() {
             return Ok(());
@@ -506,9 +506,9 @@ mod platform {
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod platform {
-    use tauri::AppHandle;
+    use crate::host::DesktopHost;
 
-    pub fn start(_app: AppHandle) -> Result<(), String> {
+    pub fn start(_app: DesktopHost) -> Result<(), String> {
         Err("native paste-key interception is unavailable on this Linux session".to_string())
     }
 

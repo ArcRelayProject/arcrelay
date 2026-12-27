@@ -1,4 +1,4 @@
-use tauri::{AppHandle, Emitter};
+use crate::host::DesktopHost;
 
 use crate::backend::{BackendCommand, DesktopState};
 use crate::settings::{AppSettings, AppSettingsPatch};
@@ -15,7 +15,7 @@ enum Step {
 
 async fn apply_step(
     step: Step,
-    app: &AppHandle,
+    app: &DesktopHost,
     state: &DesktopState,
     from: &AppSettings,
     to: &AppSettings,
@@ -61,7 +61,7 @@ async fn apply_step(
 }
 
 pub async fn update(
-    app: &AppHandle,
+    app: &DesktopHost,
     state: &DesktopState,
     patch: AppSettingsPatch,
 ) -> Result<AppSettings, String> {
@@ -123,7 +123,7 @@ pub async fn update(
         }
         let manager = state.settings.clone();
         let saved = next.clone();
-        tauri::async_runtime::spawn_blocking(move || manager.save(saved))
+        crate::application_runtime::spawn_blocking(move || manager.save(saved))
             .await
             .map_err(|e| e.to_string())??;
         Ok::<_, String>(())

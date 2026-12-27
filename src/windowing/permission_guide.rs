@@ -1,6 +1,6 @@
 use super::*;
 
-pub fn ensure_permission_guide_window(app: &AppHandle) -> tauri::Result<()> {
+pub fn ensure_permission_guide_window(app: &DesktopHost) -> crate::host::Result<()> {
     let frame = app.primary_monitor()?.map(|monitor| {
         let scale = monitor.scale_factor();
         let size = monitor.size().to_logical::<f64>(scale);
@@ -19,18 +19,18 @@ pub fn ensure_permission_guide_window(app: &AppHandle) -> tauri::Result<()> {
     )
 }
 
-pub fn close_permission_guide_window(app: &AppHandle) -> tauri::Result<()> {
+pub fn close_permission_guide_window(app: &DesktopHost) -> crate::host::Result<()> {
     crate::native_ui::hide(app, PERMISSION_GUIDE_WINDOW_LABEL)
 }
 
-pub fn permission_guide_window_ready(app: &AppHandle) -> tauri::Result<()> {
+pub fn permission_guide_window_ready(app: &DesktopHost) -> crate::host::Result<()> {
     if let Some(w) = crate::native_ui::window(app, PERMISSION_GUIDE_WINDOW_LABEL) {
         w.emit("native-order-front", ())?;
     }
     Ok(())
 }
 
-pub fn start_permission_guide_window_drag(app: &AppHandle) -> tauri::Result<()> {
+pub fn start_permission_guide_window_drag(app: &DesktopHost) -> crate::host::Result<()> {
     if let Some(w) = crate::native_ui::window(app, PERMISSION_GUIDE_WINDOW_LABEL) {
         w.emit("native-drag-window", ())?;
     }
@@ -164,12 +164,12 @@ fn position_permission_guide_next_to_bounds(
     let _ = window.emit("native-frame", [x, y, guide_width, guide_height]);
 }
 
-pub fn schedule_permission_guide_next_to_system_settings(app: AppHandle) {
+pub fn schedule_permission_guide_next_to_system_settings(app: DesktopHost) {
     #[cfg(target_os = "macos")]
-    tauri::async_runtime::spawn(async move {
+    crate::application_runtime::spawn(async move {
         for _ in 0..24 {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            let bounds = tauri::async_runtime::spawn_blocking(system_settings_window_bounds)
+            let bounds = crate::application_runtime::spawn_blocking(system_settings_window_bounds)
                 .await
                 .ok()
                 .flatten();

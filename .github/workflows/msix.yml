@@ -91,7 +91,7 @@ jobs:
           ARCRELAY_WINDOWS_MSIX_PACKAGE: "1"
           ARCRELAY_WINDOWS_PACKAGE_NAME: ${{ vars.MSIX_IDENTITY_NAME }}
           ARCRELAY_WINDOWS_PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
-        run: npm run tauri build -- --ci --config tauri.github.conf.json --target ${{ matrix.target }} --no-bundle
+        run: npm run bundle -- --target ${{ matrix.target }} --no-bundle
       - name: Create unsigned Store package
         shell: pwsh
         env:

@@ -31,45 +31,7 @@ test("captures the original Svelte auxiliary scenes with matching Rune data", as
   await page.addInitScript((flows) => {
     const id = new URL(location.href).searchParams.get("referenceScene") ?? "";
     if (location.pathname !== "/gaze-calibration.html" || !flows[id]) return;
-    const callbacks = new Map<number, (event: unknown) => void>();
-    let handler = 0;
-    const update = (payload: unknown) =>
-      callbacks.get(handler)?.({
-        id: handler,
-        event: "gaze-calibration-flow",
-        payload,
-      });
-    Object.assign(window, {
-      __TAURI_INTERNALS__: {
-        metadata: {
-          currentWindow: { label: "gaze-calibration-0" },
-          currentWebview: { label: "gaze-calibration-0" },
-        },
-        transformCallback(callback: (event: unknown) => void) {
-          const id = callbacks.size + 1;
-          callbacks.set(id, callback);
-          return id;
-        },
-        async invoke(command: string, args: Record<string, unknown>) {
-          if (command === "plugin:event|listen" && args.event === "gaze-calibration-flow") {
-            handler = Number(args.handler);
-            update(flows[id]);
-            return handler;
-          }
-          if (command === "request_gaze_calibration_cancel") {
-            document.documentElement.dataset.referenceCancel = JSON.stringify(args);
-          }
-        },
-      },
-      __TAURI_EVENT_PLUGIN_INTERNALS__: {
-        unregisterListener(_event: string, id: number) {
-          callbacks.delete(id);
-        },
-      },
-    });
-    window.addEventListener("reference-gaze-flow", (event) => {
-      update((event as CustomEvent).detail);
-    });
+    Object.assign(window, { referenceGazeFlow: flows[id] });
   }, gazeScenes);
   for (const scene of scenes) {
     await test.step(scene.id, async () => {

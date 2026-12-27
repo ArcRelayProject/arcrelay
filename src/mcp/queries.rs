@@ -94,7 +94,7 @@ impl ArcRelayMcpServer {
             vec![]
         };
         Ok(Json(CapabilitiesOutput {
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: crate::host::VERSION.into(),
             platform: std::env::consts::OS.into(),
             timezone: iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".into()),
             permissions: client.permissions,

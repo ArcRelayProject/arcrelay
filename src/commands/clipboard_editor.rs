@@ -50,7 +50,7 @@ impl ClipboardEditorSessions {
             .cloned()
             .ok_or_else(|| "editor session is unavailable".into())
     }
-    pub fn reconcile_access(&self, app: &AppHandle, locked: bool) {
+    pub fn reconcile_access(&self, app: &DesktopHost, locked: bool) {
         let Ok(mut hidden) = self.hidden_for_lock.lock() else {
             return;
         };
@@ -80,7 +80,7 @@ impl ClipboardEditorSessions {
 
 #[arcrelay_desktop_ipc::command]
 pub async fn clipboard_editor_open(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, DesktopState>,
     sessions: State<'_, ClipboardEditorSessions>,
     id: u64,
@@ -245,7 +245,7 @@ pub async fn clipboard_editor_save(
                 .work(256 * 1024 * 1024)
                 .await
                 .map_err(|e| e.to_string())?;
-            let payload = tauri::async_runtime::spawn_blocking(
+            let payload = crate::application_runtime::spawn_blocking(
                 move || -> Result<ClipboardPayload, String> {
                     let reader =
                         image::ImageReader::with_format(Cursor::new(&png), image::ImageFormat::Png);

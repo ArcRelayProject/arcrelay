@@ -36,7 +36,7 @@ if [[ -z "$minisign_bin" ]]; then
   test -x "$minisign_bin"
 fi
 
-jq -er '.plugins.updater.pubkey' tauri.conf.json | base64 --decode > "$work_dir/public.key"
+cp src/app_update/public.key "$work_dir/public.key"
 gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets" > "$work_dir/release-assets.json"
 
 IFS=',' read -r -a targets <<< "$target_list"

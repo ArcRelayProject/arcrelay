@@ -22,7 +22,7 @@ pub(super) struct HudModel {
     pub theme: ThemePreference,
 }
 
-fn model(app: &AppHandle, progress: &ContinuousPasteProgress) -> HudModel {
+fn model(app: &DesktopHost, progress: &ContinuousPasteProgress) -> HudModel {
     let settings = app.state::<DesktopState>().settings.snapshot();
     let language = settings.language;
     let complete = !progress.active && progress.total > 0;
@@ -79,7 +79,7 @@ fn model(app: &AppHandle, progress: &ContinuousPasteProgress) -> HudModel {
 }
 
 pub fn show_continuous_paste_hud(
-    app: &AppHandle,
+    app: &DesktopHost,
     progress: &ContinuousPasteProgress,
 ) -> Result<(), String> {
     HUD_VISIBILITY_REVISION.fetch_add(1, Ordering::SeqCst);
@@ -95,7 +95,7 @@ pub fn show_continuous_paste_hud(
 }
 
 pub fn update_continuous_paste_hud(
-    app: &AppHandle,
+    app: &DesktopHost,
     progress: &ContinuousPasteProgress,
 ) -> Result<(), String> {
     if let Some(window) = crate::native_ui::window(app, CONTINUOUS_PASTE_HUD_LABEL) {
@@ -106,12 +106,12 @@ pub fn update_continuous_paste_hud(
     Ok(())
 }
 
-pub fn hide_continuous_paste_hud(app: &AppHandle) -> Result<(), String> {
+pub fn hide_continuous_paste_hud(app: &DesktopHost) -> Result<(), String> {
     HUD_VISIBILITY_REVISION.fetch_add(1, Ordering::SeqCst);
     crate::native_ui::hide(app, CONTINUOUS_PASTE_HUD_LABEL).map_err(|e| e.to_string())
 }
 
-fn position_hud(app: &AppHandle) -> Option<[f64; 4]> {
+fn position_hud(app: &DesktopHost) -> Option<[f64; 4]> {
     let monitor = app
         .cursor_position()
         .ok()
@@ -129,9 +129,9 @@ fn position_hud(app: &AppHandle) -> Option<[f64; 4]> {
     ])
 }
 
-pub fn schedule_continuous_paste_hud_hide(app: AppHandle) {
+pub fn schedule_continuous_paste_hud_hide(app: DesktopHost) {
     let revision = HUD_VISIBILITY_REVISION.load(Ordering::SeqCst);
-    tauri::async_runtime::spawn(async move {
+    crate::application_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
         if HUD_VISIBILITY_REVISION.load(Ordering::SeqCst) != revision
             || crate::commands::clipboard_continuous_paste_active()

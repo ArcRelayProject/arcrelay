@@ -1,21 +1,21 @@
+use crate::host::shortcuts::ShortcutState;
+use crate::host::DesktopHost;
 use arcrelay_automation::{AutomationEngine, AutomationEvent, AutomationTrigger};
 use std::{
     collections::HashSet,
     sync::{Mutex, OnceLock},
 };
-use tauri::AppHandle;
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 static REGISTERED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
-pub async fn sync(app: &AppHandle, engine: &AutomationEngine) -> Result<(), String> {
+pub async fn sync(app: &DesktopHost, engine: &AutomationEngine) -> Result<(), String> {
     let _guard = crate::action_shortcuts::MUTATION.lock().await;
     sync_locked(app, engine).await
 }
 
 /// Reserve new shortcuts before committing a configuration. Existing listeners remain registered.
 pub async fn reserve(
-    app: &AppHandle,
+    app: &DesktopHost,
     engine: &AutomationEngine,
     definition: &arcrelay_automation::AutomationDefinition,
 ) -> Result<(), String> {
@@ -47,7 +47,7 @@ pub async fn reserve(
                 .variables
                 .insert("event.shortcut".into(), shortcut_event.clone());
             let engine = engine.clone();
-            tauri::async_runtime::spawn(async move {
+            crate::application_runtime::spawn(async move {
                 let _ = engine.dispatch(event).await;
             });
         })
@@ -55,7 +55,7 @@ pub async fn reserve(
     registered.insert(shortcut.clone());
     Ok(())
 }
-pub async fn sync_locked(app: &AppHandle, engine: &AutomationEngine) -> Result<(), String> {
+pub async fn sync_locked(app: &DesktopHost, engine: &AutomationEngine) -> Result<(), String> {
     let desired = engine
         .list()
         .await
@@ -89,7 +89,7 @@ pub async fn sync_locked(app: &AppHandle, engine: &AutomationEngine) -> Result<(
                         .variables
                         .insert("event.shortcut".into(), shortcut_event.clone());
                     let engine = engine.clone();
-                    tauri::async_runtime::spawn(async move {
+                    crate::application_runtime::spawn(async move {
                         let _ = engine.dispatch(event).await;
                     });
                 })

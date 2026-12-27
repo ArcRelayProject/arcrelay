@@ -7,8 +7,18 @@ import type {
   QuickAction,
 } from "./types";
 
-export type Page = "actions" | "notifications" | "workflows" | "privacy" | "transfer" | "files" | "printers" | "input" | "settings";
-export type SettingsTab = "connection" | "files" | "clipboard" | "screenshot" | "notifications" | "general" | "agent";
+export type Page =
+  | "actions"
+  | "notifications"
+  | "workflows"
+  | "privacy"
+  | "transfer"
+  | "files"
+  | "printers"
+  | "input"
+  | "settings";
+export type SettingsTab =
+  "connection" | "files" | "clipboard" | "screenshot" | "notifications" | "general" | "agent";
 export type DraftType = ActionType["type"];
 
 const shortcutKeysByCode: Record<string, string> = {
@@ -29,7 +39,9 @@ const shortcutKeysByCode: Record<string, string> = {
 export function shortcutKeyFromKeyboardEvent(event: Pick<KeyboardEvent, "code" | "key">) {
   if (/^Key[A-Z]$/.test(event.code)) return event.code.slice(3);
   if (/^Digit[0-9]$/.test(event.code)) return event.code.slice(5);
-  return shortcutKeysByCode[event.code] ?? (event.key.length === 1 ? event.key.toUpperCase() : event.key);
+  return (
+    shortcutKeysByCode[event.code] ?? (event.key.length === 1 ? event.key.toUpperCase() : event.key)
+  );
 }
 
 export const actionTypeOptions: { value: DraftType; label: string }[] = [
@@ -94,7 +106,8 @@ export function notificationStatusLabel(notification: NotificationView) {
 
 export function notificationTime(timestamp: number, full = false) {
   const date = new Date(timestamp);
-  const locale = typeof document === "undefined" ? "en-US" : document.documentElement.lang || "en-US";
+  const locale =
+    typeof document === "undefined" ? "en-US" : document.documentElement.lang || "en-US";
   if (full) return date.toLocaleString(locale, { hour12: false });
   const today = new Date();
   if (date.toDateString() === today.toDateString()) {
@@ -106,7 +119,6 @@ export function notificationTime(timestamp: number, full = false) {
   }
   return date.toLocaleDateString(locale, { month: "2-digit", day: "2-digit" });
 }
-
 
 export function emptyActionDraft(sortOrder = 0): ActionDraft {
   return {
@@ -278,7 +290,6 @@ export function actionFromDraft(draft: ActionDraft): QuickAction {
   };
 }
 
-
 export function actionSummary(action: ActionView) {
   switch (action.action_type.type) {
     case "LaunchApp":
@@ -326,9 +337,16 @@ export function actionContentTitle(action: ActionView) {
 
 export function shortcutLabel(action: Pick<ActionView, "global_shortcut">, commandLabel = "Super") {
   if (!action.global_shortcut) return "—";
-  return action.global_shortcut.split("+")
-    .map((item) => ({ super: commandLabel, control: "Ctrl", shift: "Shift", alt: "Alt" }[item.toLowerCase()]
-      ?? shortcutKeysByCode[item] ?? item.replace(/^Key([A-Z])$/, "$1").replace(/^Digit([0-9])$/, "$1")))
+  return action.global_shortcut
+    .split("+")
+    .map(
+      (item) =>
+        ({ super: commandLabel, control: "Ctrl", shift: "Shift", alt: "Alt" })[
+          item.toLowerCase()
+        ] ??
+        shortcutKeysByCode[item] ??
+        item.replace(/^Key([A-Z])$/, "$1").replace(/^Digit([0-9])$/, "$1"),
+    )
     .join(" + ");
 }
 
@@ -399,11 +417,14 @@ export function permissionText(permission: BootstrapState["inputPermission"] | u
   }
 }
 
-
 export function detectWindowPlatform(): "macos" | "windows" | "linux" {
-  if (!("__TAURI_INTERNALS__" in window)) {
+  {
     const previewPlatform = new URLSearchParams(window.location.search).get("platform");
-    if (previewPlatform === "macos" || previewPlatform === "windows" || previewPlatform === "linux") {
+    if (
+      previewPlatform === "macos" ||
+      previewPlatform === "windows" ||
+      previewPlatform === "linux"
+    ) {
       return previewPlatform;
     }
   }
@@ -412,7 +433,6 @@ export function detectWindowPlatform(): "macos" | "windows" | "linux" {
   if (userAgent.includes("windows")) return "windows";
   return "linux";
 }
-
 
 export function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);

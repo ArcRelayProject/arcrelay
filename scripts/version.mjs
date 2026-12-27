@@ -24,7 +24,7 @@ function currentVersions() {
   );
   const packageJson = JSON.parse(read("package.json"));
   const packageLock = JSON.parse(read("package-lock.json"));
-  const tauri = JSON.parse(read("tauri.conf.json"));
+  const desktop = JSON.parse(read("desktop.json"));
   const projectYaml = [
     ...read("gen/apple-macos/project.yml").matchAll(
       /^\s+(?:MARKETING_VERSION|CURRENT_PROJECT_VERSION):\s+([^\s]+)$/gm,
@@ -44,7 +44,7 @@ function currentVersions() {
     ["package.json", packageJson.version],
     ["package-lock.json", packageLock.version],
     ["package-lock.json workspace", packageLock.packages?.[""]?.version],
-    ["tauri.conf.json", tauri.version],
+    ["desktop.json", desktop.version],
     ...projectYaml.map((version, index) => [`project.yml entry ${index + 1}`, version]),
     ...xcodeProject.map((version, index) => [`project.pbxproj entry ${index + 1}`, version]),
     ...frontend.map((version, index) => [`frontend fallback ${index + 1}`, version]),
@@ -99,7 +99,7 @@ function setVersion(next) {
     1,
   );
 
-  for (const path of ["package.json", "package-lock.json", "tauri.conf.json"]) {
+  for (const path of ["package.json", "package-lock.json", "desktop.json"]) {
     const data = JSON.parse(read(path));
     data.version = next;
     if (path === "package-lock.json") data.packages[""].version = next;

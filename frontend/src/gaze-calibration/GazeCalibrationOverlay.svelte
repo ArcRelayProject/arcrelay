@@ -1,18 +1,13 @@
 <script lang="ts">
-  import { listen } from "@tauri-apps/api/event";
-  import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
   import { ArrowRight, CheckCircle } from "phosphor-svelte";
   import { onMount } from "svelte";
 
   import BrandLogo from "../BrandLogo.svelte";
   import monitorIllustration from "../assets/illustrations/gaze-calibration-monitor.png";
   import type { CalibrationFlowPayload } from "../features/input-sharing/gazeCalibration";
-  import { invoke } from "../ipc/client";
 
   const search = new URLSearchParams(window.location.search);
   const screenIndex = Number(search.get("screen") ?? "0");
-  const isTauri = "__TAURI_INTERNALS__" in window;
-  let lastFlowAt = Date.now();
   let flow: CalibrationFlowPayload = {
     sessionId: "",
     sourceDeviceId: "",
@@ -34,13 +29,7 @@
   $: dotStyle = `left:${flow.u * 100}%;top:${flow.v * 100}%;--dwell:${flow.dwellProgress * 360}deg`;
 
   onMount(() => {
-    let unlisten: (() => void) | undefined;
-    if (isTauri) {
-      void listen<CalibrationFlowPayload>("gaze-calibration-flow", (event) => {
-        lastFlowAt = Date.now();
-        flow = event.payload;
-      }).then((dispose) => { unlisten = dispose; });
-    } else {
+    {
       const stage = (search.get("stage") ?? "calibrating") as CalibrationFlowPayload["stage"];
       flow = {
         sessionId: "preview",
@@ -50,7 +39,8 @@
         screenIndex: stage === "transition" ? -1 : screenIndex,
         nextScreenIndex: stage === "transition" ? screenIndex : null,
         screenName: search.get("screenName") ?? "Studio Display",
-        nextScreenName: stage === "transition" ? search.get("nextScreenName") ?? "Dell U2723QE" : null,
+        nextScreenName:
+          stage === "transition" ? (search.get("nextScreenName") ?? "Dell U2723QE") : null,
         u: Number(search.get("u") ?? "0.72"),
         v: Number(search.get("v") ?? "0.36"),
         dwellProgress: Number(search.get("dwell") ?? "0.68"),
@@ -59,24 +49,23 @@
       };
     }
 
-    const staleWatchdog = window.setInterval(() => {
-      if (isTauri && flow.sessionId && Date.now() - lastFlowAt > 3_000) {
-        void getCurrentWebviewWindow().close();
-      }
-    }, 1_000);
-
+    const initial = (window as Window & { referenceGazeFlow?: CalibrationFlowPayload })
+      .referenceGazeFlow;
+    if (initial) flow = initial;
+    const update = (event: Event) => {
+      flow = (event as CustomEvent<CalibrationFlowPayload>).detail;
+    };
     const cancel = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && flow.sessionId && flow.sourceDeviceId) {
-        void invoke("request_gaze_calibration_cancel", {
+      if (event.key === "Escape")
+        document.documentElement.dataset.referenceCancel = JSON.stringify({
           sessionId: flow.sessionId,
           sourceDeviceId: flow.sourceDeviceId,
         });
-      }
     };
+    window.addEventListener("reference-gaze-flow", update);
     window.addEventListener("keydown", cancel);
     return () => {
-      unlisten?.();
-      window.clearInterval(staleWatchdog);
+      window.removeEventListener("reference-gaze-flow", update);
       window.removeEventListener("keydown", cancel);
     };
   });
@@ -91,7 +80,7 @@
   {#if active && (flow.stage === "calibrating" || flow.stage === "paused")}
     <div class="screen-label"><span class="live-dot"></span>{flow.screenName}</div>
     <div class="progress-track" aria-label={`标定进度 ${flow.current}/${flow.total}`}>
-      <span style={`width:${flow.total ? flow.current / flow.total * 100 : 0}%`}></span>
+      <span style={`width:${flow.total ? (flow.current / flow.total) * 100 : 0}%`}></span>
     </div>
     <div class="target" style={dotStyle} aria-label="请注视这里">
       <span class="dwell-ring"></span>
@@ -125,7 +114,10 @@
       <small>保持坐姿不变，圆点即将出现</small>
     </section>
   {:else}
-    <div class="waiting"><span></span><p>请继续看正在标定的屏幕</p></div>
+    <div class="waiting">
+      <span></span>
+      <p>请继续看正在标定的屏幕</p>
+    </div>
   {/if}
 
   <footer>画面仅在本机内存中处理，不会保存或上传</footer>

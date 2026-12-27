@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
+use crate::host::DesktopHost;
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::info;
 
@@ -713,7 +713,7 @@ impl DesktopState {
         Ok(())
     }
 
-    pub fn emit_runtime_snapshot(&self, app: &AppHandle) {
+    pub fn emit_runtime_snapshot(&self, app: &DesktopHost) {
         if let Some(window) = crate::native_ui::window(app, "main") {
             let mut revision = lock_unpoison(&self.snapshot_revision);
             *revision += 1;
@@ -721,13 +721,13 @@ impl DesktopState {
         }
     }
 
-    pub fn emit_snapshot(&self, app: &AppHandle) {
+    pub fn emit_snapshot(&self, app: &DesktopHost) {
         if let Some(window) = crate::native_ui::window(app, "main") {
             let _ = window.emit("desktop-state", self.snapshot());
         }
     }
 
-    pub fn set_pending_pairing(&self, request: PairingRequestForApproval, app: &AppHandle) {
+    pub fn set_pending_pairing(&self, request: PairingRequestForApproval, app: &DesktopHost) {
         let view = PendingPairingView {
             device_name: request.device_name.clone(),
             device_id: request.device_id.clone(),
@@ -802,7 +802,7 @@ impl DesktopState {
             .is_some_and(|pending| pending.device_id == device_id)
     }
 
-    pub fn finish_pairing(&self, accepted: bool, app: &AppHandle) {
+    pub fn finish_pairing(&self, accepted: bool, app: &DesktopHost) {
         let mut runtime = write_unpoison(&self.runtime);
         if let Some(pairing) = runtime.pending_pairing.take() {
             runtime.push_activity(format!(
@@ -815,7 +815,7 @@ impl DesktopState {
         self.emit_runtime_snapshot(app);
     }
 
-    fn apply_server_event(&self, event: ServerEvent, app: &AppHandle) {
+    fn apply_server_event(&self, event: ServerEvent, app: &DesktopHost) {
         log_server_event(&event);
         let metrics_only = matches!(&event, ServerEvent::InputMetrics { .. });
         let permission_required = matches!(&event, ServerEvent::InputPermissionRequired { .. });
@@ -984,19 +984,23 @@ impl DesktopState {
         }
     }
 
-    pub fn set_input_connected_devices(&self, devices: Vec<ConnectedDeviceView>, app: &AppHandle) {
+    pub fn set_input_connected_devices(
+        &self,
+        devices: Vec<ConnectedDeviceView>,
+        app: &DesktopHost,
+    ) {
         let changed = write_unpoison(&self.runtime).sync_input_connected_devices(devices);
         if changed {
             self.emit_runtime_snapshot(app);
         }
     }
 
-    pub fn set_paired_devices(&self, devices: Vec<ConnectedDeviceView>, app: &AppHandle) {
+    pub fn set_paired_devices(&self, devices: Vec<ConnectedDeviceView>, app: &DesktopHost) {
         write_unpoison(&self.runtime).paired_devices = devices;
         self.emit_runtime_snapshot(app);
     }
 
-    pub fn set_input_permission(&self, permission: InputPermissionState, app: &AppHandle) {
+    pub fn set_input_permission(&self, permission: InputPermissionState, app: &DesktopHost) {
         let previous = {
             let mut runtime = write_unpoison(&self.runtime);
             let previous = runtime.input_permission;
@@ -1020,7 +1024,7 @@ impl DesktopState {
             .try_send(BackendCommand::RefreshInputPermission(None));
     }
 
-    fn set_server_running(&self, running: bool, app: &AppHandle) {
+    fn set_server_running(&self, running: bool, app: &DesktopHost) {
         let mut runtime = write_unpoison(&self.runtime);
         runtime.server_running = running;
         if !running {
@@ -1036,7 +1040,7 @@ impl DesktopState {
         self.clipboard_sync.clone()
     }
 
-    pub async fn shutdown_and_exit(&self, app: AppHandle) {
+    pub async fn shutdown_and_exit(&self, app: DesktopHost) {
         if self.quitting.swap(true, Ordering::SeqCst) {
             return;
         }

@@ -130,7 +130,7 @@
   const ROW_GAP = 8;
   const isMacPlatform = /Mac|iPhone|iPad/.test(navigator.platform);
   const windowsClipboard =
-    isWindowsClipboard(navigator.platform, "__TAURI_INTERNALS__" in window) ||
+    isWindowsClipboard(navigator.platform, false) ||
     (import.meta.env.DEV &&
       new URLSearchParams(window.location.search).get("preview-platform") === "windows");
   let focusController: ReturnType<typeof installEditableFocus> | undefined;
@@ -163,7 +163,7 @@
   let multiPasting = false;
   let selectedItems: ClipboardItem[] = [];
   let combinedPasteAvailable = false;
-  let windowVisible = !("__TAURI_INTERNALS__" in window);
+  let windowVisible = true;
   let targetApplication: import("../ipc/generated").ClipboardTargetApplication | null = null;
   let applicationPinIds = new Set<number>();
   let applicationPins: ClipboardItem[] = [];

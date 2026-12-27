@@ -9,7 +9,7 @@ use objc2_app_kit::{
 use objc2_foundation::{NSArray, NSObjectProtocol, NSString, NSURL};
 
 struct DropViewIvars {
-    app: AppHandle,
+    app: DesktopHost,
     target: DropTarget,
 }
 
@@ -97,12 +97,12 @@ fn file_url_path(value: &NSString) -> Option<String> {
         .map(|path| path.to_string())
 }
 
-pub(super) fn install(app: &AppHandle) -> tauri::Result<()> {
+pub(super) fn install(app: &DesktopHost) -> crate::host::Result<()> {
     let handle = app.clone();
-    let Some(tray) = app.tray_by_id("main-tray") else {
+    let Some(tray) = super::super::tray::tray_icon() else {
         return Ok(());
     };
-    tray.with_inner_tray_icon(move |tray| {
+    (move || {
         let mtm = MainThreadMarker::new().expect("tray hook runs on AppKit thread");
         let Some(item) = tray.ns_status_item() else {
             return;
@@ -122,10 +122,11 @@ pub(super) fn install(app: &AppHandle) -> tauri::Result<()> {
         );
         view.registerForDraggedTypes(&NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }]));
         button.addSubview(&view); // The button retains its drop target for its lifetime.
-    })
+    })();
+    Ok(())
 }
 
-pub(super) fn position(app: &AppHandle) -> tauri::Result<()> {
+pub(super) fn position(app: &DesktopHost) -> crate::host::Result<()> {
     let height = {
         let runtime = app.state::<Runtime>();
         let state = runtime.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -136,8 +137,8 @@ pub(super) fn position(app: &AppHandle) -> tauri::Result<()> {
         }
     };
     let handle = app.clone();
-    if let Some(tray) = app.tray_by_id("main-tray") {
-        tray.with_inner_tray_icon(move |tray| {
+    if let Some(tray) = super::super::tray::tray_icon() {
+        (move || {
             let mtm = MainThreadMarker::new().expect("panel positioning runs on AppKit thread");
             let Some(item) = tray.ns_status_item() else {
                 return;
@@ -154,10 +155,11 @@ pub(super) fn position(app: &AppHandle) -> tauri::Result<()> {
             let Some(window) = crate::native_ui::window(&handle, LABEL) else {
                 return;
             };
-            let Ok(Some(primary)) = handle.primary_monitor() else {
+            // Drag callbacks may arrive outside the event loop dispatch scope.
+            let Some(primary) = objc2_app_kit::NSScreen::screens(mtm).firstObject() else {
                 return;
             };
-            let primary_height = primary.size().height as f64 / primary.scale_factor();
+            let primary_height = primary.frame().size.height;
             let anchor = tray_window.frame();
             let visible = screen.visibleFrame();
             let width = WIDTH.min(visible.size.width - 16.0);
@@ -172,7 +174,7 @@ pub(super) fn position(app: &AppHandle) -> tauri::Result<()> {
                 "native-frame",
                 [x, primary_height - y - height, width, height],
             );
-        })?;
+        })();
     }
     Ok(())
 }

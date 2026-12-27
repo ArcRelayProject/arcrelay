@@ -16,7 +16,7 @@ pub fn get_sound_mute_until() -> Option<i64> {
 }
 
 #[arcrelay_desktop_ipc::command]
-pub fn set_sound_temporary_mute(app: AppHandle, muted: bool) -> Result<Option<i64>, String> {
+pub fn set_sound_temporary_mute(app: DesktopHost, muted: bool) -> Result<Option<i64>, String> {
     crate::sound::set_temporary_mute(muted);
     let until = crate::sound::temporary_mute_until();
     let _ = app.emit("sound-mute-changed", until);
@@ -25,7 +25,7 @@ pub fn set_sound_temporary_mute(app: AppHandle, muted: bool) -> Result<Option<i6
 
 #[arcrelay_desktop_ipc::command]
 pub async fn reset_sound_preferences(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, DesktopState>,
 ) -> Result<AppSettings, String> {
     let defaults = crate::sound::SoundPreferences::default();
@@ -49,7 +49,7 @@ pub async fn get_app_settings(state: State<'_, DesktopState>) -> Result<AppSetti
 
 #[arcrelay_desktop_ipc::command]
 pub async fn show_test_system_notification(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, DesktopState>,
 ) -> Result<String, String> {
     crate::desktop_notification::show_test(&app, &state.settings)?;
@@ -62,7 +62,7 @@ pub async fn show_test_system_notification(
 
 #[arcrelay_desktop_ipc::command]
 pub async fn update_app_settings(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, DesktopState>,
     patch: crate::settings::AppSettingsPatch,
 ) -> Result<AppSettings, String> {
@@ -114,7 +114,7 @@ pub async fn start_screenshot_capture(state: State<'_, DesktopState>) -> Result<
     }
 }
 
-pub(crate) fn apply_launch_at_startup(app: &AppHandle, enabled: bool) -> Result<(), String> {
+pub(crate) fn apply_launch_at_startup(app: &DesktopHost, enabled: bool) -> Result<(), String> {
     if enabled {
         crate::autostart::enable(app)
     } else {
@@ -123,7 +123,7 @@ pub(crate) fn apply_launch_at_startup(app: &AppHandle, enabled: bool) -> Result<
     .map_err(|error| format!("failed to update launch-at-login setting: {error}"))
 }
 
-pub fn apply_configured_shortcuts(app: &AppHandle) -> Result<(), String> {
+pub fn apply_configured_shortcuts(app: &DesktopHost) -> Result<(), String> {
     let state = app.state::<DesktopState>();
     let settings = state.settings.snapshot();
     register_clipboard_shortcut(app, &settings)?;
@@ -131,7 +131,7 @@ pub fn apply_configured_shortcuts(app: &AppHandle) -> Result<(), String> {
 }
 
 pub(crate) fn replace_global_shortcuts(
-    app: &AppHandle,
+    app: &DesktopHost,
     previous: &AppSettings,
     next: &AppSettings,
 ) -> Result<(), String> {
@@ -148,7 +148,7 @@ pub(crate) fn replace_global_shortcuts(
     let previous_ids = previous_shortcuts
         .iter()
         .filter(|(enabled, _)| *enabled)
-        .filter_map(|(_, key)| key.parse::<tauri_plugin_global_shortcut::Shortcut>().ok())
+        .filter_map(|(_, key)| key.parse::<crate::host::shortcuts::Shortcut>().ok())
         .collect::<HashSet<_>>();
     for (enabled, key) in [
         (next.clipboard_enabled, &next.clipboard_shortcut),
@@ -156,7 +156,7 @@ pub(crate) fn replace_global_shortcuts(
     ] {
         if enabled {
             let shortcut = key
-                .parse::<tauri_plugin_global_shortcut::Shortcut>()
+                .parse::<crate::host::shortcuts::Shortcut>()
                 .map_err(|e| e.to_string())?;
             if shortcuts.is_registered(shortcut) && !previous_ids.contains(&shortcut) {
                 return Err(
@@ -191,7 +191,7 @@ pub(crate) fn replace_global_shortcuts(
     Ok(())
 }
 
-fn register_clipboard_shortcut(app: &AppHandle, settings: &AppSettings) -> Result<(), String> {
+fn register_clipboard_shortcut(app: &DesktopHost, settings: &AppSettings) -> Result<(), String> {
     if !settings.clipboard_enabled {
         return Ok(());
     }
@@ -211,7 +211,7 @@ fn register_clipboard_shortcut(app: &AppHandle, settings: &AppSettings) -> Resul
             }
             if crate::commands::clipboard_continuous_paste_active() {
                 let app = app.clone();
-                tauri::async_runtime::spawn(async move {
+                crate::application_runtime::spawn(async move {
                     if let Err(error) =
                         crate::commands::paste_next_continuous_record(app.clone()).await
                     {
@@ -229,7 +229,7 @@ fn register_clipboard_shortcut(app: &AppHandle, settings: &AppSettings) -> Resul
         .map_err(|error| format!("failed to register clipboard shortcut; it may conflict with another application: {error}"))
 }
 
-fn register_screenshot_shortcut(app: &AppHandle, settings: &AppSettings) -> Result<(), String> {
+fn register_screenshot_shortcut(app: &DesktopHost, settings: &AppSettings) -> Result<(), String> {
     if !settings.enhanced_screenshot_enabled {
         return Ok(());
     }
@@ -244,7 +244,7 @@ fn register_screenshot_shortcut(app: &AppHandle, settings: &AppSettings) -> Resu
                 return;
             }
             let screenshot = state.screenshot.clone();
-            tauri::async_runtime::spawn_blocking(move || {
+            crate::application_runtime::spawn_blocking(move || {
                 if let Err(error) = screenshot.capture_region() {
                     tracing::warn!(%error, "failed to start screenshot from global shortcut");
                 }

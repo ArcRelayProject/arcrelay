@@ -1,3 +1,24 @@
+pub struct State<'a, T> {
+    pub(crate) data: &'a T,
+}
+impl<'a, T> State<'a, T> {
+    pub fn inner(&self) -> &'a T {
+        self.data
+    }
+}
+impl<T> std::ops::Deref for State<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.data
+    }
+}
+impl<T> Clone for State<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for State<'_, T> {}
+
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize, ts_rs::TS)]

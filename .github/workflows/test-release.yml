@@ -51,7 +51,7 @@ jobs:
         run: node scripts/sniptra-release.mjs resolve sniptra-lock.json
       - name: Require release signing credentials
         env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          ARCRELAY_SIGNING_PRIVATE_KEY: ${{ secrets.ARCRELAY_SIGNING_PRIVATE_KEY || secrets.TAURI_SIGNING_PRIVATE_KEY }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
@@ -59,7 +59,7 @@ jobs:
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
         run: |
-          for name in TAURI_SIGNING_PRIVATE_KEY APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+          for name in ARCRELAY_SIGNING_PRIVATE_KEY APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
             if [[ -z "${!name}" ]]; then
               echo "::error::Required release credential $name is not configured."
               exit 1
@@ -167,28 +167,45 @@ jobs:
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
         run: scripts/import-apple-signing-certificate.sh
-      - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # action-v1.0.0
+      - name: Install NSIS
+        if: matrix.os == 'windows'
+        run: choco install nsis -y --no-progress
+      - name: Prepare DMG tools
+        if: matrix.os == 'macos'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/dmg"
+          "$RUNNER_TEMP/dmg/bin/python3" -m pip install -r installer/macos/requirements.txt
+          echo "$RUNNER_TEMP/dmg/bin" >> "$GITHUB_PATH"
+      - name: Build native bundles and sign updates
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          ARCRELAY_SIGNING_PRIVATE_KEY: ${{ secrets.ARCRELAY_SIGNING_PRIVATE_KEY || secrets.TAURI_SIGNING_PRIVATE_KEY }}
           APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
-        with:
-          tauriScript: ${{ matrix.os == 'macos' && 'node scripts/macos-release.mjs tauri' || 'npm run tauri' }}
-          releaseId: ${{ needs.metadata.outputs.release_id }}
-          tagName: ${{ needs.metadata.outputs.tag }}
-          releaseDraft: true
-          prerelease: true
-          uploadUpdaterJson: false
-          updaterJsonPreferNsis: true
-          args: --config tauri.github.conf.json ${{ matrix.args }}
+        run: npm run bundle:official -- ${{ matrix.args }}
       - name: Verify signed and notarized macOS package
         if: matrix.os == 'macos'
         env:
           APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
         run: node scripts/macos-release.mjs verify "${{ matrix.target }}"
+      - name: Upload verified release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.metadata.outputs.tag }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          bundle="target/${{ matrix.target }}/release/bundle"
+          if [[ "${{ matrix.os }}" == macos ]]; then
+            files=("$bundle"/dmg/*.dmg "$bundle"/macos/*.app.tar.gz "$bundle"/macos/*.app.tar.gz.sig)
+            [[ ${#files[@]} == 3 ]]
+          else
+            files=("$bundle"/nsis/*-setup.exe "$bundle"/nsis/*-setup.exe.sig)
+            [[ ${#files[@]} == 2 ]]
+          fi
+          gh release upload "$RELEASE_TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY"
       - name: Remove temporary Apple signing keychain
         if: always() && matrix.os == 'macos'
         run: scripts/cleanup-apple-signing-certificate.sh

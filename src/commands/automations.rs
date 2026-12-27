@@ -47,7 +47,7 @@ pub async fn list_automations(
 }
 #[arcrelay_desktop_ipc::command]
 pub async fn save_automation(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, DesktopState>,
     definition: AutomationDefinition,
 ) -> Result<AutomationDefinition, String> {
@@ -58,7 +58,7 @@ pub async fn save_automation(
 
 #[arcrelay_desktop_ipc::command]
 pub async fn set_automation_enabled(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, DesktopState>,
     automation_id: String,
     enabled: bool,
@@ -77,7 +77,7 @@ pub async fn set_automation_enabled(
 }
 #[arcrelay_desktop_ipc::command]
 pub async fn delete_automation(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, DesktopState>,
     automation_id: String,
 ) -> Result<(), String> {

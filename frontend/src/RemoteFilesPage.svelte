@@ -5,8 +5,7 @@
   import { isCommandError } from "./ipc/client";
   import { translate as uiTranslate, language as uiLanguage } from "./i18n";
   import { onMount, tick } from "svelte";
-  import { convertFileSrc } from "@tauri-apps/api/core";
-  import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+
   import {
     ArrowClockwise,
     ArrowLeft,
@@ -43,11 +42,7 @@
   import { bridge } from "./bridge";
   import SystemFolders from "./SystemFolders.svelte";
   import { translate } from "./i18n";
-  import {
-    showRemoteFileBackgroundMenu,
-    showRemoteFileContextMenu,
-    showRemoteFileTreeMenu,
-  } from "./remoteFileNativeContextMenu";
+
   import {
     ancestorPaths,
     buildRemoteFileTreeRows,
@@ -182,80 +177,6 @@
 
   onMount(() => {
     if (!openDeviceRequest) void loadState();
-    if (bridge.isTauri()) {
-      const webviewWindow = getCurrentWebviewWindow();
-      void webviewWindow
-        .scaleFactor()
-        .then((factor) => (webviewScaleFactor = factor))
-        .catch(() => undefined);
-
-      void scope
-        .add(
-          webviewWindow.onDragDropEvent((event) => {
-            if (event.payload.type === "enter" || event.payload.type === "over") {
-              draggingIn = true;
-              updateDragTarget(event.payload.position.x, event.payload.position.y);
-            }
-            if (event.payload.type === "leave") {
-              draggingIn = false;
-              dragTargetPath = "";
-            }
-            if (event.payload.type === "drop") {
-              draggingIn = false;
-              updateDragTarget(event.payload.position.x, event.payload.position.y);
-              const targetPath = dragTargetPath || currentPath;
-              dragTargetPath = "";
-              void uploadPaths(event.payload.paths, targetPath);
-            }
-          }),
-        )
-        .catch((error) => notify(String(error), "error"));
-      void scope
-        .add(
-          webviewWindow.listen<{
-            message: string;
-            relativePath: string;
-            status: "synced" | "error" | "conflict";
-          }>("remote-file-edit-status", (event) => {
-            notify(event.payload.message, event.payload.status === "synced" ? "success" : "error");
-            const changedParent = event.payload.relativePath.split("/").slice(0, -1).join("/");
-            if (event.payload.status === "synced" && changedParent === currentPath && !operation)
-              void loadDirectory(currentPath);
-          }),
-        )
-        .catch((error) => notify(String(error), "error"));
-      void scope
-        .add(
-          webviewWindow.listen<RemoteFileTransferSession>("remote-file-transfer", (event) => {
-            const previous = transfers.find((transfer) => transfer.id === event.payload.id);
-            upsertTransfer(event.payload);
-            if (previous?.status === event.payload.status) return;
-            if (event.payload.status === "completed") {
-              notify(
-                event.payload.direction === "upload"
-                  ? t("已上传 {name}", language, { name: event.payload.name })
-                  : t("已下载 {name}", language, { name: event.payload.name }),
-                "success",
-              );
-              if (
-                event.payload.direction === "upload" &&
-                event.payload.peerId === selectedPeerId &&
-                event.payload.shareId === selectedShareId &&
-                event.payload.directoryPath === currentPath &&
-                !operation
-              )
-                void loadDirectory(currentPath);
-            } else if (event.payload.status === "failed") {
-              notify(event.payload.error ?? tr("远程文件操作失败"), "error");
-            }
-          }),
-        )
-        .then(async () => {
-          for (const session of await bridge.listRemoteFileTransfers())
-            if (!scope.disposed) upsertTransfer(session);
-        })
-        .catch((error) => notify(String(error), "error"));
-    }
     return () => {
       scope.dispose();
       treeOwner.dispose();
@@ -362,7 +283,7 @@
       await loadDirectory("");
       const rootEntries = treeDirectories.get(remoteTreeDirectoryKey(selectedShareId, "")) ?? [];
       const previewPath =
-        !bridge.isTauri() && rootEntries.some((folder) => folder.relativePath === "设计资料")
+        !bridge.isDesktop() && rootEntries.some((folder) => folder.relativePath === "设计资料")
           ? "设计资料"
           : "";
       if (previewPath) {
@@ -655,7 +576,7 @@
           if (scope.disposed || generation !== thumbnailGeneration) return;
           if (path) {
             const next = new Map(thumbnailPaths);
-            next.set(key, convertFileSrc(path));
+            next.set(key, path);
             while (next.size > 256) next.delete(next.keys().next().value!);
             thumbnailPaths = next;
           } else {
@@ -842,67 +763,11 @@
   function handleEntryContextMenu(event: MouseEvent, entry: RemoteFileEntry) {
     selectedPaths = new Set([entry.relativePath]);
     lastSelectedPath = entry.relativePath;
-    if (!bridge.isTauri()) return;
-
-    void showRemoteFileContextMenu(event, {
-      entry,
-      writable: Boolean(selectedShare?.writable),
-      busy: Boolean(operation),
-      language,
-      callbacks: {
-        open: () => openEntry(entry),
-        stopEditing: async () => {
-          await bridge.stopRemoteEdit(selectedPeerId, selectedShareId, entry.relativePath);
-          notify(tr("已停止自动同步编辑，本地副本已保留"));
-        },
-        uploadFiles: () => pickUpload(false, entry.relativePath),
-        uploadFolder: () => pickUpload(true, entry.relativePath),
-        newFolder: () => openFolderDialog(entry.relativePath),
-        download: downloadSelected,
-        rename: openRename,
-        delete: openDeleteConfirmation,
-      },
-    }).catch((error) => notify(String(error), "error"));
-  }
-
-  function handleBackgroundContextMenu(event: MouseEvent) {
-    if (!bridge.isTauri()) return;
-    void showRemoteFileBackgroundMenu(event, {
-      writable: Boolean(selectedShare?.writable),
-      busy: Boolean(operation),
-      language,
-      callbacks: {
-        uploadFiles: () => pickUpload(false),
-        uploadFolder: () => pickUpload(true),
-        newFolder: () => openFolderDialog(),
-        refresh: async () => {
-          await loadDirectory(currentPath);
-        },
-      },
-    }).catch((error) => notify(String(error), "error"));
-  }
-
-  function handleTreeContextMenu(event: MouseEvent, row: RemoteFileTreeRow) {
-    if (!bridge.isTauri()) return;
-    void showRemoteFileTreeMenu(event, {
-      kind: row.kind,
-      expanded: row.expanded,
-      busy: treeLoadingKeys.has(remoteTreeDirectoryKey(row.shareId, row.path)),
-      language,
-      callbacks: {
-        open: () => navigateTreeRow(row),
-        expand: () =>
-          row.kind === "share" ? toggleTreeShare(row.shareId, true) : toggleTreeFolder(row, true),
-        collapse: () =>
-          row.kind === "share" ? toggleTreeShare(row.shareId, false) : toggleTreeFolder(row, false),
-        refresh: () => refreshTreeRow(row),
-      },
-    }).catch((error) => notify(String(error), "error"));
   }
 
   async function beginRemoteDrag(event: DragEvent, entry: RemoteFileEntry) {
     if (!selectedPaths.has(entry.relativePath)) selectedPaths = new Set([entry.relativePath]);
-    if (!bridge.isTauri()) {
+    if (!bridge.isDesktop()) {
       event.dataTransfer?.setData("text/plain", entry.name);
       if (event.dataTransfer) event.dataTransfer.effectAllowed = "copy";
       return;
@@ -1332,7 +1197,6 @@
             aria-selected={row.active}
             tabindex="-1"
             style={`--tree-depth:${row.depth}`}
-            on:contextmenu={(event) => handleTreeContextMenu(event, row)}
           >
             <button
               class:expanded={row.expanded}
@@ -1417,7 +1281,6 @@
             bind:this={scrollNode}
             role="rowgroup"
             on:scroll={handleDirectoryScroll}
-            on:contextmenu={handleBackgroundContextMenu}
           >
             {#if operation}<div class="remote-empty">
                 <span class="remote-spinner"></span><strong>{operation}</strong>
@@ -1521,7 +1384,6 @@
           aria-label={uiTranslate("远程文件", $uiLanguage)}
           tabindex="0"
           on:scroll={handleDirectoryScroll}
-          on:contextmenu={handleBackgroundContextMenu}
         >
           {#if operation}<div class="remote-empty">
               <span class="remote-spinner"></span><strong>{operation}</strong>

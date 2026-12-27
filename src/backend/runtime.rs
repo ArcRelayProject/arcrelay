@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) async fn run_backend(
     prepared: PreparedBackend,
-    app: AppHandle,
+    app: DesktopHost,
     input_sessions: oneshot::Sender<broadcast::Receiver<Arc<arcrelay_network::Session>>>,
     workspace_input_router: Arc<dyn arcrelay_protocol::server::WorkspaceInputRouter>,
 ) {
@@ -322,8 +322,8 @@ pub(super) async fn run_backend(
                                 let _ = progress_app.emit("transfer-progress", progress);
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                let _ = progress_app
-                                    .emit("transfer-state", progress_state.snapshot().await);
+                                let _ =
+                                    progress_app.emit_transfer(&progress_state.snapshot().await);
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
@@ -356,10 +356,10 @@ pub(super) async fn run_backend(
                     }
                 }
                 // The menu-bar sender remains subscribed even when main is closed.
-                let _ = transfer_app.emit("transfer-state", initial_snapshot);
+                let _ = transfer_app.emit_transfer(&initial_snapshot);
                 tokio::spawn(async move {
                     while receiver.changed().await.is_ok() {
-                        let snapshot = receiver.borrow_and_update().as_ref().clone();
+                        let snapshot = receiver.borrow_and_update().clone();
                         if let Err(error) = system_share.update_peer_cache(&snapshot.peers) {
                             tracing::warn!(%error, "could not publish system share peer cache");
                         }
@@ -411,7 +411,7 @@ pub(super) async fn run_backend(
                         for event in workflow_tracker.update(&snapshot) {
                             transfer_automations.relay_event(&event).await;
                         }
-                        let _ = transfer_app.emit("transfer-state", snapshot);
+                        let _ = transfer_app.emit_transfer(&snapshot);
                     }
                 });
                 tokio::spawn(async move {
@@ -807,7 +807,7 @@ pub(super) async fn handle_backend_command(
     network: &Arc<NetworkRuntime>,
     registry: &ConnectionRegistry,
     state: &DesktopState,
-    app: &AppHandle,
+    app: &DesktopHost,
     command: BackendCommand,
 ) {
     match command {

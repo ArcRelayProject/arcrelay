@@ -32,36 +32,6 @@ case "${configuration}" in
   Release|release) profile="release" ;;
 esac
 
-ensure_vite_server() {
-  local dev_url="http://localhost:1420"
-  local vite_log="${TMPDIR:-/tmp}/arcrelay-vite.log"
-
-  if /usr/bin/curl --silent --fail --max-time 1 "${dev_url}" >/dev/null 2>&1; then
-    return
-  fi
-
-  require_tool npm
-  echo "Starting ArcRelay Vite development server at ${dev_url}..."
-  /usr/bin/nohup npm run dev >"${vite_log}" 2>&1 </dev/null &
-
-  for _ in {1..100}; do
-    if /usr/bin/curl --silent --fail --max-time 1 "${dev_url}" >/dev/null 2>&1; then
-      echo "ArcRelay Vite development server is ready."
-      return
-    fi
-    /bin/sleep 0.1
-  done
-
-  echo "error: ArcRelay's Vite development server did not start at ${dev_url}." >&2
-  echo "error: Vite log: ${vite_log}" >&2
-  /usr/bin/tail -n 30 "${vite_log}" >&2 || true
-  exit 1
-}
-
-if [[ "${profile}" == "debug" ]]; then
-  ensure_vite_server
-fi
-
 target_for_arch() {
   case "$1" in
     arm64) echo "aarch64-apple-darwin" ;;
@@ -77,7 +47,8 @@ for arch in ${archs}; do
   target="$(target_for_arch "${arch}")"
   if [[ "${profile}" == "release" ]]; then
     require_tool npm
-    CARGO_TARGET_DIR="${cargo_target_dir}" npm run tauri -- build --no-bundle --target "${target}"
+    npm run build:web-files
+    CARGO_TARGET_DIR="${cargo_target_dir}" cargo build --locked --release --package arcrelay-desktop --target "${target}"
   else
     CARGO_TARGET_DIR="${cargo_target_dir}" cargo build --package arcrelay-desktop --target "${target}"
   fi
@@ -96,7 +67,7 @@ fi
 
 chmod +x "${destination}"
 
-# Xcode builds bypass Tauri's bundle pipeline, so stage the same on-demand
+# Xcode builds bypass the installer pipeline, so stage the same on-demand
 # screenshot sidecars into Contents/MacOS and sign them before the app itself.
 require_tool npm
 if [[ ${#binary_paths[@]} -eq 1 ]]; then

@@ -1,5 +1,3 @@
-import { invoke } from './ipc/client';
-
 export type FrontendLogLevel = "debug" | "info" | "warn" | "error";
 
 type FrontendLogEntry = {
@@ -12,8 +10,6 @@ type FrontendLogEntry = {
 const recentErrors = new Map<string, number>();
 const minimumRepeatIntervalMs = 2_000;
 let installed = false;
-
-const inTauri = () => "__TAURI_INTERNALS__" in window;
 
 function errorParts(error: unknown) {
   if (error instanceof Error) {
@@ -40,9 +36,9 @@ function shouldSend(entry: FrontendLogEntry) {
 }
 
 export async function logFrontendEvent(entry: FrontendLogEntry) {
-  if (!inTauri() || !shouldSend(entry)) return;
+  if (!shouldSend(entry)) return;
   try {
-    await invoke("frontend_log", { entry: { ...entry, stack: entry.stack ?? null } });
+    window.dispatchEvent(new CustomEvent("preview-log", { detail: entry }));
   } catch {
     // Logging failures must never create another unhandled rejection.
   }

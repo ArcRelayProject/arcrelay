@@ -1,8 +1,8 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use crate::host::DesktopHost;
 use arcrelay_core::domain::clipboard::ClipboardSyncPreferences;
 use arcrelay_gaze::PresenceState;
-use tauri::{AppHandle, Manager};
 
 use crate::backend::DesktopState;
 
@@ -63,7 +63,7 @@ pub fn require_clipboard_access(state: &DesktopState) -> Result<(), String> {
 /// remains available to other applications; this protects ArcRelay history and
 /// replication.
 pub async fn reconcile_clipboard_runtime(
-    app: &AppHandle,
+    app: &DesktopHost,
     state: &DesktopState,
 ) -> Result<(), String> {
     let settings = state.settings.snapshot();

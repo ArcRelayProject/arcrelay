@@ -1,9 +1,9 @@
+use crate::host::DesktopHost;
 use std::{collections::HashMap, sync::Mutex};
-use tauri::{AppHandle, Manager};
 
 #[derive(Default)]
 pub struct PrintActivityObservers {
-    tasks: Mutex<HashMap<String, tauri::async_runtime::JoinHandle<()>>>,
+    tasks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
 }
 impl PrintActivityObservers {
     pub fn stop(&self, label: &str) {
@@ -16,7 +16,7 @@ impl PrintActivityObservers {
             task.abort();
         }
     }
-    pub fn start(&self, app: AppHandle, label: String) {
+    pub fn start(&self, app: DesktopHost, label: String) {
         let mut tasks = self
             .tasks
             .lock()
@@ -25,7 +25,7 @@ impl PrintActivityObservers {
             return;
         }
         let window_label = label.clone();
-        let task = tauri::async_runtime::spawn(async move {
+        let task = crate::application_runtime::spawn(async move {
             let mut previous = serde_json::Value::Null;
             let mut reported_error = String::new();
             loop {

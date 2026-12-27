@@ -1,15 +1,33 @@
-use tauri::AppHandle;
-use tauri_plugin_autostart::ManagerExt as AutostartExt;
+use crate::host::DesktopHost;
+fn launcher(_app: &DesktopHost) -> Result<auto_launch::AutoLaunch, String> {
+    let path = std::env::current_exe().map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    let path = path
+        .ancestors()
+        .find(|p| p.extension().is_some_and(|ext| ext == "app"))
+        .unwrap_or(&path);
+    #[cfg(target_os = "linux")]
+    let path = std::env::var_os("APPIMAGE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or(path);
+    let mut builder = auto_launch::AutoLaunchBuilder::new();
+    builder
+        .set_app_name("ArcRelay")
+        .set_app_path(path.to_str().ok_or("Unsupported application path")?);
+    #[cfg(target_os = "macos")]
+    builder.set_use_launch_agent(false);
+    builder.build().map_err(|e| e.to_string())
+}
 
-pub fn enable(app: &AppHandle) -> Result<(), String> {
+pub fn enable(app: &DesktopHost) -> Result<(), String> {
     platform::enable(app)
 }
 
-pub fn disable(app: &AppHandle) -> Result<(), String> {
+pub fn disable(app: &DesktopHost) -> Result<(), String> {
     platform::disable(app)
 }
 
-pub fn sync_on_startup(app: &AppHandle) -> Result<bool, String> {
+pub fn sync_on_startup(app: &DesktopHost) -> Result<bool, String> {
     platform::sync_on_startup(app)
 }
 
@@ -17,18 +35,16 @@ pub fn sync_on_startup(app: &AppHandle) -> Result<bool, String> {
 mod platform {
     use super::*;
 
-    pub fn enable(app: &AppHandle) -> Result<(), String> {
-        app.autolaunch().enable().map_err(|error| error.to_string())
+    pub fn enable(app: &DesktopHost) -> Result<(), String> {
+        launcher(app)?.enable().map_err(|error| error.to_string())
     }
 
-    pub fn disable(app: &AppHandle) -> Result<(), String> {
-        app.autolaunch()
-            .disable()
-            .map_err(|error| error.to_string())
+    pub fn disable(app: &DesktopHost) -> Result<(), String> {
+        launcher(app)?.disable().map_err(|error| error.to_string())
     }
 
-    pub fn sync_on_startup(app: &AppHandle) -> Result<bool, String> {
-        app.autolaunch()
+    pub fn sync_on_startup(app: &DesktopHost) -> Result<bool, String> {
+        launcher(app)?
             .is_enabled()
             .map_err(|error| error.to_string())
     }
@@ -48,40 +64,38 @@ mod platform {
 
     const LEGACY_LAUNCH_AGENT_NAME: &str = "ArcRelay.plist";
 
-    pub fn enable(app: &AppHandle) -> Result<(), String> {
+    pub fn enable(app: &DesktopHost) -> Result<(), String> {
         if supports_service_management() {
             register_main_app()
         } else {
-            app.autolaunch().enable().map_err(|error| error.to_string())
+            launcher(app)?.enable().map_err(|error| error.to_string())
         }?;
         remove_legacy_launch_agent()
     }
 
-    pub fn disable(app: &AppHandle) -> Result<(), String> {
+    pub fn disable(app: &DesktopHost) -> Result<(), String> {
         let registration_result = if supports_service_management() {
             unregister_main_app()
         } else {
-            app.autolaunch()
-                .disable()
-                .map_err(|error| error.to_string())
+            launcher(app)?.disable().map_err(|error| error.to_string())
         };
 
         let cleanup_result = remove_legacy_launch_agent();
         registration_result.and(cleanup_result)
     }
 
-    pub fn sync_on_startup(app: &AppHandle) -> Result<bool, String> {
+    pub fn sync_on_startup(app: &DesktopHost) -> Result<bool, String> {
         if legacy_launch_agent_is_enabled()? {
             enable(app)?;
         }
         is_enabled(app)
     }
 
-    fn is_enabled(app: &AppHandle) -> Result<bool, String> {
+    fn is_enabled(app: &DesktopHost) -> Result<bool, String> {
         if supports_service_management() {
             Ok(main_app_status() == SMAppServiceStatus::Enabled)
         } else {
-            app.autolaunch()
+            launcher(app)?
                 .is_enabled()
                 .map_err(|error| error.to_string())
         }

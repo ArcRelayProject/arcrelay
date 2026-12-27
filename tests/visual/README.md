@@ -1,7 +1,7 @@
 # Desktop screenshot capture
 
 The local screenshot suite renders every desktop WebView surface at the logical
-content size used by its Tauri window. It is intentionally not wired into CI.
+content size used by the reference window. It is intentionally not wired into CI.
 
 Run the complete eight-language, light/dark matrix:
 
@@ -21,7 +21,7 @@ ARCRELAY_SCREENSHOT_THEME=dark \
 npm run screenshots
 ```
 
-The dimensions are sourced from the Tauri window declarations:
+The dimensions match the original desktop reference layouts:
 
 - main window: 1180 x 760
 - clipboard: 540 x 820

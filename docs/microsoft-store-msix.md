@@ -20,7 +20,7 @@ Use the optional version input only when an already-submitted Partner Center pac
 
 Download the `microsoft-store-msix` workflow artifact and submit `ArcRelay.msixbundle` in Partner Center. The package is intentionally unsigned: Microsoft Store signs it after certification. The individual `.msix` files are also retained for diagnosis.
 
-The Store package includes the ArcRelay executable, Tauri resources, both Sniptra sidecars, and the Windows Share Target as one package identity. It does not include the nested sparse Share Target package used by the standalone NSIS/MSI installers.
+The Store package includes the ArcRelay executable, application resources, both Sniptra sidecars, and the Windows Share Target as one package identity. It does not include the nested sparse Share Target package used by the standalone NSIS installer.
 
 ## Updates
 

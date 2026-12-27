@@ -330,7 +330,7 @@
         </div>
         <button
           class="secondary-button method-action"
-          disabled={!bridge.isTauri() ||
+          disabled={!bridge.isDesktop() ||
             !settings.sounds.enabled ||
             volume === 0 ||
             !!mutedUntil ||
@@ -513,7 +513,7 @@
                 <button
                   class="preview-icon"
                   aria-label={`${tr("试听", $language)} ${tr(label, $language)}`}
-                  disabled={!bridge.isTauri() ||
+                  disabled={!bridge.isDesktop() ||
                     !settings.sounds.enabled ||
                     settings.sounds.volume === 0 ||
                     !!mutedUntil ||

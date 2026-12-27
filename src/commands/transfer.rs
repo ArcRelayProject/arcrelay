@@ -4,13 +4,13 @@ mod draft;
 pub use draft::TransferDraftFile;
 
 #[arcrelay_desktop_ipc::command]
-pub fn take_tray_transfer_drop(app: AppHandle) -> crate::windowing::tray_transfer::DropSnapshot {
+pub fn take_tray_transfer_drop(app: DesktopHost) -> crate::windowing::tray_transfer::DropSnapshot {
     crate::windowing::tray_transfer::take_drop(&app)
 }
 
 #[arcrelay_desktop_ipc::command]
 pub fn update_tray_transfer_panel(
-    app: AppHandle,
+    app: DesktopHost,
     height: f64,
     has_content: bool,
 ) -> Result<(), String> {
@@ -18,12 +18,12 @@ pub fn update_tray_transfer_panel(
 }
 
 #[arcrelay_desktop_ipc::command]
-pub fn hide_tray_transfer_panel(app: AppHandle) -> Result<(), String> {
+pub fn hide_tray_transfer_panel(app: DesktopHost) -> Result<(), String> {
     crate::windowing::tray_transfer::hide(&app).map_err(|error| error.to_string())
 }
 
 #[arcrelay_desktop_ipc::command]
-pub fn open_tray_transfer_history(app: AppHandle) -> Result<(), String> {
+pub fn open_tray_transfer_history(app: DesktopHost) -> Result<(), String> {
     crate::windowing::tray_transfer::open_history(&app)
 }
 
@@ -89,7 +89,7 @@ pub async fn send_transfer(
 
 #[arcrelay_desktop_ipc::command]
 pub async fn send_system_share_transfer(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, DesktopState>,
     system_share: State<'_, Arc<crate::system_share::SystemShareService>>,
     peer_id: String,

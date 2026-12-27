@@ -402,14 +402,14 @@ pub(crate) fn validate(settings: &AppSettings) -> Result<(), String> {
         return Err("clipboard shortcut cannot be empty".into());
     }
     let clipboard_key = shortcut
-        .parse::<tauri_plugin_global_shortcut::Shortcut>()
+        .parse::<crate::host::shortcuts::Shortcut>()
         .map_err(|_| "invalid shortcut; use a format such as CmdOrCtrl+Shift+V".to_string())?;
     let screenshot_shortcut = settings.screenshot_shortcut.trim();
     if screenshot_shortcut.is_empty() {
         return Err("screenshot shortcut cannot be empty".into());
     }
     let screenshot_key = screenshot_shortcut
-        .parse::<tauri_plugin_global_shortcut::Shortcut>()
+        .parse::<crate::host::shortcuts::Shortcut>()
         .map_err(|_| {
             "invalid screenshot shortcut; use a format such as CmdOrCtrl+Shift+A".to_string()
         })?;
@@ -602,14 +602,14 @@ mod tests {
         validate(&settings).unwrap();
         let shortcut = settings
             .screenshot_shortcut
-            .parse::<tauri_plugin_global_shortcut::Shortcut>()
+            .parse::<crate::host::shortcuts::Shortcut>()
             .unwrap();
         assert!(shortcut
             .mods
-            .contains(tauri_plugin_global_shortcut::Modifiers::CONTROL));
+            .contains(crate::host::shortcuts::Modifiers::CONTROL));
         assert!(shortcut
             .mods
-            .contains(tauri_plugin_global_shortcut::Modifiers::SUPER));
+            .contains(crate::host::shortcuts::Modifiers::SUPER));
     }
 }
 

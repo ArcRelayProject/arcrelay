@@ -1,10 +1,10 @@
-//! Native quick-action triggers. The WebView is never on the execution path.
+//! Native quick-action triggers. Actions can run with all Rune windows hidden.
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tauri::{AppHandle, Manager};
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use crate::host::shortcuts::{Modifiers, Shortcut, ShortcutState};
+use crate::host::DesktopHost;
 
 use crate::backend::DesktopState;
 use crate::domain::quick_action::QuickAction;
@@ -157,7 +157,7 @@ impl ActionShortcuts {
     /// Read-only preview. Native registration is still checked atomically on save.
     pub fn validate_available(
         &self,
-        app: &AppHandle,
+        app: &DesktopHost,
         action_id: &str,
         value: Option<&str>,
     ) -> Result<(), String> {
@@ -189,7 +189,7 @@ impl ActionShortcuts {
     /// lock while the plugin dispatches native work onto the main thread.
     pub fn replace(
         &self,
-        app: &AppHandle,
+        app: &DesktopHost,
         action_id: &str,
         value: Option<&str>,
     ) -> Result<(), String> {
@@ -220,7 +220,7 @@ impl ActionShortcuts {
                         let running = Running(gate.clone());
                         let app = app.clone();
                         let action_id = action_id.clone();
-                        tauri::async_runtime::spawn(async move {
+                        crate::application_runtime::spawn(async move {
                             run(app, action_id, shortcut, running).await;
                         });
                     })
@@ -253,9 +253,9 @@ impl ActionShortcuts {
     }
 }
 
-pub async fn restore(app: AppHandle) {
+pub async fn restore(app: DesktopHost) {
     let _mutation = MUTATION.lock().await;
-    let result = tauri::async_runtime::spawn_blocking(move || {
+    let result = crate::application_runtime::spawn_blocking(move || {
         let state = app.state::<DesktopState>();
         let actions = state
             .action_service
@@ -290,11 +290,11 @@ pub async fn restore(app: AppHandle) {
     }
 }
 
-async fn run(app: AppHandle, action_id: String, shortcut: Shortcut, running: Running) {
+async fn run(app: DesktopHost, action_id: String, shortcut: Shortcut, running: Running) {
     let state = app.state::<DesktopState>().inner().clone();
     let service = state.action_service.clone();
     let lookup_id = action_id.clone();
-    let Ok(Some(action)) = tauri::async_runtime::spawn_blocking(move || {
+    let Ok(Some(action)) = crate::application_runtime::spawn_blocking(move || {
         service
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -345,7 +345,7 @@ async fn run(app: AppHandle, action_id: String, shortcut: Shortcut, running: Run
         }
     }
     let name = action.name.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
+    let result = crate::application_runtime::spawn_blocking(move || {
         let result =
             crate::application::action_service::execute_definition(&state.action_service, action);
         state.emit_snapshot(&app);

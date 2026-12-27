@@ -63,7 +63,7 @@ pub struct CollectionResponse {
 pub async fn collection_request(
     window: crate::native_ui::NativeWindow,
     state: State<'_, DesktopState>,
-    app: AppHandle,
+    app: DesktopHost,
     request: CollectionRequest,
 ) -> Result<CollectionResponse, String> {
     if !matches!(window.label(), "main" | "clipboard") {

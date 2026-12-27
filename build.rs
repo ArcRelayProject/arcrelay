@@ -7,7 +7,13 @@ use std::{
 use syn::{FnArg, Item, Pat, ReturnType, Type};
 
 fn main() {
-    tauri_build::build();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rerun-if-changed=icons/icon.ico");
+        println!("cargo:rerun-if-changed=native/windows.rc");
+        embed_resource::compile("native/windows.rc", embed_resource::NONE)
+            .manifest_required()
+            .unwrap();
+    }
     println!("cargo:rerun-if-changed=src");
     let mut dispatch = NativeDispatch::new();
     generate_command_contracts(Path::new("src"), &mut dispatch);
@@ -60,7 +66,7 @@ fn generate_command_contracts(directory: &Path, dispatch: &mut NativeDispatch) {
                     if ty.path.segments.last().is_some_and(|segment| {
                         matches!(
                             segment.ident.to_string().as_str(),
-                            "State" | "AppHandle" | "WebviewWindow" | "Window" | "NativeWindow"
+                            "State" | "DesktopHost" | "NativeWindow"
                         )
                     }) {
                         continue;
@@ -151,9 +157,8 @@ impl NativeDispatch {
             };
             args.push(match ty.as_str() {
                 "State" => "app.state()".to_owned(),
-                "AppHandle" => "app.clone()".to_owned(),
+                "DesktopHost" => "app.clone()".to_owned(),
                 "NativeWindow" => "window.clone()".to_owned(),
-                "WebviewWindow" => panic!("webview argument in {name}"),
                 _ => format!(
                     "argument(&mut args, {:?})?",
                     id.ident.to_string().to_lower_camel_case()

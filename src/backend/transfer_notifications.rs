@@ -243,7 +243,7 @@ pub(super) fn format_transfer_bytes(bytes: u64) -> String {
 }
 
 pub(super) fn show_transfer_system_notification(
-    app: &AppHandle,
+    app: &DesktopHost,
     settings: &SettingsManager,
     value: TransferSystemNotification,
 ) {

@@ -6,6 +6,15 @@ license = "AGPL-3.0-only"
 publish = false
 
 [dependencies]
+tao = "0.35.3"
+tray-icon = { version = "0.24.2", default-features = false, features = ["gtk"] }
+global-hotkey = "0.8"
+auto-launch = "0.5"
+scoped-tls = "1"
+minisign-verify = "0.2.5"
+tar = "0.4"
+flate2 = "1"
+tempfile = "3"
 arcrelay-rune-ui = { path = "rune-ui" }
 btleplug = "=0.12.0"
 arcrelay-content = { version = "0.1.0", git = "https://github.com/ArcRelayProject/arcrelay-content.git", rev = "b4b24071b70b4a81e239fb6ae76ca3ac204a4d21" }
@@ -19,7 +28,6 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 arcrelay-desktop-ipc = { path = "ipc-macros" }
 ts-rs = { version = "12", features = ["serde-json-impl", "chrono-impl", "uuid-impl", "no-serde-warnings"] }
 notify = "8"
-notify-rust = "4.18.0"
 rodio = { version = "0.22.2", default-features = false, features = ["playback"] }
 arcrelay-core = { features = ["native"], version = "0.1.0", git = "https://github.com/ArcRelayProject/arcrelay-core.git", rev = "764a9013ad2e891f962df3b6a1b9ccec9922141f" }
 arcrelay-files = { version = "0.1.0", git = "https://github.com/ArcRelayProject/arcrelay-files.git", rev = "694f578f2c94dc73abb3812b0b88c3d2ce0dab2f" }
@@ -34,13 +42,6 @@ arcrelay-transport = { version = "0.1.0", git = "https://github.com/ArcRelayProj
 arcrelay-wire = { version = "0.1.0", git = "https://github.com/ArcRelayProject/arcrelay-wire.git", rev = "6f5c58460439382f43489f92c572d9dc52f87e59" }
 arcrelay-web-gateway = { version = "0.1.0", git = "https://github.com/ArcRelayProject/arcrelay-web-gateway.git", rev = "35b9789adb8628fb2f599060ad547c06bb6ab628" }
 async-trait = "0.1"
-tauri = { version = "2.11.5", features = ["tray-icon", "image-png", "macos-private-api"] }
-tauri-plugin-global-shortcut = "2.3.2"
-tauri-plugin-single-instance = "2"
-tauri-plugin-autostart = "2.5.1"
-tauri-plugin-notification = "2.3.3"
-tauri-plugin-dialog = { version = "2.6.0", default-features = false }
-tauri-plugin-updater = "2.10.1"
 tokio = { version = "1", features = ["fs", "io-util", "io-std", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -76,6 +77,7 @@ thiserror = "2"
 zip = { version = "7.2.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+mac-notification-sys = "0.6.15"
 block2 = "0.6"
 security-framework = { version = "3.7", features = ["OSX_10_15"] }
 core-foundation = "0.10"
@@ -90,6 +92,7 @@ objc2-service-management = { version = "0.3", default-features = false, features
 [target.'cfg(target_os = "windows")'.dependencies]
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 windows = { version = "0.61", features = [
+    "Data_Xml_Dom", "UI_Notifications", "Foundation",
     "Security_Credentials_UI",
     "Security_Cryptography",
     "Security_Cryptography_DataProtection",
@@ -125,16 +128,17 @@ windows-core = "0.61"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 shell-words = "1.1"
+gdk = "0.18"
+zbus = { version = "5", default-features = false, features = ["tokio"] }
 x11rb = "0.13"
 
 [build-dependencies]
+embed-resource = "3"
 syn = { version = "2", features = ["full"] }
 quote = "1"
 heck = "0.5"
-tauri-build = { version = "2.6.3", features = [] }
 
 [dev-dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false }
 arcrelay-core = { features = ["test-support"], version = "0.1.0", git = "https://github.com/ArcRelayProject/arcrelay-core.git", rev = "764a9013ad2e891f962df3b6a1b9ccec9922141f" }
 tokio = { version = "1", features = ["test-util"] }
-tempfile = "3"

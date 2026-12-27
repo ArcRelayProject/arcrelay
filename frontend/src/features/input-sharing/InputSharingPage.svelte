@@ -3,7 +3,7 @@
   import { t, translate as uiTranslate, language as uiLanguage } from "../../i18n";
   import { onMount } from "svelte";
   import { Dialog } from "bits-ui";
-  import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+  type UnlistenFn = () => void;
   import { ArrowLeft, Bug, Eye, Gear, ArrowCounterClockwise, Keyboard } from "phosphor-svelte";
 
   import { SubscriptionScope, observeSnapshot } from "../../subscriptions";
@@ -35,7 +35,7 @@
     gestureLabVisible &&
     new URLSearchParams(window.location.search).get("inputDebug") === "gestures"
       ? "gestureDebug"
-      : !bridge.isTauri() &&
+      : !bridge.isDesktop() &&
           ["overview", "workspace", "keyboard", "gaze", "diagnostics"].includes(
             requestedSection ?? "",
           )
@@ -111,7 +111,7 @@
     try {
       applySnapshot(await bridge.getInputRuntimeSnapshot());
       const previewOnboarding =
-        !bridge.isTauri() &&
+        !bridge.isDesktop() &&
         new URLSearchParams(window.location.search).get("inputScenario") === "onboarding";
       if (
         snapshot &&
@@ -207,10 +207,7 @@
     const scope = new SubscriptionScope();
     void observeSnapshot(
       scope,
-      (accept) =>
-        bridge.isTauri()
-          ? listen<RuntimeSnapshot>("arc-input-state", (event) => accept(event.payload))
-          : Promise.resolve(() => {}),
+      () => Promise.resolve(() => {}),
       () => bridge.getInputRuntimeSnapshot(),
       (next) => {
         applySnapshot(next);
@@ -220,7 +217,7 @@
       .then(() => {
         if (scope.disposed || !snapshot) return;
         const previewOnboarding =
-          !bridge.isTauri() &&
+          !bridge.isDesktop() &&
           new URLSearchParams(window.location.search).get("inputScenario") === "onboarding";
         if (
           snapshot &&

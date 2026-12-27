@@ -1,7 +1,7 @@
 # ArcRelay macOS Xcode project
 
-This project makes Xcode the final macOS build layer while keeping the Tauri
-and Rust application source in `arcrelay-desktop`.
+This project makes Xcode the final macOS build layer while keeping the native
+Rust application source in `arcrelay-desktop`.
 
 ## Development
 
@@ -14,10 +14,10 @@ brew install xcodegen
 From `arcrelay-desktop`, run:
 
 ```bash
-npm run tauri:macos:dev
+./scripts/macos-xcode-dev.sh
 ```
 
-The command starts (or reuses) the Vite server, regenerates the Xcode project,
+The command regenerates the Xcode project,
 and opens it. Press Command-R in Xcode to compile and launch the Debug build.
 
 ## App icon
@@ -29,6 +29,6 @@ then rebuild in Xcode.
 
 ## Release
 
-The Release configuration invokes `tauri build --no-bundle` for both Apple
+The Release configuration invokes `cargo build --locked --release` for both Apple
 Silicon and Intel, combines the Rust binaries with `lipo`, and lets Xcode own
 the final app bundle, signing, Archive, and distribution steps.

@@ -68,7 +68,7 @@ pub fn prepare(config_dir: &Path, store: NotificationStore) -> Result<PreparedMc
 impl PreparedMcpServer {
     pub async fn serve(
         self,
-        app: tauri::AppHandle,
+        app: crate::host::DesktopHost,
         state: crate::backend::DesktopState,
     ) -> Result<(), String> {
         let access = self.access;

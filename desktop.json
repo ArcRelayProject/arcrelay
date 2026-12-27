@@ -1,21 +1,11 @@
 {
-  "$schema": "https://schema.tauri.app/config/2",
   "productName": "ArcRelay",
   "version": "0.3.0",
   "identifier": "com.arcrelay.desktop",
-  "build": {
-    "beforeBuildCommand": "npm run build:tauri"
-  },
-  "app": {
-    "macOSPrivateApi": true,
-    "windows": []
-  },
   "bundle": {
-    "active": true,
     "homepage": "https://arcrelay.app",
     "shortDescription": "Local-first collaboration across your devices",
     "copyright": "Copyright © 2026 Shenzhen Changning Technology Co., Ltd.",
-    "targets": "all",
     "resources": {
       "frontend/src/assets/fonts/OFL.txt": "licenses/NotoSansSC-OFL.txt",
       "icons/icon-macos-1024.png": "icons/icon-macos-1024.png",
@@ -24,27 +14,7 @@
       "native/windows-share/register-sparse-package.ps1": "system-share/windows/register-sparse-package.ps1",
       "native/windows-share/unregister-sparse-package.ps1": "system-share/windows/unregister-sparse-package.ps1"
     },
-    "icon": [
-      "icons/32x32.png",
-      "icons/128x128.png",
-      "icons/128x128@2x.png",
-      "icons/icon.icns",
-      "icons/icon.ico"
-    ],
     "windows": {
-      "webviewInstallMode": { "type": "skip" },
-      "wix": {
-        "fragmentPaths": [
-          "installer/wix/system-share.wxs"
-        ],
-        "componentRefs": [
-          "ArcRelaySystemShareRegistry"
-        ],
-        "language": [
-          "zh-CN",
-          "en-US"
-        ]
-      },
       "nsis": {
         "template": "installer/nsis/installer.nsi",
         "headerImage": "installer/assets/header.bmp",
@@ -94,14 +64,6 @@
           "x": 530,
           "y": 304
         }
-      }
-    }
-  },
-  "plugins": {
-    "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDQ4RkM0NTQxRDI2MDVBNTUKUldSVldtRFNRVVg4U0ozajVadDFSdHJUamtBdzBaNit0UTI1M1ZUdUJnVy96QnZlUDVaai9FNEsK",
-      "windows": {
-        "installMode": "passive"
       }
     }
   }

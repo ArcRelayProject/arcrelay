@@ -8,8 +8,8 @@
   import { SubscriptionScope } from "./subscriptions";
   import { onMount, tick } from "svelte";
   import { parseTrayDestination } from "./trayNavigation";
-  import type { UnlistenFn } from "@tauri-apps/api/event";
-  import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+  type UnlistenFn = () => void;
+
   import { Checkbox, Dialog } from "bits-ui";
   import {
     AppWindow,
@@ -395,21 +395,6 @@
         if (disposed) return;
         if (pendingTransferRequest) openTransferRequest(pendingTransferRequest);
         for (const request of pendingSystemShares) openSystemShareRequest(request);
-        if ("__TAURI_INTERNALS__" in window) {
-          const currentWindow = getCurrentWebviewWindow();
-          await Promise.all([
-            scope.add(
-              currentWindow.onResized(async () => {
-                windowMaximized = await bridge.isWindowMaximized();
-              }),
-            ),
-            scope.add(
-              currentWindow.onFocusChanged(({ payload }) => {
-                windowFocused = payload;
-              }),
-            ),
-          ]);
-        }
       } catch (error) {
         showToast(errorMessage(error), "error");
       } finally {
@@ -1049,22 +1034,21 @@
 >
   <header
     class="custom-titlebar"
-    data-tauri-drag-region
     role="toolbar"
     aria-label={uiTranslate("窗口标题栏", $uiLanguage)}
     tabindex="-1"
     on:dblclick={toggleWindowMaximize}
   >
-    <div class="titlebar-leading" data-tauri-drag-region>
+    <div class="titlebar-leading">
       {#if windowPlatform !== "macos"}
-        <div class="titlebar-app-identity" data-tauri-drag-region>
+        <div class="titlebar-app-identity">
           <span class="titlebar-app-mark"><BrandLogo size={16} /></span>
           <span>ArcRelay</span>
         </div>
       {/if}
     </div>
 
-    <div class="titlebar-main" data-tauri-drag-region>
+    <div class="titlebar-main">
       {#if windowPlatform !== "macos"}
         <div class="windows-window-controls" aria-label={uiTranslate("窗口控制", $uiLanguage)}>
           <button

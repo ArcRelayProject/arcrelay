@@ -2,7 +2,7 @@
   import { Portal } from "bits-ui";
   export let actionsTarget: HTMLElement | undefined = undefined;
   import { translate as uiTranslate, t, language as uiLanguage } from "../../i18n";
-  import { listen } from "@tauri-apps/api/event";
+
   import { onMount } from "svelte";
   import {
     ArrowClockwise,
@@ -594,14 +594,6 @@
       () => bridge.getGazeStatus(),
       ingestStatus,
     ).catch((error) => notify(diagnosticMessage(error, $uiLanguage), true));
-    if ("__TAURI_INTERNALS__" in window) {
-      void scope.add(
-        listen<string>("gaze-calibration-cancel", (event) => {
-          if (!calibrationSessionId || event.payload === calibrationSessionId)
-            void cancelCalibration();
-        }),
-      );
-    }
     ticker = window.setInterval(tickCalibration, 60);
     return () => {
       if (ticker) clearInterval(ticker);

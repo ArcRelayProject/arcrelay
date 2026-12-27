@@ -15,7 +15,7 @@ pub fn command(args: TokenStream, input: TokenStream) -> TokenStream {
 }
 
 fn expand_command(
-    arguments: proc_macro2::TokenStream,
+    _arguments: proc_macro2::TokenStream,
     mut function: ItemFn,
 ) -> syn::Result<proc_macro2::TokenStream> {
     if let ReturnType::Type(_, output) = &function.sig.output {
@@ -28,7 +28,7 @@ fn expand_command(
                             "IPC command result aliases are not supported; use Result<T, E> explicitly so errors cannot bypass IpcError conversion",
                         ));
                     }
-                    return Ok(quote! { #[tauri::command(#arguments)] #function });
+                    return Ok(quote! { #function });
                 }
                 if let PathArguments::AngleBracketed(types) = &segment.arguments {
                     if let Some(GenericArgument::Type(success)) = types.args.first() {
@@ -60,7 +60,7 @@ fn expand_command(
             }
         }
     }
-    Ok(quote! { #[tauri::command(#arguments)] #function })
+    Ok(quote! { #function })
 }
 
 #[cfg(test)]

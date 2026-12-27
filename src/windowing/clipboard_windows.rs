@@ -5,10 +5,10 @@
 use super::clipboard_windows_policy::{
     navigation_key, ClipboardNavigationKey, ClipboardSession, ForegroundTarget,
 };
+use crate::host::DesktopHost;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::{mpsc, Mutex, OnceLock};
-use tauri::AppHandle;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -184,8 +184,8 @@ fn show_native(window: HWND) -> Result<(), String> {
     Ok(())
 }
 
-pub fn begin_native_session(app: &AppHandle) -> tauri::Result<()> {
-    start_hooks(app).map_err(|error| tauri::Error::Io(std::io::Error::other(error)))?;
+pub fn begin_native_session(app: &DesktopHost) -> crate::host::Result<()> {
+    start_hooks(app).map_err(|error| crate::host::Error::Io(std::io::Error::other(error)))?;
     session()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -223,7 +223,7 @@ pub fn activate() -> u64 {
     state.generation
 }
 
-pub fn set_editing(_app: &AppHandle, editing: bool) -> Result<u64, String> {
+pub fn set_editing(_app: &DesktopHost, editing: bool) -> Result<u64, String> {
     let native = hwnd(WINDOW.load(std::sync::atomic::Ordering::Acquire));
     if native.0.is_null() {
         if !editing {
@@ -276,7 +276,7 @@ pub fn set_editing(_app: &AppHandle, editing: bool) -> Result<u64, String> {
     Ok(generation)
 }
 
-pub fn prepare_paste(app: &AppHandle) -> Result<(), String> {
+pub fn prepare_paste(app: &DesktopHost) -> Result<(), String> {
     set_editing(app, false)?;
     session()
         .lock()
@@ -289,8 +289,8 @@ pub fn prepare_paste(app: &AppHandle) -> Result<(), String> {
 }
 
 pub async fn on_main<T: Send + 'static>(
-    app: &AppHandle,
-    task: impl FnOnce(AppHandle) -> Result<T, String> + Send + 'static,
+    app: &DesktopHost,
+    task: impl FnOnce(DesktopHost) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let handle = app.clone();
@@ -446,7 +446,7 @@ unsafe extern "system" fn foreground_hook(
     }
 }
 
-fn start_hooks(app: &AppHandle) -> Result<(), String> {
+fn start_hooks(app: &DesktopHost) -> Result<(), String> {
     let mut active = HOOKS.lock().unwrap_or_else(|error| error.into_inner());
     if active.is_some() {
         return Ok(());

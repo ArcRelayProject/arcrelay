@@ -12,6 +12,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+use crate::host::DesktopHost;
 use crate::native_ui::NativeWindow;
 use arcrelay_core::domain::clipboard::{
     ClipboardExportRecord, ClipboardPayload, CLIPBOARD_EXPORT_MAX_RECORDS,
@@ -19,7 +20,6 @@ use arcrelay_core::domain::clipboard::{
 use base64::Engine as _;
 use image::ImageEncoder;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager};
 
 use crate::backend::DesktopState;
 use cache::{ExportFile, ExportLease};
@@ -123,7 +123,7 @@ pub struct ClipboardDragService {
     slots: Arc<tokio::sync::Semaphore>,
     generation: AtomicU64,
     stop: tokio_util::sync::CancellationToken,
-    maintenance: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    maintenance: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl Default for ClipboardDragService {
@@ -158,9 +158,8 @@ fn require_owner(window: &NativeWindow) -> Result<(), String> {
     Ok(())
 }
 
-fn cache_root(app: &AppHandle) -> Result<PathBuf, String> {
-    app.path()
-        .app_cache_dir()
+fn cache_root(_app: &DesktopHost) -> Result<PathBuf, String> {
+    crate::host::cache_dir()
         .map(|root| root.join("clipboard-exports"))
         .map_err(|_| "clipboard export cache is unavailable".into())
 }
@@ -199,7 +198,7 @@ impl ClipboardDragService {
 
     /// Called from setup, after the application's long-lived async runtime is
     /// installed. `default()` itself performs no IO and requires no runtime.
-    pub fn start_maintenance(self: &Arc<Self>, app: &AppHandle) {
+    pub fn start_maintenance(self: &Arc<Self>, app: &DesktopHost) {
         let Ok(root) = cache_root(app) else { return };
         let mut handle = self.maintenance.lock().unwrap_or_else(|e| e.into_inner());
         if handle.is_some() {
@@ -207,13 +206,13 @@ impl ClipboardDragService {
         }
         let service = Arc::downgrade(self);
         let stop = self.stop.clone();
-        *handle = Some(tauri::async_runtime::spawn(async move {
+        *handle = Some(crate::application_runtime::spawn(async move {
             loop {
                 let Some(service) = service.upgrade() else {
                     break;
                 };
                 let root = root.clone();
-                let _ = tauri::async_runtime::spawn_blocking(move || {
+                let _ = crate::application_runtime::spawn_blocking(move || {
                     service.expire_prepared();
                     let _gate = service.cache_gate.lock().unwrap_or_else(|e| e.into_inner());
                     let _ =
@@ -259,7 +258,7 @@ impl ClipboardDragService {
             .collect();
         let root = cache_root(window.app_handle())?;
         let service = self.clone();
-        let (payload, lease) = tauri::async_runtime::spawn_blocking(move || {
+        let (payload, lease) = crate::application_runtime::spawn_blocking(move || {
             // Keep admission until the blocking IO completes, even if IPC is cancelled.
             let _permit = permit;
             let assembly = assemble(records, mode, selection)?;
@@ -364,7 +363,7 @@ impl ClipboardDragService {
                 .files
                 .clone()
         };
-        tauri::async_runtime::spawn_blocking(move || validate_files(files))
+        crate::application_runtime::spawn_blocking(move || validate_files(files))
             .await
             .map_err(|e| e.to_string())??;
         if !state
@@ -427,7 +426,7 @@ impl ClipboardDragService {
         Ok(())
     }
 
-    pub fn native_complete(self: &Arc<Self>, app: &AppHandle, token: &str, dropped: bool) {
+    pub fn native_complete(self: &Arc<Self>, app: &DesktopHost, token: &str, dropped: bool) {
         let outcome = if dropped {
             ClipboardDragOutcome::Dropped
         } else {
@@ -462,7 +461,7 @@ impl ClipboardDragService {
 
     fn finish(
         self: &Arc<Self>,
-        app: &AppHandle,
+        app: &DesktopHost,
         token: &str,
         outcome: ClipboardDragOutcome,
         error: Option<String>,
@@ -481,10 +480,10 @@ impl ClipboardDragService {
         let service = self.clone();
         let app = app.clone();
         let token = token.to_string();
-        tauri::async_runtime::spawn(async move {
+        crate::application_runtime::spawn(async move {
             let cleanup = service.clone();
             let cleanup_token = token.clone();
-            let _ = tauri::async_runtime::spawn_blocking(move || {
+            let _ = crate::application_runtime::spawn_blocking(move || {
                 let _gate = cleanup.cache_gate.lock().unwrap_or_else(|e| e.into_inner());
                 // Keep the active lease protected until its retention has been
                 // extended from completion, even for a very long-running drag.
@@ -548,18 +547,18 @@ impl ClipboardDragService {
             std::mem::take(&mut sessions.prepared)
         };
         if !prepared.is_empty() {
-            tauri::async_runtime::spawn_blocking(move || drop(prepared));
+            crate::application_runtime::spawn_blocking(move || drop(prepared));
         }
     }
 }
 
-pub fn invalidate(app: &AppHandle) {
+pub fn invalidate(app: &DesktopHost) {
     if let Some(service) = app.try_state::<Arc<ClipboardDragService>>() {
         service.invalidate();
     }
 }
 
-pub fn shutdown(app: &AppHandle) {
+pub fn shutdown(app: &DesktopHost) {
     if let Some(service) = app.try_state::<Arc<ClipboardDragService>>() {
         service.invalidate();
         service.stop.cancel();

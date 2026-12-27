@@ -1,6 +1,7 @@
 //! One Rune UI process shares the existing host services. Both AppKit event
 //! loops must run on their process main thread. Pipes are inherited directly
 //! by our child; there is no network listener, shell or URL command surface.
+use crate::host::DesktopHost;
 use arcrelay_rune_ui::protocol::{self, Message, Request};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
@@ -14,7 +15,6 @@ use std::{
     },
     thread,
 };
-use tauri::{AppHandle, Listener, Manager};
 
 pub const UI_ARGUMENT: &str = "--arcrelay-rune-ui";
 static UI_PID: AtomicU32 = AtomicU32::new(0);
@@ -32,43 +32,38 @@ struct Status {
 }
 
 #[derive(Default)]
-struct Bridge {
+pub(crate) struct Bridge {
     windows: Mutex<HashMap<String, Status>>,
     sink: Mutex<Option<mpsc::Sender<Message>>>,
 }
 
 impl Bridge {
-    fn broadcast(&self, name: &str, json: &str) {
+    pub(crate) fn broadcast(&self, name: &str, data: impl Serialize) -> crate::host::Result<()> {
+        self.broadcast_lazy(name, |_| serde_json::to_value(data))
+    }
+
+    fn broadcast_lazy(
+        &self,
+        name: &str,
+        encode: impl FnOnce(bool) -> serde_json::Result<Value>,
+    ) -> crate::host::Result<()> {
         let peers_only = {
             let windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
             let mut listeners = windows
                 .iter()
                 .filter(|(label, status)| status.visible && protocol::subscribed(label, name));
             let Some((label, _)) = listeners.next() else {
-                return;
+                return Ok(());
             };
             name == "transfer-state" && label == "clipboard" && listeners.next().is_none()
         };
-        // Skip deserializing the task list (including inline thumbnails) when
-        // the clipboard is the only subscriber. Never hold the window lock here.
-        let payload = if peers_only {
-            #[derive(serde::Deserialize)]
-            struct PeerSnapshot {
-                revision: u64,
-                peers: Value,
-            }
-            serde_json::from_str::<PeerSnapshot>(json)
-                .map(|s| serde_json::json!({"revision":s.revision, "peers":s.peers}))
-        } else {
-            serde_json::from_str(json)
-        };
-        if let Ok(payload) = payload {
-            let _ = self.send(Message::Event {
-                window: peers_only.then(|| "clipboard".to_owned()),
-                name: name.into(),
-                payload,
-            });
-        }
+        let payload = encode(peers_only)?;
+        self.send(Message::Event {
+            window: peers_only.then(|| "clipboard".to_owned()),
+            name: name.into(),
+            payload,
+        })?;
+        Ok(())
     }
 
     fn send(&self, msg: Message) -> io::Result<()> {
@@ -79,9 +74,28 @@ impl Bridge {
     }
 }
 
+impl DesktopHost {
+    pub(crate) fn emit_transfer(
+        &self,
+        snapshot: &arcrelay_transfer::TransferSnapshot,
+    ) -> crate::host::Result<()> {
+        if let Some(bridge) = self.try_state::<Bridge>() {
+            bridge.broadcast_lazy("transfer-state", |peers_only| {
+                // Project before serialization to avoid cloning tasks or thumbnails.
+                if peers_only {
+                    Ok(serde_json::json!({"revision": snapshot.revision, "peers": snapshot.peers}))
+                } else {
+                    serde_json::to_value(snapshot)
+                }
+            })?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub struct NativeWindow {
-    app: AppHandle,
+    app: DesktopHost,
     label: String,
 }
 
@@ -89,7 +103,7 @@ impl NativeWindow {
     pub fn label(&self) -> &str {
         &self.label
     }
-    pub fn app_handle(&self) -> &AppHandle {
+    pub fn app_handle(&self) -> &DesktopHost {
         &self.app
     }
     pub fn is_visible(&self) -> io::Result<bool> {
@@ -105,10 +119,10 @@ impl NativeWindow {
             .get(&self.label)
             .is_some_and(|s| s.focused))
     }
-    pub fn set_focus(&self) -> tauri::Result<()> {
+    pub fn set_focus(&self) -> crate::host::Result<()> {
         show(&self.app, self.label(), serde_json::json!({"resume":true}))
     }
-    pub fn destroy(&self) -> tauri::Result<()> {
+    pub fn destroy(&self) -> crate::host::Result<()> {
         let bridge = self.app.state::<Bridge>();
         bridge
             .windows
@@ -136,7 +150,7 @@ impl NativeWindow {
     }
 }
 
-pub fn window(app: &AppHandle, label: &str) -> Option<NativeWindow> {
+pub fn window(app: &DesktopHost, label: &str) -> Option<NativeWindow> {
     app.try_state::<Bridge>()?
         .windows
         .lock()
@@ -148,7 +162,7 @@ pub fn window(app: &AppHandle, label: &str) -> Option<NativeWindow> {
         })
 }
 
-pub fn visible(app: &AppHandle, label: &str) -> bool {
+pub fn visible(app: &DesktopHost, label: &str) -> bool {
     app.try_state::<Bridge>().is_some_and(|b| {
         b.windows
             .lock()
@@ -158,7 +172,7 @@ pub fn visible(app: &AppHandle, label: &str) -> bool {
     })
 }
 
-pub fn visible_labels(app: &AppHandle) -> Vec<String> {
+pub fn visible_labels(app: &DesktopHost) -> Vec<String> {
     app.state::<Bridge>()
         .windows
         .lock()
@@ -169,7 +183,7 @@ pub fn visible_labels(app: &AppHandle) -> Vec<String> {
         .collect()
 }
 
-pub fn show(app: &AppHandle, label: &str, payload: Value) -> tauri::Result<()> {
+pub fn show(app: &DesktopHost, label: &str, payload: Value) -> crate::host::Result<()> {
     let bridge = app.state::<Bridge>();
     let mut windows = bridge.windows.lock().unwrap_or_else(|e| e.into_inner());
     bridge.send(Message::Show {
@@ -182,7 +196,7 @@ pub fn show(app: &AppHandle, label: &str, payload: Value) -> tauri::Result<()> {
     Ok(())
 }
 
-pub fn hide(app: &AppHandle, label: &str) -> tauri::Result<()> {
+pub fn hide(app: &DesktopHost, label: &str) -> crate::host::Result<()> {
     let bridge = app.state::<Bridge>();
     let mut windows = bridge.windows.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(status) = windows.get_mut(label) {
@@ -223,9 +237,9 @@ fn agent_preset(dir: &std::path::Path, requested: Option<&str>) -> Result<Value,
 async fn dispatch(window: NativeWindow, command: &str, mut args: Value) -> Result<Value, String> {
     let app = window.app_handle();
     if command == "native_agent_preset" && window.label() == "main" {
-        let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+        let dir = crate::host::config_dir().map_err(|e| e.to_string())?;
         let requested = argument::<Option<String>>(&mut args, "preset")?;
-        return tauri::async_runtime::spawn_blocking(move || {
+        return crate::application_runtime::spawn_blocking(move || {
             agent_preset(&dir, requested.as_deref())
         })
         .await
@@ -282,7 +296,7 @@ async fn dispatch(window: NativeWindow, command: &str, mut args: Value) -> Resul
     include!(concat!(env!("OUT_DIR"), "/native_dispatch.rs"))
 }
 
-fn request(app: &AppHandle, req: Request) -> tauri::Result<()> {
+fn request(app: &DesktopHost, req: Request) -> crate::host::Result<()> {
     match req {
         Request::Call {
             window: label,
@@ -294,7 +308,7 @@ fn request(app: &AppHandle, req: Request) -> tauri::Result<()> {
                 return Ok(());
             };
             let handle = app.clone();
-            tauri::async_runtime::spawn(async move {
+            crate::application_runtime::spawn(async move {
                 let result = Box::pin(dispatch(source, &command, args)).await;
                 let _ = handle.state::<Bridge>().send(Message::Reply {
                     window: label,
@@ -339,7 +353,7 @@ fn request(app: &AppHandle, req: Request) -> tauri::Result<()> {
                 }
             } else if label == "clipboard" && !focused && visible && !cfg!(target_os = "windows") {
                 let app = app.clone();
-                tauri::async_runtime::spawn(async move {
+                crate::application_runtime::spawn(async move {
                     // Native menus temporarily take focus. In particular, on Linux
                     // the focus-out can precede the picker menu-open notification.
                     tokio::time::sleep(std::time::Duration::from_millis(
@@ -367,7 +381,7 @@ fn request(app: &AppHandle, req: Request) -> tauri::Result<()> {
     Ok(())
 }
 
-pub fn start(app: &AppHandle) -> io::Result<()> {
+pub fn start(app: &DesktopHost) -> io::Result<()> {
     let mut child = Command::new(std::env::current_exe()?)
         .arg(UI_ARGUMENT)
         .stdin(Stdio::piped())
@@ -437,36 +451,10 @@ pub fn start(app: &AppHandle) -> io::Result<()> {
                 handle.exit(1);
             }
         })?;
-    for name in [
-        "app-settings-changed",
-        "sound-mute-changed",
-        "transfer-state",
-        "transfer-progress",
-        "runtime-modules",
-        "arc-input-state",
-        "gaze-state",
-        "gaze-preview",
-        "gaze-calibration-flow",
-        "gaze-calibration-cancel",
-        "automation-activity",
-        "automation-configuration",
-        "privacy-state",
-        "app-update-checked",
-        "app-update-progress",
-        "web-gateway-status",
-        "clipboard-continuous-paste-error",
-        "remote-file-transfer",
-        "remote-file-edit-status",
-    ] {
-        let handle = app.clone();
-        app.listen(name, move |event| {
-            handle.state::<Bridge>().broadcast(name, event.payload());
-        });
-    }
     Ok(())
 }
 
-pub fn shutdown(app: &AppHandle) {
+pub fn shutdown(app: &DesktopHost) {
     if let Some(bridge) = app.try_state::<Bridge>() {
         if let Some(tx) = bridge.sink.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = tx.send(Message::Quit);
@@ -493,16 +481,34 @@ mod tests {
         };
         show("clipboard");
         show("clipboard-editor-1");
-        bridge.broadcast("transfer-progress", "{}");
+        bridge
+            .broadcast_lazy("transfer-progress", |_| panic!("unobserved event encoded"))
+            .unwrap();
         assert!(rx.try_recv().is_err());
         let snapshot = serde_json::json!({"revision":7,"transfers":[{"id":"private"}],"peers":[{"id":"peer"}]});
-        bridge.broadcast("transfer-state", &snapshot.to_string());
+        bridge
+            .broadcast_lazy("transfer-state", |peers_only| {
+                Ok(if peers_only {
+                    protocol::peer_snapshot(&snapshot)
+                } else {
+                    snapshot.clone()
+                })
+            })
+            .unwrap();
         assert!(
             matches!(rx.try_recv(), Ok(Message::Event { window: Some(label), payload, .. })
             if label == "clipboard" && payload == protocol::peer_snapshot(&snapshot))
         );
         show("main");
-        bridge.broadcast("transfer-state", &snapshot.to_string());
+        bridge
+            .broadcast_lazy("transfer-state", |peers_only| {
+                Ok(if peers_only {
+                    protocol::peer_snapshot(&snapshot)
+                } else {
+                    snapshot.clone()
+                })
+            })
+            .unwrap();
         assert!(
             matches!(rx.try_recv(), Ok(Message::Event { window: None, payload, .. }) if payload == snapshot)
         );

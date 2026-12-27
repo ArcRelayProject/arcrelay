@@ -49,7 +49,7 @@ ArcRelay は LAN 上のデバイスを検出し、認証済みの暗号化接続
 
 - QUIC と TLS 1.3 でデバイス間通信を保護します。
 - デバイスの識別情報と機能ごとの許可をペアリング時に記録します。
-- 更新パッケージは Tauri updater 鍵で署名され、インストール前に検証されます。
+- 更新パッケージは Minisign 鍵で署名され、インストール前に検証されます。
 - 公式 macOS パッケージは Developer ID で署名され、Apple の公証を受けます。
 - 脆弱性は [セキュリティポリシー](SECURITY.md) に従って非公開で報告できます。
 
@@ -66,16 +66,16 @@ ArcRelay は LAN 上のデバイスを検出し、認証済みの暗号化接続
 
 ## ソースから実行
 
-Rust stable、Node.js 22、Tauri 2 のプラットフォーム依存パッケージが必要です。
+Rust stable、Node.js 22、Rune のプラットフォーム依存パッケージが必要です。
 
 ```bash
 git clone https://github.com/ArcRelayProject/arcrelay.git
 cd arcrelay
 npm ci
-npm run tauri -- dev
+cargo run --locked -p arcrelay-desktop
 ```
 
-このリポジトリには Tauri ホスト、Svelte UI、デスクトップ統合、リリース自動化が含まれます。Issue と範囲の明確な Pull Request を歓迎します。提出前に [CONTRIBUTING.md](CONTRIBUTING.md) をお読みください。
+このリポジトリには Rust ホスト、Rune UI、デスクトップ統合、リリース自動化が含まれます。Issue と範囲の明確な Pull Request を歓迎します。提出前に [CONTRIBUTING.md](CONTRIBUTING.md) をお読みください。
 
 ## ライセンスと商標
 

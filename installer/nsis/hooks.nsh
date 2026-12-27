@@ -1,4 +1,4 @@
-; ArcRelay's business data lives outside Tauri's bundle-id directory.
+; ArcRelay's business data lives outside the bundle-id directory.
 ; Keep it during upgrades and ordinary uninstalls. Only explicit removal of
 ; application data in the interactive uninstaller may remove this directory.
 !macro NSIS_HOOK_POSTINSTALL

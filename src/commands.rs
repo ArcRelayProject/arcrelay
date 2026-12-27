@@ -4,12 +4,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use crate::host::shortcuts::ShortcutState;
+use crate::host::{DesktopHost, State};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use image::{ImageEncoder, RgbaImage};
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, State};
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 use arcrelay_core::domain::clipboard::{
     ClipboardContentKind, ClipboardCursor, ClipboardImageOcr, ClipboardLabel, ClipboardQuery,

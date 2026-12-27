@@ -79,7 +79,7 @@ impl Session {
 }
 
 #[derive(Default)]
-struct Runtime(Mutex<Session>);
+pub(crate) struct Runtime(Mutex<Session>);
 
 #[cfg(any(target_os = "macos", test))]
 async fn wait_for_drag_release(mut drag_state: impl FnMut() -> Option<bool>) -> bool {
@@ -93,21 +93,21 @@ async fn wait_for_drag_release(mut drag_state: impl FnMut() -> Option<bool>) -> 
 }
 
 #[cfg(target_os = "macos")]
-pub fn setup(app: &AppHandle) -> tauri::Result<()> {
+pub fn setup(app: &DesktopHost) -> crate::host::Result<()> {
     app.manage(Runtime::default());
     // The native drop target queues paths even before the Rune window exists.
     macos::install(app)
 }
 
 #[cfg(target_os = "macos")]
-fn notify_panel(app: &AppHandle) {
+fn notify_panel(app: &DesktopHost) {
     if let Some(window) = crate::native_ui::window(app, LABEL) {
         let _ = window.emit(EVENT, ());
     }
 }
 
 #[cfg(target_os = "macos")]
-fn enter(app: &AppHandle, target: DropTarget) {
+fn enter(app: &DesktopHost, target: DropTarget) {
     app.state::<Runtime>()
         .0
         .lock()
@@ -120,7 +120,7 @@ fn enter(app: &AppHandle, target: DropTarget) {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn panel_hover(app: &AppHandle, hovering: bool) {
+pub(crate) fn panel_hover(app: &DesktopHost, hovering: bool) {
     if hovering {
         enter(app, DropTarget::Panel);
     } else {
@@ -129,7 +129,7 @@ pub(crate) fn panel_hover(app: &AppHandle, hovering: bool) {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn receive(app: &AppHandle, paths: Vec<String>) {
+pub(crate) fn receive(app: &DesktopHost, paths: Vec<String>) {
     if paths.is_empty() {
         return;
     }
@@ -143,7 +143,7 @@ pub(crate) fn receive(app: &AppHandle, paths: Vec<String>) {
 }
 
 #[cfg(target_os = "macos")]
-fn leave(app: &AppHandle, target: DropTarget, wait_for_release: bool) {
+fn leave(app: &DesktopHost, target: DropTarget, wait_for_release: bool) {
     let Some(revision) = app
         .state::<Runtime>()
         .0
@@ -155,7 +155,7 @@ fn leave(app: &AppHandle, target: DropTarget, wait_for_release: bool) {
         return;
     };
     let app = app.clone();
-    tauri::async_runtime::spawn(async move {
+    crate::application_runtime::spawn(async move {
         // Keep the destination available for the whole drag, including a slow
         // crossing of the gap or a detour outside the panel. AppKit's explicit
         // draggingEnded callback skips this wait (e.g. Escape with mouse held).
@@ -193,13 +193,13 @@ fn leave(app: &AppHandle, target: DropTarget, wait_for_release: bool) {
     });
 }
 
-pub fn take_drop(app: &AppHandle) -> DropSnapshot {
+pub fn take_drop(app: &DesktopHost) -> DropSnapshot {
     app.try_state::<Runtime>()
         .map(|state| state.0.lock().unwrap_or_else(|e| e.into_inner()).take())
         .unwrap_or_default()
 }
 
-pub fn reopen(app: &AppHandle) -> bool {
+pub fn reopen(app: &DesktopHost) -> bool {
     let has_content = app.try_state::<Runtime>().is_some_and(|state| {
         state
             .0
@@ -210,7 +210,7 @@ pub fn reopen(app: &AppHandle) -> bool {
     has_content && show(app, true).is_ok()
 }
 
-fn show(app: &AppHandle, focus: bool) -> tauri::Result<()> {
+fn show(app: &DesktopHost, focus: bool) -> crate::host::Result<()> {
     #[cfg(target_os = "macos")]
     return dispatch_appkit(app, "show tray transfer", move |app| {
         crate::native_ui::show(&app, LABEL, serde_json::json!({"focus":focus}))?;
@@ -223,7 +223,7 @@ fn show(app: &AppHandle, focus: bool) -> tauri::Result<()> {
     }
 }
 
-pub fn hide(app: &AppHandle) -> tauri::Result<()> {
+pub fn hide(app: &DesktopHost) -> crate::host::Result<()> {
     #[cfg(target_os = "macos")]
     return dispatch_appkit(app, "hide tray transfer", |app| {
         {
@@ -241,7 +241,7 @@ pub fn hide(app: &AppHandle) -> tauri::Result<()> {
     }
 }
 
-pub fn update_panel(app: &AppHandle, height: f64, has_content: bool) -> Result<(), String> {
+pub fn update_panel(app: &DesktopHost, height: f64, has_content: bool) -> Result<(), String> {
     if !height.is_finite() {
         return Err("invalid panel height".into());
     }
@@ -257,7 +257,7 @@ pub fn update_panel(app: &AppHandle, height: f64, has_content: bool) -> Result<(
     Ok(())
 }
 
-pub fn open_history(app: &AppHandle) -> Result<(), String> {
+pub fn open_history(app: &DesktopHost) -> Result<(), String> {
     super::tray::navigate(app, "transfers")?;
     hide(app).map_err(|e| e.to_string())
 }

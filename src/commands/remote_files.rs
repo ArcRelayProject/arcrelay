@@ -66,7 +66,7 @@ pub use service::{
 #[arcrelay_desktop_ipc::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn list_remote_file_transfers(
-    app: AppHandle,
+    app: DesktopHost,
 ) -> Result<Vec<RemoteFileTransferSession>, String> {
     service::list_remote_file_transfers(app).await
 }
@@ -159,7 +159,7 @@ pub async fn delete_remote_entry(
 #[arcrelay_desktop_ipc::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn pick_remote_upload(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, DesktopState>,
     peer_id: String,
     share_id: String,
@@ -184,7 +184,7 @@ pub async fn upload_remote_paths(
 #[arcrelay_desktop_ipc::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn start_remote_upload(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, DesktopState>,
     peer_id: String,
     share_id: String,
@@ -197,7 +197,7 @@ pub async fn start_remote_upload(
 #[arcrelay_desktop_ipc::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn start_remote_upload_paths(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, DesktopState>,
     peer_id: String,
     share_id: String,
@@ -211,7 +211,7 @@ pub async fn start_remote_upload_paths(
 #[arcrelay_desktop_ipc::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn start_remote_download_entries(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, DesktopState>,
     peer_id: String,
     share_id: String,
@@ -224,7 +224,7 @@ pub async fn start_remote_download_entries(
 #[arcrelay_desktop_ipc::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn download_remote_entry(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, DesktopState>,
     peer_id: String,
     share_id: String,
@@ -236,7 +236,7 @@ pub async fn download_remote_entry(
 #[arcrelay_desktop_ipc::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn download_remote_entries(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, DesktopState>,
     peer_id: String,
     share_id: String,
@@ -248,7 +248,7 @@ pub async fn download_remote_entries(
 #[arcrelay_desktop_ipc::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn prepare_remote_drag(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, DesktopState>,
     peer_id: String,
     share_id: String,
@@ -285,7 +285,7 @@ pub async fn start_remote_file_promise_drag(
 #[arcrelay_desktop_ipc::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn get_remote_file_thumbnail(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, DesktopState>,
     peer_id: String,
     share_id: String,
@@ -310,7 +310,7 @@ pub async fn get_remote_file_thumbnail(
 #[arcrelay_desktop_ipc::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn open_remote_entry(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, DesktopState>,
     peer_id: String,
     share_id: String,
@@ -322,7 +322,7 @@ pub async fn open_remote_entry(
 #[arcrelay_desktop_ipc::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn add_remote_file_share(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, DesktopState>,
 ) -> Result<Option<LocalSharedDirectory>, arcrelay_files::FileError> {
     service::add_remote_file_share(app, state.inner()).await

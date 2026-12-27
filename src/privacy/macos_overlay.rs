@@ -1,4 +1,5 @@
 use super::{MaskStyle, NativeWindow};
+use crate::host::DesktopHost;
 use core_graphics::display::{CGDirectDisplayID, CGDisplayRegisterReconfigurationCallback};
 use objc2::rc::Retained;
 use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
@@ -18,7 +19,6 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use tauri::AppHandle;
 use tokio::sync::Notify;
 
 static EVENT_WAKE: OnceLock<Arc<Notify>> = OnceLock::new();
@@ -72,7 +72,7 @@ extern "C" {
 }
 
 pub fn install_event_wake(
-    app: &AppHandle,
+    app: &DesktopHost,
     wake: Arc<Notify>,
     force_overlay_refresh: Arc<AtomicBool>,
 ) {

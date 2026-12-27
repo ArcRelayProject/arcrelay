@@ -1,5 +1,5 @@
 const now = Date.now();
-import { type UnlistenFn } from "@tauri-apps/api/event";
+type UnlistenFn = () => void;
 import type {
   ClipboardCursor,
   ClipboardHistory,

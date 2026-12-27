@@ -4,10 +4,11 @@ use std::sync::{
 };
 use std::time::Duration;
 
+use crate::host::{DesktopHost, State};
 use semver::Version;
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, State};
-use tauri_plugin_updater::{Update, UpdaterExt};
+mod native;
+use native::Update;
 
 use crate::settings::UpdateChannel;
 
@@ -53,18 +54,18 @@ pub struct AppUpdateCheckResult {
 
 #[arcrelay_desktop_ipc::command]
 pub fn get_app_update_status(
-    app: AppHandle,
+    app: DesktopHost,
     desktop_state: State<'_, crate::backend::DesktopState>,
 ) -> Result<AppUpdateCheckResult, String> {
     app_update_status(&app, desktop_state.inner())
 }
 
 fn app_update_status(
-    app: &AppHandle,
+    _app: &DesktopHost,
     desktop_state: &crate::backend::DesktopState,
 ) -> Result<AppUpdateCheckResult, String> {
     Ok(AppUpdateCheckResult {
-        current_version: app.package_info().version.to_string(),
+        current_version: crate::host::VERSION.to_owned(),
         channel: desktop_state.settings.snapshot().update_channel,
         source: AppUpdateSource::current()?,
         update: None,
@@ -119,7 +120,9 @@ impl AppUpdateState {
 impl UpdateChannel {
     fn endpoint(self) -> &'static str {
         match self {
-            Self::Stable => STABLE_UPDATE_ENDPOINT,
+            Self::Stable => {
+                option_env!("ARCRELAY_UPDATER_ENDPOINT").unwrap_or(STABLE_UPDATE_ENDPOINT)
+            }
             Self::Test => TEST_UPDATE_ENDPOINT,
         }
     }
@@ -153,7 +156,7 @@ pub enum AppUpdateProgressPhase {
 
 #[arcrelay_desktop_ipc::command]
 pub async fn check_for_app_update(
-    app: AppHandle,
+    app: DesktopHost,
     update_state: State<'_, AppUpdateState>,
     desktop_state: State<'_, crate::backend::DesktopState>,
 ) -> Result<AppUpdateCheckResult, String> {
@@ -169,31 +172,11 @@ pub async fn check_for_app_update(
         source,
         ..
     } = status;
-    let endpoint = channel
-        .endpoint()
-        .parse::<tauri::Url>()
-        .map_err(|error| format!("invalid {channel:?} update endpoint: {error}"))?;
-    let updater = app
-        .updater_builder()
-        .endpoints(vec![endpoint])
-        .map_err(|error| format!("failed to select {channel:?} update channel: {error}"))?
-        .timeout(Duration::from_secs(30))
-        .header("Cache-Control", "no-cache")
-        .map_err(|error| format!("failed to configure {channel:?} update request: {error}"))?;
-    let updater = updater
-        .version_comparator(move |current, release| {
-            should_install_update(channel, &current, &release.version)
-        })
-        .build()
-        .map_err(|error| format!("failed to initialize updater: {error}"))?;
-    let update = updater
-        .check()
-        .await
-        .map_err(|error| format!("failed to check the {channel:?} channel: {error}"))?;
+    let update = native::check(channel, &current_version).await?;
     let metadata = update.as_ref().map(|update| AppUpdateMetadata {
         version: update.version.clone(),
         notes: update.body.clone(),
-        published_at: update.date.map(|date| date.to_string()),
+        published_at: update.date.clone(),
     });
     *update_state
         .pending
@@ -275,10 +258,11 @@ fn write_last_notified_version(version: &str) -> Result<(), String> {
 
 #[arcrelay_desktop_ipc::command]
 pub async fn install_app_update(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, AppUpdateState>,
     desktop_state: State<'_, crate::backend::DesktopState>,
 ) -> Result<(), String> {
+    let _installing = state.checking.lock().await;
     // Enforce this before consuming a pending update, downloading, or exiting.
     state.require_github(AppUpdateSource::current()?)?;
     let pending = state
@@ -356,13 +340,14 @@ pub async fn install_app_update(
         },
     );
     #[cfg(target_os = "windows")]
-    return Ok(());
+    app.exit(0);
     #[cfg(not(target_os = "windows"))]
-    app.restart()
+    app.restart();
+    Ok(())
 }
 
-/// One scheduler per Rust host, independent of WebView creation or visibility.
-pub fn start_scheduler(app: AppHandle) {
+/// One scheduler per Rust host, independent of Rune window visibility.
+pub fn start_scheduler(app: DesktopHost) {
     match AppUpdateSource::current() {
         Ok(AppUpdateSource::Github) => {}
         Ok(AppUpdateSource::MicrosoftStore) => return,
@@ -371,7 +356,7 @@ pub fn start_scheduler(app: AppHandle) {
             return;
         }
     }
-    tauri::async_runtime::spawn(async move {
+    crate::application_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(10)).await;
         loop {
             let state = app.state::<crate::backend::DesktopState>();
@@ -416,14 +401,17 @@ mod tests {
 
     #[test]
     fn release_channels_use_independent_https_manifests() {
-        assert_eq!(UpdateChannel::Stable.endpoint(), STABLE_UPDATE_ENDPOINT);
+        assert_eq!(
+            UpdateChannel::Stable.endpoint(),
+            option_env!("ARCRELAY_UPDATER_ENDPOINT").unwrap_or(STABLE_UPDATE_ENDPOINT)
+        );
         assert_eq!(UpdateChannel::Test.endpoint(), TEST_UPDATE_ENDPOINT);
         assert_ne!(
             UpdateChannel::Stable.endpoint(),
             UpdateChannel::Test.endpoint()
         );
         for endpoint in [STABLE_UPDATE_ENDPOINT, TEST_UPDATE_ENDPOINT] {
-            let url: tauri::Url = endpoint.parse().unwrap();
+            let url: reqwest::Url = endpoint.parse().unwrap();
             assert_eq!(url.scheme(), "https");
             assert_eq!(url.host_str(), Some("github.com"));
         }

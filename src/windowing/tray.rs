@@ -1,16 +1,25 @@
 use super::*;
 use std::sync::{Arc, Mutex};
-use tauri::menu::{CheckMenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::menu::{CheckMenuItem, PredefinedMenuItem, Submenu};
 
 use crate::settings::{AppSettingsPatch, LanguagePreference};
 
 mod collaboration;
 use collaboration::{CollaborationState, MAX_DEVICES};
 
-struct TrayRuntime {
+thread_local! {
+    static ICON:std::cell::RefCell<Option<tray_icon::TrayIcon>>=const{std::cell::RefCell::new(None)};
+    #[cfg(target_os="linux")]
+    static LINUX_MENU:std::cell::RefCell<Option<Menu>>=const{std::cell::RefCell::new(None)};
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn tray_icon() -> Option<tray_icon::TrayIcon> {
+    ICON.with(|slot| slot.borrow().clone())
+}
+
+pub(crate) struct TrayRuntime {
     collaboration: Mutex<CollaborationState>,
-    #[cfg(target_os = "linux")]
-    menu: Menu<tauri::Wry>,
 }
 
 #[derive(Default)]
@@ -125,7 +134,7 @@ struct MenuState {
 }
 
 impl MenuState {
-    fn read(app: &AppHandle) -> Self {
+    fn read(app: &DesktopHost) -> Self {
         let state = app.state::<DesktopState>();
         let settings = state.settings.snapshot();
         Self {
@@ -157,18 +166,17 @@ impl MenuState {
     }
 }
 
-fn build_menu(app: &AppHandle, state: &MenuState) -> tauri::Result<Menu<tauri::Wry>> {
+fn build_menu(state: &MenuState) -> crate::host::Result<Menu> {
     let label = |index| text(state.language, index);
-    let item = |id, index| MenuItem::with_id(app, id, label(index), true, None::<&str>);
-    let show = item("show", Label::Open)?;
+    let item = |id, index| MenuItem::with_id(id, label(index), true, None);
+    let show = item("show", Label::Open);
     let status = MenuItem::with_id(
-        app,
         "devices",
         label(Label::ConnectionSummary)
             .replace("{count}", &state.collaboration.connected_count.to_string()),
         true,
-        None::<&str>,
-    )?;
+        None,
+    );
     let summary = &state.collaboration.transfers;
     let summary_label = if !summary.ready {
         label(Label::TransferUnavailable)
@@ -180,8 +188,8 @@ fn build_menu(app: &AppHandle, state: &MenuState) -> tauri::Result<Menu<tauri::W
             .replace("{waiting}", &summary.waiting.to_string())
             .replace("{paused}", &summary.paused.to_string())
     };
-    let transfers = MenuItem::with_id(app, "transfers", summary_label, true, None::<&str>)?;
-    let devices = Submenu::new(app, label(Label::Devices), true)?;
+    let transfers = MenuItem::with_id("transfers", summary_label, true, None);
+    let devices = Submenu::new(label(Label::Devices), true);
     for device in state.collaboration.devices.iter().take(MAX_DEVICES) {
         let status_label = if device.connected {
             Label::Connected
@@ -210,28 +218,25 @@ fn build_menu(app: &AppHandle, state: &MenuState) -> tauri::Result<Menu<tauri::W
                 .collect();
             name = format!("{name} ({})", collaboration::device_name(&suffix));
         }
-        let submenu = Submenu::new(app, format!("{name} · {}", label(status_label)), true)?;
+        let submenu = Submenu::new(format!("{name} · {}", label(status_label)), true);
         if device.can_send {
             submenu.append(&MenuItem::with_id(
-                app,
                 format!("device-send:{}", device.id),
                 label(Label::SendFiles),
                 true,
-                None::<&str>,
-            )?)?;
+                None,
+            ))?;
         }
         if device.can_browse {
             submenu.append(&MenuItem::with_id(
-                app,
                 format!("device-files:{}", device.id),
                 label(Label::BrowseFiles),
                 true,
-                None::<&str>,
-            )?)?;
+                None,
+            ))?;
         }
         if device.connected {
             submenu.append(&MenuItem::with_id(
-                app,
                 format!("device-disconnect:{}", device.id),
                 label(if device.transfer_pending {
                     Label::DisconnectBusy
@@ -239,49 +244,45 @@ fn build_menu(app: &AppHandle, state: &MenuState) -> tauri::Result<Menu<tauri::W
                     Label::Disconnect
                 }),
                 device.can_disconnect(),
-                None::<&str>,
-            )?)?;
+                None,
+            ))?;
         }
-        submenu.append(&item("devices", Label::ManageDevices)?)?;
+        submenu.append(&item("devices", Label::ManageDevices))?;
         devices.append(&submenu)?;
     }
     if state.collaboration.devices.is_empty() {
         devices.append(&MenuItem::with_id(
-            app,
             "no-devices",
             label(Label::NoDevices),
             false,
-            None::<&str>,
-        )?)?;
+            None,
+        ))?;
     }
-    devices.append(&PredefinedMenuItem::separator(app)?)?;
-    devices.append(&item("devices", Label::ManageDevices)?)?;
+    devices.append(&PredefinedMenuItem::separator())?;
+    devices.append(&item("devices", Label::ManageDevices))?;
     let clipboard = MenuItem::with_id(
-        app,
         "clipboard",
         label(Label::Clipboard),
         state.clipboard_enabled,
-        (!state.clipboard_shortcut.is_empty()).then_some(state.clipboard_shortcut.as_str()),
-    )?;
-    let send = item("send-files", Label::SendFiles)?;
-    let receive = item("receive-directory", Label::ReceiveDirectory)?;
+        state.clipboard_shortcut.parse().ok(),
+    );
+    let send = item("send-files", Label::SendFiles);
+    let receive = item("receive-directory", Label::ReceiveDirectory);
     let sync = CheckMenuItem::with_id(
-        app,
         "clipboard-sync",
         label(Label::Sync),
         true,
         state.sync_enabled,
-        None::<&str>,
-    )?;
+        None,
+    );
     let privacy = CheckMenuItem::with_id(
-        app,
         "privacy",
         label(Label::Privacy),
         true,
         state.privacy_active,
-        None::<&str>,
-    )?;
-    let sounds = Submenu::new(app, label(Label::Sounds), true)?;
+        None,
+    );
+    let sounds = Submenu::new(label(Label::Sounds), true);
     if let Some(until) = state
         .mute_until
         .and_then(chrono::DateTime::from_timestamp_millis)
@@ -291,73 +292,68 @@ fn build_menu(app: &AppHandle, state: &MenuState) -> tauri::Result<Menu<tauri::W
             .format("%H:%M")
             .to_string();
         sounds.append(&MenuItem::with_id(
-            app,
             "mute-status",
             label(Label::MuteStatus).replace("{time}", &time),
             false,
-            None::<&str>,
-        )?)?;
+            None,
+        ))?;
     }
     let (sound_id, sound_label) = state.sound_action();
-    sounds.append(&item(sound_id, sound_label)?)?;
-    let settings = item("settings", Label::Settings)?;
+    sounds.append(&item(sound_id, sound_label))?;
+    let settings = item("settings", Label::Settings);
     let help = Submenu::with_items(
-        app,
         label(Label::Help),
         true,
         &[
-            &item("logs", Label::Logs)?,
-            &item("diagnostics", Label::Diagnostics)?,
-            &PredefinedMenuItem::separator(app)?,
-            &item("restart", Label::Restart)?,
+            &item("logs", Label::Logs),
+            &item("diagnostics", Label::Diagnostics),
+            &PredefinedMenuItem::separator(),
+            &item("restart", Label::Restart),
         ],
     )?;
-    let quit = item("quit", Label::Quit)?;
-    let menu = Menu::with_items(
-        app,
-        &[
-            &status,
-            &transfers,
-            &PredefinedMenuItem::separator(app)?,
-            &show,
-            &clipboard,
-            &send,
-            &receive,
-            &PredefinedMenuItem::separator(app)?,
-            &devices,
-            &PredefinedMenuItem::separator(app)?,
-            &sync,
-        ],
-    )?;
+    let quit = item("quit", Label::Quit);
+    let menu = Menu::with_items(&[
+        &status,
+        &transfers,
+        &PredefinedMenuItem::separator(),
+        &show,
+        &clipboard,
+        &send,
+        &receive,
+        &PredefinedMenuItem::separator(),
+        &devices,
+        &PredefinedMenuItem::separator(),
+        &sync,
+    ])?;
     // Linux currently has no native screen-protection backend.
     if cfg!(any(target_os = "macos", target_os = "windows")) {
         menu.append(&privacy)?;
     }
     menu.append_items(&[
         &sounds,
-        &PredefinedMenuItem::separator(app)?,
+        &PredefinedMenuItem::separator(),
         &settings,
         &help,
-        &PredefinedMenuItem::separator(app)?,
+        &PredefinedMenuItem::separator(),
         &quit,
     ])?;
     Ok(menu)
 }
 
-pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
-    let state = MenuState::read(app.handle());
-    let menu = build_menu(app.handle(), &state)?;
+pub fn setup_tray(app: &DesktopHost) -> crate::host::Result<()> {
+    let state = MenuState::read(app);
+    let menu = build_menu(&state)?;
     app.manage(TrayRuntime {
         collaboration: Mutex::new(CollaborationState::default()),
-        #[cfg(target_os = "linux")]
-        menu: menu.clone(),
     });
-    let mut builder = TrayIconBuilder::with_id("main-tray")
-        .menu(&menu)
-        .on_menu_event(|app, event| {
-            let app = app.clone();
+    #[cfg(target_os = "linux")]
+    LINUX_MENU.with(|slot| slot.replace(Some(menu.clone())));
+    let actions = app.clone();
+    tray_icon::menu::MenuEvent::set_event_handler(Some(
+        move |event: tray_icon::menu::MenuEvent| {
+            let app = actions.clone();
             let id = event.id.as_ref().to_owned();
-            tauri::async_runtime::spawn(async move {
+            crate::application_runtime::spawn(async move {
                 if let Err(error) = handle_action(&app, &id).await {
                     tracing::warn!(%error, action = %id, "Tray action failed");
                     let language = app.state::<DesktopState>().settings.snapshot().language;
@@ -372,54 +368,55 @@ pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
                     tracing::warn!(%error, "Could not refresh tray menu");
                 }
             });
-        })
-        .on_tray_icon_event(|tray, event| {
-            if matches!(
-                event,
-                TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                }
-            ) && !super::tray_transfer::reopen(tray.app_handle())
-            {
-                request_main_window(tray.app_handle().clone());
+        },
+    ));
+    let clicks = app.clone();
+    TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+        if matches!(
+            event,
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
             }
-        });
-    #[cfg(not(target_os = "linux"))]
-    {
-        builder = builder.tooltip("ArcRelay").show_menu_on_left_click(false);
-    }
+        ) && !super::tray_transfer::reopen(&clicks)
+        {
+            request_main_window(clicks.clone());
+        }
+    }));
     #[cfg(target_os = "macos")]
-    {
-        builder = builder
-            .icon(Image::from_bytes(include_bytes!(
-                "../../icons/tray-icon.png"
-            ))?)
-            .icon_as_template(true);
-    }
+    let image = include_bytes!("../../icons/tray-icon.png");
     #[cfg(not(target_os = "macos"))]
-    {
-        builder = builder.icon(Image::from_bytes(include_bytes!("../../icons/icon.png"))?);
-    }
-    builder.build(app)?;
+    let image = include_bytes!("../../icons/icon.png");
+    let rgba = image::load_from_memory(image)?.into_rgba8();
+    let icon = tray_icon::Icon::from_rgba(rgba.to_vec(), rgba.width(), rgba.height())?;
+    let builder = TrayIconBuilder::new()
+        .with_id("main-tray")
+        .with_menu(Box::new(menu))
+        .with_icon(icon);
+    #[cfg(not(target_os = "linux"))]
+    let builder = builder
+        .with_tooltip("ArcRelay")
+        .with_menu_on_left_click(false);
     #[cfg(target_os = "macos")]
-    if let Err(error) = super::tray_transfer::setup(app.handle()) {
+    let builder = builder.with_icon_as_template(true);
+    let tray = builder.build()?;
+    ICON.with(|slot| slot.replace(Some(tray)));
+    #[cfg(target_os = "macos")]
+    if let Err(error) = super::tray_transfer::setup(app) {
         tracing::warn!(%error, "Could not enable menu bar file drop");
     }
 
-    // Run in Tauri's long-lived runtime; constructors above need no Tokio context.
+    // Run in the long-lived runtime; constructors above need no Tokio context.
     // Observe backend changes even when the main window has never been created.
-    let app = app.handle().clone();
-    tauri::async_runtime::spawn(async move {
+    let app = app.clone();
+    crate::application_runtime::spawn(async move {
         let mut previous = state;
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            if app.tray_by_id("main-tray").is_none()
-                || app.state::<DesktopState>().quitting.load(Ordering::Acquire)
-            {
+            if app.state::<DesktopState>().quitting.load(Ordering::Acquire) {
                 break;
             }
             let collaboration = CollaborationState::read(&app.state::<DesktopState>()).await;
@@ -439,7 +436,7 @@ pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
     Ok(())
 }
 
-pub(super) fn navigate(app: &AppHandle, destination: &str) -> Result<(), String> {
+pub(super) fn navigate(app: &DesktopHost, destination: &str) -> Result<(), String> {
     PENDING_NAVIGATION.set(destination);
     ensure_main_window(app).map_err(|e| e.to_string())?;
     crate::native_ui::window(app, "main")
@@ -448,7 +445,7 @@ pub(super) fn navigate(app: &AppHandle, destination: &str) -> Result<(), String>
         .map_err(|e| e.to_string())
 }
 
-async fn handle_action(app: &AppHandle, id: &str) -> Result<(), String> {
+async fn handle_action(app: &DesktopHost, id: &str) -> Result<(), String> {
     for (prefix, capability) in [
         ("device-send:", "send"),
         ("device-files:", "files"),
@@ -508,7 +505,7 @@ async fn handle_action(app: &AppHandle, id: &str) -> Result<(), String> {
                 .map_err(|e| e.message)?
         }
         "logs" => {
-            tauri::async_runtime::spawn_blocking(crate::commands::open_log_directory)
+            crate::application_runtime::spawn_blocking(crate::commands::open_log_directory)
                 .await
                 .map_err(|e| e.to_string())?
                 .map_err(|e| e.message)?;
@@ -541,7 +538,7 @@ async fn handle_action(app: &AppHandle, id: &str) -> Result<(), String> {
     Ok(())
 }
 
-async fn stage_files(app: &AppHandle, target_peer_id: Option<String>) -> Result<(), String> {
+async fn stage_files(app: &DesktopHost, target_peer_id: Option<String>) -> Result<(), String> {
     let language = app.state::<DesktopState>().settings.snapshot().language;
     if let Some(files) = rfd::AsyncFileDialog::new()
         .set_title(text(language, Label::ChooseFiles))
@@ -565,7 +562,7 @@ async fn stage_files(app: &AppHandle, target_peer_id: Option<String>) -> Result<
             .state::<Arc<crate::system_share::SystemShareService>>()
             .inner()
             .clone();
-        tauri::async_runtime::spawn_blocking(move || {
+        crate::application_runtime::spawn_blocking(move || {
             service.enqueue_paths(
                 crate::system_share::SystemShareSource::Tray,
                 target_peer_id,
@@ -587,62 +584,67 @@ async fn stage_files(app: &AppHandle, target_peer_id: Option<String>) -> Result<
     Ok(())
 }
 
-pub fn refresh_tray_menu(app: &AppHandle) -> tauri::Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        dispatch_appkit(app, "refresh tray menu", |app| {
-            refresh_tray_menu_on_main(&app)
-        })
-    }
-    #[cfg(not(target_os = "macos"))]
-    refresh_tray_menu_on_main(app)
-}
-
-fn refresh_tray_menu_on_main(app: &AppHandle) -> tauri::Result<()> {
-    #[cfg(target_os = "macos")]
-    debug_assert!(objc2::MainThreadMarker::new().is_some());
-    if let Some(tray) = app.tray_by_id("main-tray") {
-        let next = build_menu(app, &MenuState::read(app))?;
+pub fn refresh_tray_menu(app: &DesktopHost) -> crate::host::Result<()> {
+    let state = MenuState::read(app);
+    app.on_main(move || {
+        let next = build_menu(&state)?;
         #[cfg(target_os = "linux")]
-        {
-            // AppIndicator retains the original GTK menu: replace its contents,
-            // never its identity. Build the complete replacement before mutation.
-            let runtime = app.state::<TrayRuntime>();
-            replace_menu_contents(&runtime.menu, next)?;
-            let _ = tray;
-        }
+        return LINUX_MENU.with(|slot| {
+            let slot = slot.borrow();
+            if let Some(menu) = slot.as_ref() {
+                replace_menu_contents(menu, next)?;
+            }
+            Ok(())
+        });
         #[cfg(not(target_os = "linux"))]
-        tray.set_menu(Some(next))?;
-    }
-    Ok(())
+        {
+            ICON.with(|slot| {
+                if let Some(tray) = slot.borrow().as_ref() {
+                    tray.set_menu(Some(Box::new(next)))
+                }
+            });
+            Ok(())
+        }
+    })?
 }
 
 // Compile this path on every host even though only AppIndicator requires it.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn replace_menu_contents(current: &Menu<tauri::Wry>, next: Menu<tauri::Wry>) -> tauri::Result<()> {
-    let previous = current.items()?;
-    let replacements = next.items()?;
+fn replace_menu_contents(current: &Menu, next: Menu) -> crate::host::Result<()> {
+    fn as_item(item: &tray_icon::menu::MenuItemKind) -> &dyn tray_icon::menu::IsMenuItem {
+        use tray_icon::menu::MenuItemKind::*;
+        match item {
+            MenuItem(i) => i,
+            Submenu(i) => i,
+            Predefined(i) => i,
+            Check(i) => i,
+            Icon(i) => i,
+        }
+    }
+    let previous = current.items();
+    let replacements = next.items();
     for item in &replacements {
-        next.remove(item)?;
+        next.remove(as_item(item))?;
     }
     let result = (|| {
         for item in &previous {
-            current.remove(item)?;
+            current.remove(as_item(item))?;
         }
         for item in &replacements {
-            current.append(item)?;
+            current.append(as_item(item))?;
         }
         Ok(())
     })();
     if result.is_err() {
         // Preserve access to Open/Quit if a native menu mutation fails.
-        if let Ok(items) = current.items() {
+        {
+            let items = current.items();
             for item in &items {
-                let _ = current.remove(item);
+                let _ = current.remove(as_item(item));
             }
         }
         for item in &previous {
-            let _ = current.append(item);
+            let _ = current.append(as_item(item));
         }
     }
     result

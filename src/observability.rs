@@ -186,7 +186,7 @@ pub fn init() -> ObservabilityGuard {
         event = "app.started",
         schema_version = LOG_SCHEMA_VERSION,
         run_id = %run_id,
-        app_version = env!("CARGO_PKG_VERSION"),
+        app_version = crate::host::VERSION,
         os = std::env::consts::OS,
         arch = std::env::consts::ARCH,
         pid = std::process::id(),
@@ -293,7 +293,7 @@ pub fn set_detailed_logging(enabled: bool) -> Result<LogStatus, String> {
         "temporary detailed logging enabled"
     );
 
-    tauri::async_runtime::spawn(async move {
+    crate::application_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(15 * 60)).await;
         if state.filter_generation.load(Ordering::Acquire) != generation {
             return;
@@ -336,7 +336,7 @@ pub fn flush() {
 }
 
 pub fn start_health_reporter() {
-    tauri::async_runtime::spawn(async move {
+    crate::application_runtime::spawn(async move {
         let mut previous_dropped = 0_usize;
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
@@ -431,7 +431,7 @@ pub fn export_diagnostic_bundle<T: Serialize>(
     let manifest = json!({
         "schemaVersion": LOG_SCHEMA_VERSION,
         "generatedAtMs": unix_ms(),
-        "appVersion": env!("CARGO_PKG_VERSION"),
+        "appVersion": crate::host::VERSION,
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "runId": state.run_id,
@@ -566,7 +566,7 @@ impl RotatingJsonLineWriter {
         if let Value::Object(map) = &mut enriched {
             map.insert("schema_version".into(), Value::from(LOG_SCHEMA_VERSION));
             map.insert("run_id".into(), Value::from(self.run_id.clone()));
-            map.insert("app_version".into(), Value::from(env!("CARGO_PKG_VERSION")));
+            map.insert("app_version".into(), Value::from(crate::host::VERSION));
             map.insert("process".into(), Value::from("desktop"));
             map.insert("pid".into(), Value::from(std::process::id()));
             map.insert(

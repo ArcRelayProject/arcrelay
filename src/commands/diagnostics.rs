@@ -2,8 +2,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
+use crate::host::State;
 use serde::Deserialize;
-use tauri::State;
 
 use crate::arc_input::ArcInputRuntime;
 use crate::observability::{self, DiagnosticBundleInfo, LogStatus};
@@ -44,7 +44,7 @@ pub async fn export_diagnostic_bundle(
     runtime: State<'_, Arc<ArcInputRuntime>>,
 ) -> Result<DiagnosticBundleInfo, String> {
     let snapshot = runtime.snapshot();
-    let bundle = tauri::async_runtime::spawn_blocking(move || {
+    let bundle = crate::application_runtime::spawn_blocking(move || {
         observability::export_diagnostic_bundle(&snapshot)
     })
     .await

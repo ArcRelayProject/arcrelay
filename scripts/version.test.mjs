@@ -15,7 +15,7 @@ test("release versions round-trip without a production frontend fallback", (t) =
     "Cargo.lock",
     "package.json",
     "package-lock.json",
-    "tauri.conf.json",
+    "desktop.json",
     "gen/apple-macos/project.yml",
     "gen/apple-macos/ArcRelay.xcodeproj/project.pbxproj",
     "frontend/src/bridge.mock.ts",

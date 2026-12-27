@@ -10,14 +10,14 @@ thread_local! {
     static CLIPBOARD_INVOKING_APP: std::cell::RefCell<ClipboardPasteRecipient> = const { std::cell::RefCell::new(None) };
 }
 
-pub fn destroy_clipboard_window(app: &AppHandle) -> tauri::Result<()> {
+pub fn destroy_clipboard_window(app: &DesktopHost) -> crate::host::Result<()> {
     crate::clipboard_drag::invalidate(app);
     CLIPBOARD_WINDOW_PINNED.store(false, Ordering::SeqCst);
     set_clipboard_context_menu_open(false);
     hide_clipboard_window(app)
 }
 
-pub fn sync_clipboard_window(app: &AppHandle, enabled: bool) -> tauri::Result<()> {
+pub fn sync_clipboard_window(app: &DesktopHost, enabled: bool) -> crate::host::Result<()> {
     if enabled {
         Ok(())
     } else {
@@ -25,7 +25,7 @@ pub fn sync_clipboard_window(app: &AppHandle, enabled: bool) -> tauri::Result<()
     }
 }
 
-pub fn show_clipboard_window(app: &AppHandle) -> tauri::Result<()> {
+pub fn show_clipboard_window(app: &DesktopHost) -> crate::host::Result<()> {
     #[cfg(target_os = "macos")]
     return dispatch_appkit(app, "show clipboard", |app| {
         show_clipboard_window_on_main(&app)
@@ -34,7 +34,7 @@ pub fn show_clipboard_window(app: &AppHandle) -> tauri::Result<()> {
     show_clipboard_window_on_main(app)
 }
 
-fn show_clipboard_window_on_main(app: &AppHandle) -> tauri::Result<()> {
+fn show_clipboard_window_on_main(app: &DesktopHost) -> crate::host::Result<()> {
     let state = app.state::<DesktopState>();
     if !state.settings.snapshot().clipboard_enabled
         || crate::presence_access::clipboard_locked(&state)
@@ -61,7 +61,7 @@ fn show_clipboard_window_on_main(app: &AppHandle) -> tauri::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn clipboard_frame(_: &AppHandle, size: &ClipboardWindowSize) -> Option<[f64; 4]> {
+fn clipboard_frame(_: &DesktopHost, size: &ClipboardWindowSize) -> Option<[f64; 4]> {
     use objc2_app_kit::{NSEvent, NSScreen};
 
     // Stay in AppKit points across displays with different backing scales.
@@ -105,7 +105,7 @@ fn mac_cursor_frame(
 }
 
 #[cfg(not(target_os = "macos"))]
-fn clipboard_frame(app: &AppHandle, size: &ClipboardWindowSize) -> Option<[f64; 4]> {
+fn clipboard_frame(app: &DesktopHost, size: &ClipboardWindowSize) -> Option<[f64; 4]> {
     let point = app.cursor_position().ok()?;
     let monitor = app.monitor_from_point(point.x, point.y).ok()??;
     let scale = monitor.scale_factor();
@@ -137,7 +137,7 @@ fn near_cursor([x, y]: [f64; 2], [sx, sy, w, h]: [f64; 4], size: &ClipboardWindo
     ]
 }
 
-pub fn hide_clipboard_window(app: &AppHandle) -> tauri::Result<()> {
+pub fn hide_clipboard_window(app: &DesktopHost) -> crate::host::Result<()> {
     let state = app.state::<DesktopState>();
     if crate::clipboard_drag::is_dragging()
         && state.settings.snapshot().clipboard_enabled
@@ -152,7 +152,7 @@ pub fn hide_clipboard_window(app: &AppHandle) -> tauri::Result<()> {
     crate::native_ui::hide(app, CLIPBOARD_WINDOW_LABEL)
 }
 
-pub fn toggle_clipboard_window(app: &AppHandle) -> tauri::Result<()> {
+pub fn toggle_clipboard_window(app: &DesktopHost) -> crate::host::Result<()> {
     if crate::native_ui::visible(app, CLIPBOARD_WINDOW_LABEL) {
         hide_clipboard_window(app)
     } else {
@@ -164,7 +164,7 @@ pub fn clipboard_window_pinned() -> bool {
     CLIPBOARD_WINDOW_PINNED.load(Ordering::SeqCst)
 }
 
-pub fn prepare_clipboard_window_for_paste(app: &AppHandle) -> tauri::Result<bool> {
+pub fn prepare_clipboard_window_for_paste(app: &DesktopHost) -> crate::host::Result<bool> {
     let pinned =
         clipboard_window_pinned() && crate::native_ui::visible(app, CLIPBOARD_WINDOW_LABEL);
     if pinned {
@@ -177,7 +177,10 @@ pub fn prepare_clipboard_window_for_paste(app: &AppHandle) -> tauri::Result<bool
     Ok(pinned)
 }
 
-pub fn restore_clipboard_window_after_paste(app: &AppHandle, restore: bool) -> tauri::Result<()> {
+pub fn restore_clipboard_window_after_paste(
+    app: &DesktopHost,
+    restore: bool,
+) -> crate::host::Result<()> {
     if restore
         && clipboard_window_pinned()
         && crate::native_ui::visible(app, CLIPBOARD_WINDOW_LABEL)
@@ -197,7 +200,7 @@ pub fn set_clipboard_context_menu_open(open: bool) {
     CLIPBOARD_CONTEXT_MENU_OPEN.store(open, Ordering::SeqCst);
 }
 
-pub fn set_clipboard_window_pinned(app: &AppHandle, pinned: bool) -> tauri::Result<()> {
+pub fn set_clipboard_window_pinned(app: &DesktopHost, pinned: bool) -> crate::host::Result<()> {
     CLIPBOARD_WINDOW_PINNED.store(pinned, Ordering::SeqCst);
     if let Some(w) = crate::native_ui::window(app, CLIPBOARD_WINDOW_LABEL) {
         w.emit("clipboard-window-pin-changed", pinned)?;
@@ -205,7 +208,7 @@ pub fn set_clipboard_window_pinned(app: &AppHandle, pinned: bool) -> tauri::Resu
     Ok(())
 }
 
-pub fn start_clipboard_window_drag(app: &AppHandle) -> tauri::Result<()> {
+pub fn start_clipboard_window_drag(app: &DesktopHost) -> crate::host::Result<()> {
     if let Some(w) = crate::native_ui::window(app, CLIPBOARD_WINDOW_LABEL) {
         w.emit("native-drag-window", ())?;
     }
@@ -278,7 +281,7 @@ fn external_frontmost_application() -> ClipboardPasteRecipient {
 }
 
 #[cfg(target_os = "macos")]
-fn remember_clipboard_invoking_application(app: &AppHandle) {
+fn remember_clipboard_invoking_application(app: &DesktopHost) {
     debug_assert!(objc2::MainThreadMarker::new().is_some());
     let frontmost = external_frontmost_application();
     let visible = crate::native_ui::visible(app, CLIPBOARD_WINDOW_LABEL);
@@ -290,7 +293,9 @@ fn remember_clipboard_invoking_application(app: &AppHandle) {
 }
 
 #[cfg(target_os = "macos")]
-pub fn clipboard_paste_recipient(app: &AppHandle) -> tauri::Result<ClipboardPasteRecipient> {
+pub fn clipboard_paste_recipient(
+    app: &DesktopHost,
+) -> crate::host::Result<ClipboardPasteRecipient> {
     dispatch_appkit(app, "capture clipboard paste recipient", |app| {
         let frontmost = external_frontmost_application();
         let panel_visible = crate::native_ui::visible(&app, CLIPBOARD_WINDOW_LABEL);
@@ -304,21 +309,21 @@ pub fn clipboard_paste_recipient(app: &AppHandle) -> tauri::Result<ClipboardPast
 
 #[cfg(target_os = "macos")]
 pub fn prepare_clipboard_paste_target(
-    app: &AppHandle,
+    app: &DesktopHost,
     original: ClipboardPasteRecipient,
-) -> tauri::Result<ClipboardPasteTarget> {
+) -> crate::host::Result<ClipboardPasteTarget> {
     dispatch_appkit(app, "prepare clipboard paste target", move |app| {
         let frontmost = external_frontmost_application();
         if let (Some(original), Some(current)) = (original.as_ref(), frontmost.as_ref()) {
             if original.processIdentifier() != current.processIdentifier() {
-                return Err(tauri::Error::Io(std::io::Error::other(
+                return Err(crate::host::Error::Io(std::io::Error::other(
                     "paste target changed during clipboard preparation; paste cancelled",
                 )));
             }
         }
         let recipient = original.or(frontmost);
         if recipient.as_ref().is_some_and(|app| app.isTerminated()) {
-            return Err(tauri::Error::Io(std::io::Error::other(
+            return Err(crate::host::Error::Io(std::io::Error::other(
                 "paste target has quit; content remains on clipboard",
             )));
         }
@@ -332,7 +337,7 @@ pub fn prepare_clipboard_paste_target(
             match external_frontmost_application() {
                 Some(current) if current.processIdentifier() != recipient.processIdentifier() => {
                     restore_after_error();
-                    return Err(tauri::Error::Io(std::io::Error::other(
+                    return Err(crate::host::Error::Io(std::io::Error::other(
                         "paste target changed; paste cancelled",
                     )));
                 }
@@ -350,7 +355,7 @@ pub fn prepare_clipboard_paste_target(
                         .activateWithOptions(objc2_app_kit::NSApplicationActivationOptions::empty())
                     {
                         restore_after_error();
-                        return Err(tauri::Error::Io(std::io::Error::other(
+                        return Err(crate::host::Error::Io(std::io::Error::other(
                             "could not restore paste target; content remains on clipboard",
                         )));
                     }
@@ -375,10 +380,10 @@ pub fn prepare_clipboard_paste_target(
 
 #[cfg(target_os = "macos")]
 pub fn clipboard_paste_target_ready(
-    app: &AppHandle,
+    app: &DesktopHost,
     target: &mut ClipboardPasteTarget,
     elapsed: std::time::Duration,
-) -> tauri::Result<bool> {
+) -> crate::host::Result<bool> {
     let (pid, focused) = dispatch_appkit(app, "check clipboard paste target", |app| {
         let pid = external_frontmost_application().map(|app| app.processIdentifier());
         let focused = crate::native_ui::window(&app, CLIPBOARD_WINDOW_LABEL)
@@ -387,7 +392,7 @@ pub fn clipboard_paste_target_ready(
     })?;
     target
         .observe(pid, focused, elapsed)
-        .map_err(|error| tauri::Error::Io(std::io::Error::other(error)))
+        .map_err(|error| crate::host::Error::Io(std::io::Error::other(error)))
 }
 
 /// Stable device-local identity for application-specific clipboard pins.
@@ -399,8 +404,8 @@ pub struct ClipboardTargetApplication {
 }
 
 pub fn clipboard_target_application(
-    _app: &AppHandle,
-) -> tauri::Result<Option<ClipboardTargetApplication>> {
+    _app: &DesktopHost,
+) -> crate::host::Result<Option<ClipboardTargetApplication>> {
     #[cfg(target_os = "macos")]
     return dispatch_appkit(_app, "capture clipboard target application", |app| {
         // Remember external app changes while the panel is kept open, but never

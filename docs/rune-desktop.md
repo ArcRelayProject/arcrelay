@@ -2,7 +2,7 @@
 
 The desktop host starts the same executable with `--arcrelay-rune-ui` before normal CLI and service initialization in the child. This gives Rune its own process main thread for native events. One resident UI process handles the main window, clipboard picker, text and image editors, transfer popover, permission guide, continuous paste HUD and gaze calibration windows. Privacy masks use Rune-drawn content on native overlay surfaces to preserve the platform window level and input behavior.
 
-The host keeps Tauri for single-instance handling, system integrations, notifications, shortcuts, the tray and updates. The desktop configuration creates no WebView. The host still links Tauri's runtime dependencies, so the platform build prerequisites still apply. Web Files is a separate browser client. The Svelte desktop views remain available for comparison with the native UI.
+The Rust host runs a windowless tao event loop. It dispatches native commands, owns the Tokio runtime and routes events to the Rune child. The Svelte desktop views use browser fixtures for visual comparisons. Web Files remains a separate browser client.
 
 ## Code map
 
@@ -12,6 +12,10 @@ The host keeps Tauri for single-instance handling, system integrations, notifica
 - `rune-ui/src/runtime.rs` owns window creation, focus, event delivery and redraws. The `clipboard`, `main_window` and `auxiliary` modules own view state.
 - `rune-ui/src/preview.rs` lays out sanitized clipboard HTML with Blitz and paints it to a bounded CPU pixel buffer. Selection uses the document layout. Previews have no JavaScript runtime or network provider. External resources and browser-specific styling may look different from their source.
 - `rune-ui/src/promises.rs` requests remote files on drop and delivers them from local staging. The UI protocol carries paths, not file contents.
+
+## Packaging
+
+The native release entry point is `scripts/package-desktop.mjs`. It reads `desktop.json`, prepares Web Files, system sharing and Sniptra, and calls Cargo. The Windows jobs require NSIS 3 and the Windows SDK. The macOS jobs require Xcode and Python 3.10+ with the pinned DMG tools. Official packages require the existing Minisign private key through `ARCRELAY_SIGNING_PRIVATE_KEY` or `ARCRELAY_UPDATER_PRIVATE_KEY_FILE`. The release signer checks the result against `src/app_update/public.key`. Keep that public key and the existing manifest platform names stable across upgrades.
 
 ## Checks
 
@@ -23,6 +27,8 @@ cargo check --workspace --all-targets --locked
 cargo test --locked -p arcrelay-desktop --bin arcrelay-desktop
 cargo test --locked -p arcrelay-rune-ui --lib --features headless
 ```
+
+On a graphical runner, `cargo run --locked -p arcrelay-desktop -- --arcrelay-host-smoke` checks native dispatch, monitor enumeration and shutdown without opening the user profile. This argument is only available in debug builds.
 
 The regular tests use synthetic data. To capture PNGs and view trees, set the output directory explicitly.
 

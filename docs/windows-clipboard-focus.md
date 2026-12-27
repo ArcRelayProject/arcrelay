@@ -19,7 +19,7 @@ window does not reconstruct a destroyed rename edit control.
   Changing Tao flags can call an activating `ShowWindow` as a side effect. The
   builder starts nonfocusable; editing toggles the native `WS_EX_NOACTIVATE`
   style and explicitly focuses the WebView. Do not replace these operations with
-  unconditional Tauri `show`, `set_focusable` or `set_focus` calls.
+  unconditional native `show`, `set_focusable` or `set_focus` calls.
 - One lazily installed hook/message thread survives hidden and destroyed
   WebViews until application exit. Hidden, unready, editing and pinned-idle
   sessions pass input through. Already consumed key releases are drained even
@@ -51,7 +51,7 @@ cargo test -p arcrelay-desktop --bin arcrelay-desktop windowing::clipboard
 The Windows CI job compiles the actual desktop target and runs native show,
 reopen and noactivate-style tests without an async runtime. Browser preview tests
 use `?preview-platform=windows` in development only; they test event routing,
-focus-mode intent and menus, not Windows/WebView2 system focus or IME behavior.
+focus-mode intent and menus, not Windows system focus or IME behavior.
 
 ## Interactive Windows acceptance (not replaced by browser/native-unit tests)
 

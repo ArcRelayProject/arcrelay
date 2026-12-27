@@ -27,7 +27,7 @@ pub(super) type PasteTarget = crate::windowing::clipboard_windows_policy::Foregr
 #[derive(Clone, Copy)]
 pub(super) struct PasteTarget;
 
-pub(super) fn capture_paste_target(_app: &AppHandle) -> Result<PasteTarget, String> {
+pub(super) fn capture_paste_target(_app: &DesktopHost) -> Result<PasteTarget, String> {
     #[cfg(target_os = "macos")]
     return crate::windowing::clipboard_paste_recipient(_app).map_err(|error| error.to_string());
     #[cfg(target_os = "windows")]
@@ -199,14 +199,13 @@ fn remove_cached_clipboard_image(value: &CachedClipboardImage) {
     }
 }
 
-fn clipboard_preview_directory(app: &AppHandle) -> Result<PathBuf, String> {
-    app.path()
-        .app_cache_dir()
+fn clipboard_preview_directory(_app: &DesktopHost) -> Result<PathBuf, String> {
+    crate::host::cache_dir()
         .map(|directory| directory.join("clipboard-previews"))
         .map_err(|error| error.to_string())
 }
 
-pub fn prepare_clipboard_preview_cache(app: &AppHandle) -> Result<(), String> {
+pub fn prepare_clipboard_preview_cache(app: &DesktopHost) -> Result<(), String> {
     let directory = clipboard_preview_directory(app)?;
     if directory.exists() {
         if let Err(error) = std::fs::remove_dir_all(&directory) {
@@ -460,7 +459,7 @@ pub async fn clipboard_history(
 
 #[arcrelay_desktop_ipc::command]
 pub fn clipboard_target_application(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, DesktopState>,
 ) -> Result<Option<crate::windowing::ClipboardTargetApplication>, String> {
     crate::presence_access::require_clipboard_access(&state)?;
@@ -491,7 +490,7 @@ pub async fn clipboard_app_pins(
 
 #[arcrelay_desktop_ipc::command]
 pub async fn clipboard_set_app_pin(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, DesktopState>,
     id: u64,
     app_id: String,
@@ -512,7 +511,7 @@ pub async fn clipboard_set_app_pin(
 
 #[arcrelay_desktop_ipc::command]
 pub async fn clipboard_thumbnail(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, DesktopState>,
     id: u64,
 ) -> Result<Option<String>, String> {
@@ -546,7 +545,7 @@ pub async fn clipboard_thumbnail(
         .work(clipboard_image_work_bytes(&png)?)
         .await
         .map_err(|error| error.to_string())?;
-    let cached = tauri::async_runtime::spawn_blocking(move || {
+    let cached = crate::application_runtime::spawn_blocking(move || {
         let _slot = _slot;
         let _work = work;
         let encoded = build_clipboard_thumbnail(&png)?;
@@ -566,7 +565,7 @@ pub async fn clipboard_thumbnail(
 
 #[arcrelay_desktop_ipc::command]
 pub async fn clipboard_image_preview(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, DesktopState>,
     id: u64,
 ) -> Result<Option<String>, String> {
@@ -600,7 +599,7 @@ pub async fn clipboard_image_preview(
         .work(clipboard_image_work_bytes(&png)?)
         .await
         .map_err(|error| error.to_string())?;
-    let cached = tauri::async_runtime::spawn_blocking(move || {
+    let cached = crate::application_runtime::spawn_blocking(move || {
         let _slot = _slot;
         let _work = work;
         let encoded = build_clipboard_image_preview(&png)?;
@@ -875,7 +874,7 @@ pub async fn clipboard_copy_text(
 #[arcrelay_desktop_ipc::command]
 pub async fn clipboard_paste_text(
     state: State<'_, DesktopState>,
-    app: AppHandle,
+    app: DesktopHost,
     content: String,
 ) -> Result<(), String> {
     crate::presence_access::require_clipboard_access(&state)?;
@@ -913,7 +912,7 @@ pub async fn clipboard_paste_text(
 #[arcrelay_desktop_ipc::command]
 pub async fn clipboard_paste_record(
     state: State<'_, DesktopState>,
-    app: AppHandle,
+    app: DesktopHost,
     id: u64,
 ) -> Result<(), String> {
     paste_clipboard_record(
@@ -928,7 +927,7 @@ pub async fn clipboard_paste_record(
 #[arcrelay_desktop_ipc::command]
 pub async fn clipboard_paste_record_as(
     state: State<'_, DesktopState>,
-    app: AppHandle,
+    app: DesktopHost,
     id: u64,
     mode: arcrelay_core::domain::clipboard::ClipboardPasteMode,
 ) -> Result<(), String> {
@@ -938,7 +937,7 @@ pub async fn clipboard_paste_record_as(
 #[arcrelay_desktop_ipc::command]
 pub async fn clipboard_type_record_as_keys(
     state: State<'_, DesktopState>,
-    app: AppHandle,
+    app: DesktopHost,
     id: u64,
 ) -> Result<(), String> {
     crate::presence_access::require_clipboard_access(&state)?;
@@ -983,7 +982,7 @@ pub async fn clipboard_type_record_as_keys(
 
 async fn paste_clipboard_record(
     state: &DesktopState,
-    app: &AppHandle,
+    app: &DesktopHost,
     id: u64,
     mode: arcrelay_core::domain::clipboard::ClipboardPasteMode,
 ) -> Result<(), String> {
@@ -1029,7 +1028,7 @@ async fn paste_clipboard_record(
 }
 
 pub(super) async fn prepare_window_and_wait_for_paste(
-    app: &AppHandle,
+    app: &DesktopHost,
     _original: PasteTarget,
 ) -> Result<bool, String> {
     #[cfg(target_os = "windows")]
@@ -1116,7 +1115,7 @@ pub(super) async fn prepare_window_and_wait_for_paste(
 #[arcrelay_desktop_ipc::command]
 pub async fn clipboard_paste_records(
     state: State<'_, DesktopState>,
-    app: AppHandle,
+    app: DesktopHost,
     ids: Vec<u64>,
     sequential: bool,
 ) -> Result<usize, String> {
@@ -1212,7 +1211,7 @@ pub async fn clipboard_paste_records(
 }
 
 pub(super) fn ensure_paste_target_unchanged(
-    _app: &AppHandle,
+    _app: &DesktopHost,
     _target: &PasteTarget,
 ) -> Result<(), String> {
     #[cfg(target_os = "macos")]
@@ -1241,7 +1240,7 @@ fn join_clipboard_text(parts: Vec<String>) -> String {
 #[arcrelay_desktop_ipc::command]
 pub async fn clipboard_start_continuous_paste(
     state: State<'_, DesktopState>,
-    app: AppHandle,
+    app: DesktopHost,
     items: Vec<ContinuousPasteItemInput>,
 ) -> Result<ContinuousPasteProgress, String> {
     crate::presence_access::require_clipboard_access(&state)?;
@@ -1272,7 +1271,7 @@ pub async fn clipboard_start_continuous_paste(
     Ok(progress)
 }
 
-pub async fn clipboard_stop_continuous_paste(app: AppHandle) -> ContinuousPasteProgress {
+pub async fn clipboard_stop_continuous_paste(app: DesktopHost) -> ContinuousPasteProgress {
     crate::continuous_paste_trigger::stop();
     let mut queue = continuous_paste_queue()
         .lock()
@@ -1319,7 +1318,7 @@ fn continuous_paste_progress() -> ContinuousPasteProgress {
 }
 
 pub async fn paste_next_continuous_record(
-    app: AppHandle,
+    app: DesktopHost,
 ) -> Result<Option<ContinuousPasteProgress>, String> {
     let id = {
         let mut queue = continuous_paste_queue()
@@ -1387,7 +1386,7 @@ pub async fn paste_next_continuous_record(
 
 pub(super) async fn require_input_permission(
     state: &DesktopState,
-    app: &AppHandle,
+    app: &DesktopHost,
 ) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
@@ -1542,7 +1541,7 @@ pub fn set_clipboard_context_menu_open(open: bool) {
 
 #[arcrelay_desktop_ipc::command]
 pub async fn set_clipboard_window_editing(
-    app: AppHandle,
+    app: DesktopHost,
     window: crate::native_ui::NativeWindow,
     state: State<'_, DesktopState>,
     editing: bool,
@@ -1668,7 +1667,7 @@ pub async fn clipboard_clear_history(state: State<'_, DesktopState>) -> Result<(
 }
 
 #[arcrelay_desktop_ipc::command]
-pub async fn hide_clipboard_window(app: AppHandle) -> Result<(), String> {
+pub async fn hide_clipboard_window(app: DesktopHost) -> Result<(), String> {
     crate::windowing::hide_clipboard_window(&app).map_err(|error| error.to_string())
 }
 
@@ -1678,12 +1677,12 @@ pub async fn get_clipboard_window_pinned() -> bool {
 }
 
 #[arcrelay_desktop_ipc::command]
-pub async fn set_clipboard_window_pinned(app: AppHandle, pinned: bool) -> Result<(), String> {
+pub async fn set_clipboard_window_pinned(app: DesktopHost, pinned: bool) -> Result<(), String> {
     crate::windowing::set_clipboard_window_pinned(&app, pinned).map_err(|error| error.to_string())
 }
 
 #[arcrelay_desktop_ipc::command]
-pub async fn start_clipboard_window_drag(app: AppHandle) -> Result<(), String> {
+pub async fn start_clipboard_window_drag(app: DesktopHost) -> Result<(), String> {
     crate::windowing::start_clipboard_window_drag(&app).map_err(|error| error.to_string())
 }
 
@@ -1700,7 +1699,7 @@ pub async fn clipboard_text_segments(
         .await
         .map_err(|error| error.to_string())?;
     let service = state.text_selection.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::application_runtime::spawn_blocking(move || {
         service.model(id, &text, generation).as_ref().clone()
     })
     .await

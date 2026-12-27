@@ -20,7 +20,7 @@
 
   export let inputSharingEnabled = false;
 
-  const native = bridge.isTauri();
+  const native = bridge.isDesktop();
   let snapshot: GestureDebugSnapshot | null = null;
   let error = "";
   let busy = false;

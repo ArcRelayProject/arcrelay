@@ -1,4 +1,5 @@
 use super::action_service::{execute_automation_snapshot, ActionService};
+use crate::host::DesktopHost;
 use crate::{
     domain::quick_action::{ActionType, QuickAction, SystemOperation},
     notification::{NewNotification, NotificationKind, NotificationStore},
@@ -10,7 +11,6 @@ use std::{
     sync::{Arc, Mutex, OnceLock, RwLock},
     time::Duration,
 };
-use tauri::{AppHandle, Emitter, Manager};
 use tokio_util::sync::CancellationToken;
 pub mod bluetooth;
 pub mod hotkeys;
@@ -27,7 +27,7 @@ struct DesktopRunner {
     bluetooth: bluetooth::BluetoothService,
     actions: Arc<Mutex<ActionService>>,
     notifications: NotificationStore,
-    app: OnceLock<AppHandle>,
+    app: OnceLock<DesktopHost>,
     state: RwLock<EnvironmentState>,
     origin: Mutex<Option<(String, std::time::Instant)>>,
 }
@@ -76,7 +76,7 @@ impl DesktopAutomations {
             runner,
         })
     }
-    pub async fn start(&self, app: AppHandle) {
+    pub async fn start(&self, app: DesktopHost) {
         let _ = self.runner.app.set(app.clone());
         let mut events = self.engine.subscribe();
         let mut sound_tracker = crate::sound::AutomationSoundTracker::default();
