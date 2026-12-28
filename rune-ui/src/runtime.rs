@@ -199,10 +199,12 @@ fn auxiliary_window(label: &str) -> (App<auxiliary::State>, WindowOptions) {
                 .visible(true)
                 .always_on_top(true),
         ),
-        _ if label.starts_with("clipboard-editor-") => (
-            app("ArcRelay · Clipboard editor", (1100., 760.)),
-            simple.min_size((720., 560.)),
-        ),
+        _ if label.starts_with("clipboard-editor-") => {
+            let editor = app("ArcRelay · Clipboard editor", (1100., 760.));
+            #[cfg(target_os = "macos")]
+            let editor = editor.titlebar(rune::Titlebar::new(auxiliary::EDITOR_BAR_HEIGHT));
+            (editor, simple.min_size((720., 560.)))
+        }
         _ => (
             app("ArcRelay 眼动标定", (800., 600.)),
             simple.always_on_top(true).borderless(true).resizable(false),

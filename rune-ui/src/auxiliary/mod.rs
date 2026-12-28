@@ -17,6 +17,8 @@ use crate::Host;
 use crate::motion::MotionExt;
 use icons::icon;
 
+pub(crate) const EDITOR_BAR_HEIGHT: f32 = 52.0;
+
 #[derive(Default)]
 pub struct State {
     pub label: String,
