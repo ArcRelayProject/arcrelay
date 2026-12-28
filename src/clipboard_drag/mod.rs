@@ -143,6 +143,26 @@ pub fn is_dragging() -> bool {
     ACTIVE.load(Ordering::Acquire)
 }
 
+// AppKit may never end a drag started as the mouse was released. Give normal
+// drop callbacks time to arrive, without imposing a timeout on a held drag.
+#[cfg(any(target_os = "macos", test))]
+async fn missing_drag_completion(mut button_down: impl FnMut() -> Option<bool>) -> bool {
+    let mut released = None;
+    loop {
+        match button_down() {
+            None => return false, // Completed or superseded.
+            Some(true) => released = None,
+            Some(false) => {
+                let since = released.get_or_insert_with(tokio::time::Instant::now);
+                if since.elapsed() >= Duration::from_secs(1) {
+                    return true;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 fn require_access(state: &DesktopState) -> Result<(), String> {
     crate::presence_access::require_clipboard_access(state)?;
     if !state.settings.snapshot().clipboard_enabled {
@@ -405,15 +425,22 @@ impl ClipboardDragService {
             prepared.payload
         };
         let app = window.app_handle();
-        if prepared.cancelled.load(Ordering::Acquire) || require_access(state).is_err() {
-            self.finish(app, &token, ClipboardDragOutcome::Cancelled, None);
-            return Err("clipboard drag was cancelled".into());
-        }
         let event = serde_json::json!({
             "token":token, "files":prepared.files, "text":prepared.text, "html":prepared.html,
             "preview":base64::engine::general_purpose::STANDARD.encode(prepared.preview_png),
         });
-        if let Err(e) = window.emit("native-drag", event) {
+        // A release can race the outgoing event. Publish the lease flag before
+        // cancellation or a fast native callback can take the active lease.
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if prepared.cancelled.load(Ordering::Acquire) || require_access(state).is_err() {
+            drop(sessions);
+            self.finish(app, &token, ClipboardDragOutcome::Cancelled, None);
+            return Err("clipboard drag was cancelled".into());
+        }
+        let result = window.emit("native-drag", event);
+        prepared.offered.store(result.is_ok(), Ordering::Release);
+        drop(sessions);
+        if let Err(e) = result {
             self.finish(
                 app,
                 &token,
@@ -422,8 +449,31 @@ impl ClipboardDragService {
             );
             return Err(e.to_string());
         }
-        prepared.offered.store(true, Ordering::Release);
+        #[cfg(target_os = "macos")]
+        self.watch_release(app, token);
         Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn watch_release(self: &Arc<Self>, app: &DesktopHost, token: String) {
+        let service = self.clone();
+        let app = app.clone();
+        crate::application_runtime::spawn(async move {
+            let missing = missing_drag_completion(|| {
+                let sessions = service.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                let drag = sessions.active.as_ref()?;
+                (drag.token == token && !drag.finishing && !service.stop.is_cancelled())
+                    .then(|| objc2_app_kit::NSEvent::pressedMouseButtons() & 1 != 0)
+            })
+            .await;
+            if missing {
+                tracing::warn!(
+                    event = "clipboard.drag.missing_completion",
+                    "ending clipboard drag after mouse release without a native callback"
+                );
+                service.finish(&app, &token, ClipboardDragOutcome::Cancelled, None);
+            }
+        });
     }
 
     pub fn native_complete(self: &Arc<Self>, app: &DesktopHost, token: &str, dropped: bool) {
@@ -435,7 +485,7 @@ impl ClipboardDragService {
         self.finish(app, token, outcome, None);
     }
 
-    pub fn cancel(&self, window: &NativeWindow, token: &str) -> Result<(), String> {
+    pub fn cancel(self: &Arc<Self>, window: &NativeWindow, token: &str) -> Result<(), String> {
         require_owner(window)?;
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let prepared = if sessions
@@ -447,15 +497,25 @@ impl ClipboardDragService {
         } else {
             None
         };
-        if let Some(active) = sessions
+        let active = sessions
             .active
             .as_ref()
-            .filter(|p| p.token == token && p.owner == window.label())
-        {
-            active.cancelled.store(true, Ordering::Release);
+            .filter(|p| p.token == token && p.owner == window.label());
+        let cancel_active = active.is_some();
+        if let Some(drag) = active {
+            drag.cancelled.store(true, Ordering::Release);
         }
         drop(sessions);
         drop(prepared);
+        if cancel_active {
+            // Rune does not send an OS completion for an aborted handoff.
+            self.finish(
+                window.app_handle(),
+                token,
+                ClipboardDragOutcome::Cancelled,
+                None,
+            );
+        }
         Ok(())
     }
 
@@ -835,6 +895,26 @@ fn image_preview(png: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn drag_recovery_requires_sustained_release_of_the_same_session() {
+        let start = tokio::time::Instant::now();
+        assert!(
+            missing_drag_completion(|| {
+                let ms = start.elapsed().as_millis();
+                Some(ms < 2000 || (2600..3200).contains(&ms))
+            })
+            .await
+        );
+        assert!(start.elapsed() >= Duration::from_millis(4200));
+        let start = tokio::time::Instant::now();
+        assert!(
+            !missing_drag_completion(|| {
+                (start.elapsed() < Duration::from_millis(600)).then_some(false)
+            })
+            .await
+        );
+    }
 
     #[test]
     fn completed_drag_keeps_an_available_unlocked_clipboard_window_visible() {

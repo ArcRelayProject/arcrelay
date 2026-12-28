@@ -416,9 +416,12 @@ impl MenuEntry {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Drag {
     pub serial: u64,
-    pub pending: bool,
+    pub source_window: Option<String>,
+    pub gesture: rune::AppDragId,
     pub token: Option<String>,
+    pub item: Option<rune::DragItem>,
+    pub started: bool,
 }

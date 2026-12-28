@@ -202,8 +202,6 @@ pub struct State {
     navigation_generation: u64,
     collection: collections::State,
     inputs: HashMap<String, rune::TextEdit>,
-    native_drag: Option<rune::DragItem>,
-    native_drag_active: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2490,10 +2488,13 @@ impl State {
         }
     }
 
-    fn begin_drag(&mut self, id: u64, mode: &'static str, text: Option<String>) {
+    fn begin_drag(&mut self, id: u64, mode: &'static str, text: Option<String>, tx: &Tx) {
         if self.pasting || self.drag_busy() || !self.record(id).is_some_and(|item| item.available) {
             return;
         }
+        let Some(gesture) = tx.active_app_drag() else {
+            return;
+        };
         self.serial = self.serial.wrapping_add(1);
         let serial = self.serial;
         let ids = if text.is_none() && self.preview.is_none() && self.multi.contains(&id) {
@@ -2503,10 +2504,14 @@ impl State {
         };
         let selection = text.map(|text| json!({ "id": id, "text": text }));
         let args = json!({"ids": ids, "mode": mode, "selection": selection});
+        self.drag_error.clear();
         self.drag = Some(Drag {
             serial,
-            pending: true,
-            ..Drag::default()
+            source_window: tx.window_key().map(str::to_owned),
+            gesture: gesture.id(),
+            token: None,
+            item: None,
+            started: false,
         });
         self.defer_refresh();
         self.suppress_click();
@@ -2524,23 +2529,49 @@ impl State {
             tx.blur();
         } else if name == "native-drag" {
             self.native_drag_ready(payload);
-            if let Some(item) = self.native_drag.take() {
-                self.native_drag_active = true;
-                tx.handoff_drag_out(item);
-            }
+            self.handoff_native_drag(tx);
         } else {
             return self.event(name, payload);
         }
         true
     }
 
+    // The picker receives IPC for both windows. Only the window that started
+    // this exact gesture can ask Rune to hand it off to the OS.
+    fn handoff_native_drag(&mut self, tx: &mut Tx) -> bool {
+        let Some(drag) = self
+            .drag
+            .as_mut()
+            .filter(|d| d.source_window.as_deref() == tx.window_key())
+        else {
+            return false;
+        };
+        let Some(item) = drag.item.take() else {
+            return false;
+        };
+        if tx
+            .active_app_drag()
+            .is_none_or(|current| current.id() != drag.gesture)
+        {
+            self.cancel_drag();
+            return true;
+        }
+        // AppKit can still report a cached mouse-dragged event after release.
+        #[cfg(target_os = "macos")]
+        if self.host.native.borrow().is_some()
+            && objc2_app_kit::NSEvent::pressedMouseButtons() & 1 == 0
+        {
+            tx.cancel_pointer();
+            self.cancel_drag();
+            return true;
+        }
+        tx.handoff_drag_out(item);
+        true
+    }
+
     fn cancel_drag(&mut self) {
-        self.native_drag = None;
-        self.native_drag_active = false;
         if let Some(drag) = self.drag.take() {
-            if drag.pending || drag.token.is_some() {
-                self.suppress_click();
-            }
+            self.suppress_click();
             if let Some(token) = drag.token {
                 self.request(
                     Request::Ignore,
@@ -2591,14 +2622,20 @@ impl State {
                 "native_drag_completed",
                 json!({"token": token, "dropped": false}),
             );
-        } else {
-            self.native_drag = Some(item);
+        } else if let Some(drag) = &mut self.drag {
+            drag.item = Some(item);
         }
     }
 
-    fn native_drag_finished(&mut self, outcome: rune::DragOutcome) {
-        self.native_drag_active = false;
-        self.native_drag = None;
+    fn native_drag_finished(&mut self, outcome: rune::DragOutcome, tx: &Tx) {
+        // Rune can deliver a stale end just before the next native start.
+        if !self
+            .drag
+            .as_ref()
+            .is_some_and(|drag| drag.started && drag.source_window.as_deref() == tx.window_key())
+        {
+            return;
+        }
         if let Some(token) = self.drag.take().and_then(|drag| drag.token) {
             let dropped = matches!(
                 outcome,
@@ -2614,9 +2651,7 @@ impl State {
     }
 
     fn drag_busy(&self) -> bool {
-        self.drag
-            .as_ref()
-            .is_some_and(|drag| drag.pending || drag.token.is_some())
+        self.drag.is_some()
     }
 
     fn suppress_click(&mut self) {
@@ -3874,8 +3909,7 @@ mod native_tests {
         );
     }
 
-    #[test]
-    fn prepared_drag_hands_plain_and_rich_formats_to_rune_once() {
+    fn prepared_drag() -> (Runtime<State>, mpsc::Receiver<HostRequest>, f32, f32) {
         let (mut runtime, commands) = runtime();
         let (x, y) = runtime
             .find("clipboard-row-1")
@@ -3900,6 +3934,58 @@ mod native_tests {
         });
         assert!(commands.try_iter().any(|request| matches!(request,
             HostRequest::Call { command, args, .. } if command == "clipboard_start_drag" && args["token"] == "prepared")));
+        (runtime, commands, x + 18., y)
+    }
+
+    #[test]
+    fn released_drag_cancels_when_native_data_arrives_before_the_next_frame() {
+        let (mut runtime, commands, x, y) = prepared_drag();
+        runtime.pointer_up(x, y);
+        // The host can deliver the item before Rune dispatches the queued release.
+        runtime.update(|state, tx| {
+            state.event_tx(
+                "native-drag",
+                json!({"token": "prepared", "text": "Example"}),
+                tx,
+            );
+        });
+        runtime.frame(0.06);
+        assert!(runtime.take_drag_out().is_none());
+        assert!(!runtime.state.drag_busy());
+        assert!(commands.try_iter().any(|request| matches!(request,
+            HostRequest::Call { command, args, .. } if command == "clipboard_cancel_drag" && args["token"] == "prepared")));
+    }
+
+    #[test]
+    fn stale_drag_end_does_not_clear_a_new_gesture_and_host_recovery_unlocks_it() {
+        let (mut runtime, commands, _, _) = prepared_drag();
+        runtime.update(|state, tx| {
+            state.event_tx("clipboard-drag-ended", json!({"token": "old"}), tx);
+            state.event_tx(
+                "native-drag",
+                json!({"token": "prepared", "text": "Example"}),
+                tx,
+            );
+            state.native_drag_finished(rune::DragOutcome::Cancelled, tx);
+        });
+        assert!(runtime.take_drag_out().is_some());
+        runtime.frame(0.06);
+        assert!(runtime.state.drag_busy());
+        assert!(!commands.try_iter().any(|request| matches!(request,
+            HostRequest::Call { command, .. } if command == "native_drag_completed")));
+        runtime.update(|state, tx| {
+            state.event_tx(
+                "clipboard-drag-ended",
+                json!({"token": "prepared", "outcome": "cancelled"}),
+                tx,
+            );
+        });
+        assert!(!runtime.state.drag_busy());
+    }
+
+    #[test]
+    fn prepared_drag_hands_plain_and_rich_formats_to_rune_once() {
+        let (mut runtime, commands, _, _) = prepared_drag();
         runtime.update(|state, tx| {
             state.event_tx("native-drag", json!({
             "token": "prepared", "text": "Example", "html": "<strong>Example</strong>", "files": []

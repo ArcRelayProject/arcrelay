@@ -215,6 +215,80 @@ fn image_tools_rotate_and_zoom_without_changing_the_common_toolbar() {
 }
 
 #[test]
+fn image_drag_hands_off_and_finishes_in_the_preview_window() {
+    use crate::protocol::Request;
+
+    let size = [532., 390.];
+    let mut state = scene("light", "image", size);
+    state.close_preview_menu();
+    state.visible = true;
+    let (send, requests) = std::sync::mpsc::channel();
+    state.host.label = "clipboard".into();
+    state.host.requests = Some(send);
+    let mut app =
+        AppSpec::new("Picker", (420., 560.), State::default, |_, _| rune::el()).with_state(state);
+    let preview = app.shared_window(preview_window(12, size.into()));
+    let key = preview.key().to_owned();
+    let mut picker = app.headless_runtime((420., 560.), rune::Env::default());
+    picker.state.side.handle = Some(preview);
+    picker.frame(0.);
+    picker
+        .with_window(&key, |w| {
+            w.frame(0.);
+            let (x, y) = w.find("clipboard-preview-window").unwrap();
+            w.pointer_down(x, y);
+            w.pointer_move(x + 18., y);
+            w.frame(0.03);
+        })
+        .unwrap();
+
+    let call = |name: &str| {
+        requests
+            .try_iter()
+            .find_map(|req| match req {
+                Request::Call {
+                    command, tag, args, ..
+                } if command == name => Some((tag, args)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {name}"))
+    };
+    let (prepare, args) = call("clipboard_prepare_drag");
+    assert_eq!(args["ids"], json!([12]));
+    let token = "preview-image";
+    picker.update(|s, _| {
+        s.reply(
+            prepare,
+            Ok(json!({"token": token, "kind": "files", "count": 1})),
+        );
+    });
+    let (start, args) = call("clipboard_start_drag");
+    assert_eq!(args["token"], token);
+
+    // Host events arrive on the picker, but only the preview owns this gesture.
+    let path = std::env::temp_dir().join("preview-image.png");
+    picker.update(|s, tx| {
+        s.event_tx("native-drag", json!({"token": token, "files": [path]}), tx);
+        s.reply(start, Ok(serde_json::Value::Null));
+    });
+    assert!(picker.take_drag_out().is_none());
+    picker
+        .with_window(&key, |w| {
+            w.frame(0.05);
+            let drag = w.take_drag_out().expect("preview must start the OS drag");
+            assert_eq!(drag.item.paths(), &[path]);
+            w.drag_end_sink()
+                .borrow_mut()
+                .push((drag.path, rune::DragOutcome::Copied));
+            w.frame(0.08);
+        })
+        .unwrap();
+    let (_, args) = call("native_drag_completed");
+    assert_eq!(args, json!({"token": token, "dropped": true}));
+    assert!(!picker.state.drag_busy());
+}
+
+#[test]
 fn selection_buttons_act_on_selected_text_only() {
     for (key, expected) in [
         ("preview-copy", "clipboard_copy_text"),

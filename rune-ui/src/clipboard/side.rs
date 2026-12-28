@@ -150,6 +150,24 @@ pub(super) struct Side {
     focus: bool,
 }
 
+fn preview_window(serial: u64, size: (f32, f32)) -> SharedWindowSpec<State> {
+    SharedWindowSpec::new(
+        format!("clipboard-preview-{serial}"),
+        "ArcRelay · Clipboard Preview",
+        size,
+        view::side_window,
+    )
+    .open_inactive()
+    .poll(|s, _, tx| s.handoff_native_drag(tx))
+    .on_key(State::key)
+    .on_focus(|s, focused, _| s.panel_focus(true, focused))
+    .on_close_request(|s, _| {
+        s.close_preview();
+        CloseResponse::Defer
+    })
+    .on_open_failed(|s, _, _| s.fallback_side())
+}
+
 impl State {
     pub(crate) fn panel_focus(&mut self, child: bool, focused: bool) {
         if child {
@@ -237,20 +255,7 @@ impl State {
                     .no_activate(true)
             })
             .linux(|native| native.skip_taskbar(true));
-        let spec = SharedWindowSpec::new(
-            format!("clipboard-preview-{}", self.serial),
-            "ArcRelay · Clipboard Preview",
-            (w, h),
-            view::side_window,
-        )
-        .open_inactive()
-        .on_key(State::key)
-        .on_focus(|s, focused, _| s.panel_focus(true, focused))
-        .on_close_request(|s, _| {
-            s.close_preview();
-            CloseResponse::Defer
-        })
-        .on_open_failed(|s, _, _| s.fallback_side());
+        let spec = preview_window(self.serial, (w, h));
         let spec = if cfg!(target_os = "windows") {
             // Initial logical positions resolve at the default display's DPI.
             let (origin, size) = next.physical_bounds();
@@ -452,6 +457,13 @@ impl State {
         self.side.placement = None;
         self.side.fallback = false;
         if let Some(handle) = self.side.handle.take() {
+            if self
+                .drag
+                .as_ref()
+                .is_some_and(|drag| drag.source_window.as_deref() == Some(handle.key()))
+            {
+                self.cancel_drag();
+            }
             if !cfg!(target_os = "windows")
                 && self.side.focus
                 && self.visible

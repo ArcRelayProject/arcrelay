@@ -375,7 +375,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                     s.tr("关闭", "Close"),
                     25.0,
                     15.0,
-                    |s| s.drag_error.clear(),
+                    |s| {
+                        s.cancel_drag();
+                        s.drag_error.clear();
+                    },
                 )),
         );
     }
@@ -2614,7 +2617,7 @@ fn drag_handle(element: El, id: u64, mode: &'static str, uses_selection: bool) -
             (!s.pasting && !s.drag_busy() && s.record(id).is_some_and(|item| item.available))
                 .then(|| rune::DragPayload::new(id))
         })
-        .on_payload_drag_start(move |s: &mut State, _, _| {
+        .on_payload_drag_start(move |s: &mut State, _, tx| {
             let selected = if uses_selection {
                 s.preview
                     .as_ref()
@@ -2628,14 +2631,25 @@ fn drag_handle(element: El, id: u64, mode: &'static str, uses_selection: bool) -
             } else {
                 mode
             };
-            s.begin_drag(id, mode, selected);
+            s.begin_drag(id, mode, selected, tx);
         })
-        .on_payload_drag_end(|s: &mut State, outcome, _| {
-            if !matches!(outcome, rune::PayloadDragOutcome::HandedOff) && !s.native_drag_active {
+        .on_payload_drag_end(|s: &mut State, outcome, tx| {
+            if !matches!(outcome, rune::PayloadDragOutcome::HandedOff)
+                && s.drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.source_window.as_deref() == tx.window_key())
+            {
                 s.cancel_drag();
             }
         })
-        .on_drag_end(|s: &mut State, outcome, _| s.native_drag_finished(outcome))
+        .on_drag_start(|s: &mut State, tx| {
+            if let Some(drag) = &mut s.drag
+                && drag.source_window.as_deref() == tx.window_key()
+            {
+                drag.started = true;
+            }
+        })
+        .on_drag_end(|s: &mut State, outcome, tx| s.native_drag_finished(outcome, tx))
 }
 
 fn image_detail(p: Palette, preview: &super::Preview, width: f32, canvas_h: f32) -> El {
