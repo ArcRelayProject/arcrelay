@@ -3,15 +3,15 @@ use std::{io::Cursor, sync::Arc};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{DynamicImage, ImageFormat, Pixel, Rgba, RgbaImage, imageops};
 use rune::{
-    Align, Color, Cx, Drag, El, Key, KeyEvent, LineCap, Phase, Pixels, ScrollSpec, Shape, TextEdit,
-    TextStyle, col, el, row, text_input,
+    Align, Color, Cx, Drag, El, Key, KeyEvent, LineCap, Phase, Pixels, Shape, TextEdit, TextStyle,
+    col, el, row, text_input,
 };
 use rune_kit::{ColorPicker, ColorPickerLabel, Hsv, Kit};
 use serde_json::json;
 
 use super::{
     ButtonStyle, Palette, State, button,
-    editor::{modal, notice},
+    editor::{FOOTER_HEIGHT, divider, modal, notice, save_status, title_bar},
     from_rgba, icon, label, picker, toolbar_button,
 };
 use crate::motion::MotionExt;
@@ -43,14 +43,14 @@ const TOOLS: [(Tool, &str, &str); 11] = [
     (Tool::Select, "选择 / 移动", "Cursor"),
     (Tool::Pan, "拖动画布", "Hand"),
     (Tool::Crop, "裁剪", "Crop"),
-    (Tool::Mosaic, "马赛克", "GridFour"),
-    (Tool::Cover, "实色遮挡", "Square"),
     (Tool::Pen, "画笔", "PencilSimple"),
     (Tool::Rect, "矩形", "Square"),
     (Tool::Ellipse, "椭圆", "Circle"),
     (Tool::Arrow, "箭头", "ArrowUpRight"),
     (Tool::Line, "直线", "LineSegment"),
     (Tool::Text, "文字", "TextT"),
+    (Tool::Mosaic, "马赛克", "GridFour"),
+    (Tool::Cover, "实色遮挡", "SquareFill"),
 ];
 
 impl Tool {
@@ -278,9 +278,11 @@ impl ImageEditor {
         self.document().is_some()
     }
     pub(super) fn dirty(&self) -> bool {
-        self.document()
-            .zip(self.original.as_ref())
-            .is_some_and(|(doc, src)| !Arc::ptr_eq(&doc.base, src) || !doc.marks.is_empty())
+        self.crop.is_some()
+            || self
+                .document()
+                .zip(self.original.as_ref())
+                .is_some_and(|(doc, src)| !Arc::ptr_eq(&doc.base, src) || !doc.marks.is_empty())
     }
 
     fn current_dimensions(&self) -> (u32, u32) {
@@ -355,6 +357,10 @@ impl ImageEditor {
     pub(super) fn save(&mut self, host: &Host) -> Result<(), String> {
         if self.pending.is_some() {
             return Err("Text annotation is still being rendered".into());
+        }
+        // Saving directly from a crop preview should export the visible selection.
+        if self.crop.is_some() {
+            self.transform(Transform::Crop);
         }
         let document = self.document().ok_or("The source image is still loading")?;
         let mut png = Cursor::new(Vec::new());
@@ -444,8 +450,9 @@ impl ImageEditor {
 
     fn layout(&self, canvas: Point) -> (Point, f32) {
         let (w, h) = self.current_dimensions();
-        let fit = ((canvas[0] - 64.0).max(1.0) / w as f32)
-            .min((canvas[1] - 64.0).max(1.0) / h as f32)
+        const INSET: f32 = 12.0;
+        let fit = ((canvas[0] - INSET * 2.0).max(1.0) / w as f32)
+            .min((canvas[1] - INSET * 2.0).max(1.0) / h as f32)
             .min(1.0);
         let scale = self.zoom.unwrap_or(fit).max(0.005);
         let origin = [
@@ -460,10 +467,22 @@ impl ImageEditor {
         self.set_zoom(scale, scale * factor);
     }
 
-    fn set_zoom(&mut self, previous: f32, requested: f32) {
-        let next = requested.clamp(0.1, 4.0);
+    fn zoom_at(&mut self, canvas: Point, pointer: Point, factor: f32) {
+        if self.peek || self.gesture.is_some() {
+            return;
+        }
+        let (_, scale) = self.layout(canvas);
+        let next = self.set_zoom(scale, scale * factor);
+        for axis in 0..2 {
+            self.pan[axis] += (pointer[axis] - canvas[axis] / 2.0) * (1.0 - next / scale);
+        }
+    }
+
+    fn set_zoom(&mut self, previous: f32, requested: f32) -> f32 {
+        let next = requested.clamp(previous.min(0.1), 4.0);
         self.pan = self.pan.map(|offset| offset * (next / previous));
         self.zoom = Some(next);
+        next
     }
 
     fn gesture(&mut self, drag: &Drag, host: &Host, frozen: bool) {
@@ -742,6 +761,7 @@ impl ImageEditor {
                 self.toggle_color_picker();
                 return true;
             }
+            self.eyedropper = false;
             self.crop = None;
             self.selected = None;
             self.gesture = None;
@@ -931,39 +951,103 @@ fn canvas(s: &State, p: Palette, size: Point) -> El {
         .key("image-canvas")
         .size(size[0], size[1])
         .clip_soft(0.0)
-        .pixels_tile(&CHECKER.with(Clone::clone), [16.0, 16.0])
+        .fill(p.sunken)
+        .cursor(if e.eyedropper {
+            rune::Cursor::Crosshair
+        } else if s.editor.frozen() || e.tool == Tool::Pan {
+            if e.gesture.is_some() {
+                rune::Cursor::Grabbing
+            } else {
+                rune::Cursor::Grab
+            }
+        } else {
+            match e.tool {
+                Tool::Select => rune::Cursor::Default,
+                Tool::Text => rune::Cursor::Text,
+                _ => rune::Cursor::Crosshair,
+            }
+        })
         .label("图片编辑画布")
         .on_drag(|s: &mut State, drag, _| {
             let frozen = s.editor.frozen();
             s.editor.image.gesture(drag, &s.host, frozen);
         })
         .on_wheel(move |s: &mut State, event, _| {
+            if event.cancelled || event.dy == 0.0 {
+                return false;
+            }
+            let factor = (event.dy.clamp(-50.0, 50.0) * 0.004).exp();
+            s.editor.image.zoom_at(size, [event.x, event.y], factor);
+            true
+        })
+        .on_magnify(move |s: &mut State, event, _| {
+            if event.cancelled || event.delta == 0.0 {
+                return false;
+            }
             s.editor
                 .image
-                .zoom(size, if event.dy < 0.0 { 0.9 } else { 1.1 });
+                .zoom_at(size, [event.x, event.y], 1.0 + event.delta);
             true
         });
     if let Some(pixels) = pixels {
+        let width = w as f32 * scale;
+        let height = h as f32 * scale;
+        // Bound the transparency grid to the visible part even at 400% zoom.
+        let left = origin[0].max(0.0);
+        let top = origin[1].max(0.0);
+        let right = (origin[0] + width).min(size[0]);
+        let bottom = (origin[1] + height).min(size[1]);
+        if right > left && bottom > top {
+            stage = stage.child(
+                el().absolute(left, top)
+                    .size(right - left, bottom - top)
+                    .pixels_tile(&CHECKER.with(Clone::clone), [16.0, 16.0]),
+            );
+        }
         stage = stage.child(
-            el().absolute(origin[0], origin[1])
-                .size(w as f32 * scale, h as f32 * scale)
+            el().key("image-content")
+                .absolute(origin[0], origin[1])
+                .size(width, height)
                 .pixels(pixels),
         );
     }
     if e.peek {
         return stage;
     }
-    if let Some(mark) = e.gesture.as_ref().and_then(|g| g.preview.as_ref()) {
-        let color = if mark.tool == Tool::Crop || mark.tool == Tool::Mosaic {
+    let preview = e.gesture.as_ref().and_then(|g| g.preview.as_ref());
+    if let Some([x, y, right, bottom]) = preview
+        .filter(|m| m.tool == Tool::Crop)
+        .map(|m| m.bounds)
+        .or(e.crop)
+    {
+        // Keep the retained pixels at their actual color while dragging and after release.
+        let (width, height) = (w as f32, h as f32);
+        for (left, top, dx, dy) in [
+            (0.0, 0.0, width, y),
+            (0.0, bottom, width, height - bottom),
+            (0.0, y, x, bottom - y),
+            (right, y, width - right, bottom - y),
+        ] {
+            stage = stage.child(
+                el().absolute(origin[0] + left * scale, origin[1] + top * scale)
+                    .size(dx * scale, dy * scale)
+                    .fill(Color::BLACK.alpha(0.42)),
+            );
+        }
+        return stage.child(
+            el().absolute(origin[0] + x * scale, origin[1] + y * scale)
+                .size((right - x) * scale, (bottom - y) * scale)
+                .border(1.5, p.accent),
+        );
+    }
+    if let Some(mark) = preview {
+        let color = if mark.tool == Tool::Mosaic {
             p.accent
         } else {
             e.hsv().to_color()
         };
         let [x, y, x2, y2] = mark.bounds;
-        if matches!(
-            mark.tool,
-            Tool::Crop | Tool::Mosaic | Tool::Cover | Tool::Text
-        ) {
+        if matches!(mark.tool, Tool::Mosaic | Tool::Cover | Tool::Text) {
             let fill = if mark.tool == Tool::Cover {
                 color
             } else {
@@ -990,13 +1074,6 @@ fn canvas(s: &State, p: Palette, size: Point) -> El {
                 ),
             ));
         }
-    } else if let Some([x, y, x2, y2]) = e.crop {
-        stage = stage.child(
-            el().absolute(origin[0] + x * scale, origin[1] + y * scale)
-                .size((x2 - x) * scale, (y2 - y) * scale)
-                .fill(p.accent.alpha(0.13))
-                .border(1.5, p.accent),
-        );
     } else if let Some(mark) = e.selected.and_then(|i| e.document()?.marks.get(i)) {
         let [x, y, x2, y2] = mark.bounds;
         stage = stage
@@ -1015,519 +1092,495 @@ fn canvas(s: &State, p: Palette, size: Point) -> El {
     stage
 }
 
-pub(super) fn view(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
+pub(super) fn toolbar(s: &State, p: Palette, width: f32, chrome: rune::ChromeInsets) -> El {
     let e = &s.editor.image;
-    let frozen = s.editor.frozen();
-    let ready = !frozen && e.pending.is_none();
-    let mut toolbar = row()
-        .w_full()
-        .shrink_by(0.0)
-        .h(52.0)
-        .center_y()
-        .gap(8.0)
-        .px(24.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.border);
-    if !frozen {
-        toolbar = toolbar
-            .child(toolbar_button(
-                "撤销",
-                "ArrowCounterClockwise",
-                18.0,
-                ready && e.index > 0,
-                p,
-                |s| s.editor.image.travel(false),
-            ))
-            .child(toolbar_button(
-                "重做",
-                "ArrowClockwise",
-                18.0,
-                ready && e.index + 1 < e.history.len(),
-                p,
-                |s| s.editor.image.travel(true),
-            ))
-            .child(el().size(1.0, 20.0).fill(p.border))
-            .child(toolbar_button(
-                "旋转",
-                "ArrowBendUpRight",
-                18.0,
-                ready,
-                p,
-                |s| s.editor.image.transform(Transform::Rotate),
-            ))
-            .child(
-                toolbar_button("", "FlipHorizontal", 18.0, ready, p, |s| {
-                    s.editor.image.transform(Transform::FlipH)
-                })
-                .label("水平翻转"),
-            )
-            .child(
-                toolbar_button("", "FlipVertical", 18.0, ready, p, |s| {
-                    s.editor.image.transform(Transform::FlipV)
-                })
-                .label("垂直翻转"),
-            )
-            .child(toolbar_button("重置", "", 0.0, ready, p, |s| {
-                s.editor.image.reset_confirm = true
-            }));
-    }
-    toolbar = toolbar.child(el().grow(1.0)).child(
-        toolbar_button("按住查看原图", "Eye", 18.0, true, p, |_| {})
-            .on_pressing_change(|s: &mut State, pressed, _| s.editor.image.peek = pressed)
-            .on_focus_change(|s: &mut State, focused, _| {
-                if !focused {
-                    s.editor.image.peek = false;
-                }
-            })
-            .on_key(|s: &mut State, event, _| {
-                let hold = event.key == Key::Enter
-                    || matches!(&event.key, Key::Text(value) if value == " ");
-                if hold {
-                    s.editor.image.peek = true;
-                }
-                hold
-            })
-            .on_key_up(|s: &mut State, event, _| {
-                let hold = event.key == Key::Enter
-                    || matches!(&event.key, Key::Text(value) if value == " ");
-                if hold {
-                    s.editor.image.peek = false;
-                }
-                hold
-            }),
-    );
-    let root = col()
-        .key("image-editor")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .child(toolbar);
-    let narrow = cx.window_width() <= 800.0;
-    let (tool_width, properties_width) = if narrow { (62.0, 175.0) } else { (74.0, 206.0) };
-    let viewport = cx.layout("image-viewport");
-    let size = viewport.map_or(
-        [
-            if frozen {
-                cx.window_width()
-            } else {
-                (cx.window_width() - tool_width - properties_width).max(210.0)
-            },
-            (cx.window_height() - 247.0).max(0.0),
-        ],
-        |[_, _, w, h]| [w.max(1.0), h.max(1.0)],
-    );
-    let mut workspace = row().w_full().grow(1.0).min_h(0.0);
-    if !frozen {
-        let mut tools = col().w_full().gap(1.0).px(8.0).py(6.0);
+    let compact = width - chrome.leading - chrome.trailing < 800.0;
+    let mut bar = title_bar(chrome, p);
+    let separator = || divider(p).mx(if compact { 4.0 } else { 8.0 });
+    if !s.editor.frozen() {
+        let ready = e.pending.is_none();
+        let mut tools = row().key("image-tools").center_y();
         for (tool, name, glyph) in TOOLS {
-            let select = e.tool == tool;
-            let text = name.split(" / ").next().unwrap_or(name);
-            let ink = if select { p.accent } else { p.secondary };
+            if matches!(tool, Tool::Pen | Tool::Mosaic) {
+                tools = tools.child(separator());
+            }
+            let active = e.tool == tool;
             tools = tools.child(
-                col()
-                    .w_full()
-                    .h(44.0)
-                    .shrink_by(0.0)
+                el().key(glyph)
+                    .size(if compact { 28.0 } else { 35.0 }, 32.0)
                     .center()
-                    .gap(2.0)
-                    .radius(8.0)
+                    .radius(7.0)
                     .tint_motion()
                     .jelly()
-                    .fill(if select {
+                    .fill(if active {
                         p.accent_soft
                     } else {
                         Color::TRANSPARENT
                     })
-                    .hover(if select { p.accent_soft } else { p.hover })
+                    .hover(if active { p.accent_soft } else { p.hover })
                     .disabled(!ready)
                     .label(name)
+                    .help(name)
+                    .checked(active)
                     .focusable(ready)
-                    .child(icon(glyph, 23.0, ink))
-                    .child(label(text, 10.0, 400.0, ink))
-                    .on_press(move |s: &mut State| {
-                        s.editor.image.tool = tool;
-                        s.editor.image.crop = None;
-                        s.editor.image.selected = None;
-                        s.editor.image.color_picker_open = false;
-                        s.editor.image.eyedropper = false;
+                    .child(icon(
+                        glyph,
+                        19.0,
+                        if active { p.accent } else { p.secondary },
+                    ))
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        let image = &mut s.editor.image;
+                        if image.tool != tool {
+                            image.crop = None;
+                        }
+                        image.tool = tool;
+                        image.gesture = None;
+                        image.selected = None;
+                        image.color_picker_open = false;
+                        image.eyedropper = false;
+                        if tool == Tool::Text {
+                            image.text.set_selection(0, image.text.text.len());
+                            tx.focus("image-text", false);
+                        }
                     }),
             );
         }
-        workspace = workspace.child(
-            col()
-                .w(tool_width)
-                .h_full()
-                .shrink_by(0.0)
-                .scroll(ScrollSpec::default())
-                .fill(p.surface)
-                .border_sides([0.0, 1.0, 0.0, 0.0], p.border)
-                .child(tools),
-        );
-    }
-    workspace = workspace.child(
-        el().key("image-viewport")
-            .grow(1.0)
-            .min_w(0.0)
-            .h_full()
-            .clip_soft(0.0)
-            .child(canvas(s, p, size)),
-    );
-    if !frozen {
-        workspace = workspace.child(properties(s, p, properties_width, size[1]));
-    }
-    let (_, zoom) = e.layout(size);
-    let (w, h) = e.current_dimensions();
-    let status = row()
-        .w_full()
-        .h(39.0)
-        .shrink_by(0.0)
-        .px(24.0)
-        .center_y()
-        .gap(6.0)
-        .fill(p.soft)
-        .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
-        .child(
-            label(
-                format!(
-                    "{w} × {h} px · PNG{}",
-                    if e.peek { " · 正在查看原图" } else { "" }
-                ),
-                11.0,
-                400.0,
-                p.secondary,
+        let action = |name, glyph, enabled, f: fn(&mut State)| {
+            toolbar_button("", glyph, 18.0, enabled && ready, p, f)
+                .key(glyph)
+                .label(name)
+                .help(name)
+                .w(if compact { 30.0 } else { 34.0 })
+        };
+        bar = bar
+            .child(tools)
+            .child(el().grow(1.0))
+            .child(action(
+                "撤销",
+                "ArrowCounterClockwise",
+                e.index > 0,
+                |s| s.editor.image.travel(false),
+            ))
+            .child(action(
+                "重做",
+                "ArrowClockwise",
+                e.index + 1 < e.history.len(),
+                |s| s.editor.image.travel(true),
+            ))
+            .child(separator())
+            .child(action(
+                "顺时针旋转 90°",
+                "ArrowBendUpRight",
+                true,
+                |s| s.editor.image.transform(Transform::Rotate),
+            ))
+            .child(action("水平翻转", "FlipHorizontal", true, |s| {
+                s.editor.image.transform(Transform::FlipH)
+            }))
+            .child(action("垂直翻转", "FlipVertical", true, |s| {
+                s.editor.image.transform(Transform::FlipV)
+            }))
+            .child(
+                toolbar_button("重置", "", 0.0, ready, p, |s| {
+                    s.editor.image.reset_confirm = true
+                })
+                .key("image-reset")
+                .help("重置为原图"),
             )
-            .grow(1.0),
-        )
-        .child(
-            toolbar_button("", "MagnifyingGlassMinus", 18.0, true, p, move |s| {
-                s.editor.image.zoom(size, 0.8)
-            })
-            .label("缩小"),
-        )
-        .child(toolbar_button(
-            &format!("{:.0}%", zoom * 100.0),
-            "",
-            0.0,
-            true,
-            p,
-            move |s| s.editor.image.set_zoom(zoom, 1.0),
-        ))
-        .child(
-            toolbar_button("", "MagnifyingGlassPlus", 18.0, true, p, move |s| {
-                s.editor.image.zoom(size, 1.25)
-            })
-            .label("放大"),
-        )
-        .child(toolbar_button(
-            "适应窗口",
-            "CornersOut",
-            17.0,
-            true,
-            p,
-            |s| {
-                s.editor.image.zoom = None;
-                s.editor.image.pan = [0.0, 0.0];
-            },
-        ));
-    let mut root = root.child(workspace);
-    if !e.error.is_empty() {
-        root = root.child(notice(error_text(&e.error), p.danger_soft, p.danger));
+            .child(separator());
+    } else {
+        bar = bar.child(el().grow(1.0));
     }
-    root = root.child(status);
-    if e.reset_confirm {
-        root = root.child(modal(
+    bar.child(
+        toolbar_button(
+            if compact { "" } else { "按住查看原图" },
+            "Eye",
+            18.0,
+            true,
             p,
-            "重置图片？",
-            "将恢复原图并清除当前草稿的裁剪和标注。",
-            row()
+            |_| {},
+        )
+        .key("image-peek")
+        .label("按住查看原图")
+        .help("按住查看原图")
+        .on_pressing_change(|s: &mut State, pressed, _| s.editor.image.peek = pressed)
+        .on_focus_change(|s: &mut State, focused, _| {
+            if !focused {
+                s.editor.image.peek = false;
+            }
+        })
+        .on_key(|s: &mut State, event, _| {
+            let hold =
+                event.key == Key::Enter || matches!(&event.key, Key::Text(value) if value == " ");
+            if hold {
+                s.editor.image.peek = true;
+            }
+            hold
+        })
+        .on_key_up(|s: &mut State, event, _| {
+            let hold =
+                event.key == Key::Enter || matches!(&event.key, Key::Text(value) if value == " ");
+            if hold {
+                s.editor.image.peek = false;
+            }
+            hold
+        }),
+    )
+}
+
+fn viewport(cx: &Cx<State>) -> Point {
+    cx.layout_size("image-viewport").unwrap_or_else(|| {
+        let bars = super::EDITOR_BAR_HEIGHT + cx.chrome_insets().top + FOOTER_HEIGHT;
+        [cx.window_width(), (cx.window_height() - bars).max(1.0)]
+    })
+}
+
+pub(super) fn view(s: &State, p: Palette, cx: &Cx<State>) -> El {
+    let mut root = col()
+        .key("image-editor")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(
+            el().key("image-viewport")
                 .w_full()
-                .gap(9.0)
-                .justify_end()
-                .child(button("取消", ButtonStyle::Secondary, true, p, |s| {
-                    s.editor.image.reset_confirm = false
-                }))
-                .child(button(
-                    "重置为原图",
-                    ButtonStyle::Danger,
-                    true,
-                    p,
-                    |s| s.editor.image.reset(),
-                )),
-        ));
+                .grow(1.0)
+                .min_h(0.0)
+                .clip_soft(0.0)
+                .child(canvas(s, p, viewport(cx))),
+        );
+    let error = &s.editor.image.error;
+    if !error.is_empty() {
+        root = root.child(notice(error_text(error), p.danger_soft, p.danger));
     }
     root
 }
 
-fn properties(s: &State, p: Palette, properties_width: f32, height: f32) -> El {
+fn zoom_controls(e: &ImageEditor, p: Palette, size: Point) -> El {
+    let (_, zoom) = e.layout(size);
+    let wide = size[0] >= 960.0;
+    row()
+        .key("image-zoom")
+        .center_y()
+        .child(
+            toolbar_button("", "MagnifyingGlassMinus", 18.0, true, p, move |s| {
+                s.editor.image.zoom(size, 0.8)
+            })
+            .key("image-zoom-out")
+            .label("缩小")
+            .help("缩小"),
+        )
+        .child(
+            toolbar_button(
+                &format!("{:.0}%", zoom * 100.0),
+                "",
+                0.0,
+                true,
+                p,
+                move |s| {
+                    s.editor.image.set_zoom(zoom, 1.0);
+                },
+            )
+            .key("image-actual-size")
+            .w(50.0)
+            .px(0.0)
+            .help("显示实际大小（100%）"),
+        )
+        .child(
+            toolbar_button("", "MagnifyingGlassPlus", 18.0, true, p, move |s| {
+                s.editor.image.zoom(size, 1.25)
+            })
+            .key("image-zoom-in")
+            .label("放大")
+            .help("放大"),
+        )
+        .child(
+            toolbar_button(
+                if wide { "适应窗口" } else { "" },
+                "CornersOut",
+                17.0,
+                true,
+                p,
+                |s| {
+                    s.editor.image.zoom = None;
+                    s.editor.image.pan = [0.0, 0.0];
+                },
+            )
+            .key("image-fit")
+            .label("适应窗口")
+            .help("适应窗口并居中"),
+        )
+}
+
+pub(super) fn controls(s: &State, p: Palette, cx: &Cx<State>) -> El {
     let e = &s.editor.image;
+    let size = viewport(cx);
+    let wide = size[0] >= 900.0;
     let ready = e.pending.is_none();
-    let mut panel = col()
-        .w_full()
-        .min_h(height)
-        .py(20.0)
-        .px(17.0)
-        .gap(17.0)
-        .child(label(e.tool.title(), 14.0, 700.0, p.text).w_full().wrap());
-    match e.tool {
-        Tool::Select => {
-            panel = panel.child(
-                label("点击标注以移动、调整大小或删除。", 12.0, 400.0, p.secondary)
-                    .w_full()
-                    .wrap(),
-            )
+    let mut bar = row()
+        .key("image-controls")
+        .grow(1.0)
+        .min_w(0.0)
+        .center_y()
+        .gap(if wide { 12.0 } else { 7.0 });
+    if wide || e.tool != Tool::Text || s.editor.frozen() || e.peek {
+        bar = bar
+            .child(zoom_controls(e, p, size))
+            .child(divider(p).key("image-zoom-divider"));
+    }
+    if s.editor.frozen() {
+        return bar.child(save_status(&s.editor, p, None));
+    }
+    if e.peek {
+        return bar.child(label("正在查看原图", 12.0, 500.0, p.secondary));
+    }
+    if e.eyedropper {
+        return bar
+            .on_escape(|s: &mut State, _| s.editor.image.eyedropper = false)
+            .child(label("点击图片取色", 12.0, 500.0, p.secondary).key("image-sample-hint"))
+            .child(
+                button("取消取色", ButtonStyle::Secondary, true, p, |s| {
+                    s.editor.image.eyedropper = false
+                })
+                .key("image-cancel-sample")
+                .h(30.0)
+                .help("取消取色")
+                .help_keys(["Esc"]),
+            );
+    }
+    if let Some(index) = e.selected
+        && let Some(mark) = e.document().and_then(|doc| doc.marks.get(index))
+    {
+        if mark.tool == Tool::Text {
+            let at = mark.points[0];
+            bar = bar.child(text_property(e, p)).child(
+                button("更新文字", ButtonStyle::Secondary, ready, p, move |s| {
+                    s.editor.image.request_text(&s.host, at, Some(index))
+                })
+                .h(30.0),
+            );
+        } else {
+            bar = bar.child(label(mark.tool.title(), 12.0, 550.0, p.text));
         }
-        Tool::Pan => {
-            panel = panel.child(
-                label("拖动画布查看细节，滚轮可缩放。", 12.0, 400.0, p.secondary)
-                    .w_full()
-                    .wrap(),
-            )
+        return bar.child(
+            button("删除标注", ButtonStyle::Danger, ready, p, |s| {
+                s.editor.image.delete_selected()
+            })
+            .h(30.0)
+            .key("image-delete-mark")
+            .help("删除所选标注"),
+        );
+    }
+    match e.tool {
+        Tool::Select | Tool::Pan => {
+            let (w, h) = e.current_dimensions();
+            bar = bar.child(label(format!("{w} × {h} px"), 12.0, 400.0, p.secondary));
+            bar.child(divider(p).key("image-size-divider"))
+                .child(save_status(&s.editor, p, None))
         }
         Tool::Crop => {
-            panel = panel
-                .child(label("裁剪比例", 12.0, 550.0, p.secondary))
-                .child(
-                    picker(
-                        p,
-                        "image-crop-ratio",
-                        &["自由比例", "1 : 1", "16 : 9", "4 : 3", "3 : 4"],
-                        e.ratio,
-                        ready,
-                        |s, index| {
-                            s.editor.image.ratio = index;
-                            s.editor.image.crop = None;
-                        },
-                    )
-                    .w_full()
-                    .label("裁剪比例"),
+            bar = bar.child(
+                picker(
+                    p,
+                    "image-crop-ratio",
+                    &["自由比例", "1 : 1", "16 : 9", "4 : 3", "3 : 4"],
+                    e.ratio,
+                    ready,
+                    |s, index| {
+                        s.editor.image.ratio = index;
+                        s.editor.image.crop = None;
+                    },
+                )
+                .h(30.0)
+                .label("裁剪比例"),
+            );
+            if let Some(bounds) = e.crop
+                && let Some(doc) = e.document()
+            {
+                if wide {
+                    let [x, y, x2, y2] = clip_rect(bounds, &doc.base);
+                    bar = bar.child(label(
+                        format!("{} × {} px", x2 - x, y2 - y),
+                        12.0,
+                        500.0,
+                        p.text,
+                    ));
+                }
+                bar.child(
+                    button("应用裁剪", ButtonStyle::Secondary, ready, p, |s| {
+                        s.editor.image.transform(Transform::Crop)
+                    })
+                    .key("image-apply-crop")
+                    .h(30.0),
                 )
                 .child(
-                    label(
-                        if e.ratio == 0 {
-                            "拖动选择任意区域"
-                        } else {
-                            "按所选比例锁定裁剪区域"
-                        },
-                        11.0,
-                        400.0,
-                        p.secondary,
-                    )
-                    .w_full()
-                    .wrap(),
-                );
-            if let Some([x, y, x2, y2]) = e.crop {
-                panel = panel
-                    .child(label(
-                        format!("{:.0} × {:.0} px", x2 - x, y2 - y),
-                        12.0,
-                        650.0,
-                        p.text,
-                    ))
-                    .child(
-                        button("应用裁剪", ButtonStyle::Primary, true, p, |s| {
-                            s.editor.image.transform(Transform::Crop)
-                        })
-                        .w_full(),
-                    )
-                    .child(
-                        button("取消裁剪", ButtonStyle::Secondary, true, p, |s| {
-                            s.editor.image.crop = None
-                        })
-                        .w_full(),
-                    );
+                    button("取消裁剪", ButtonStyle::Quiet, ready, p, |s| {
+                        s.editor.image.crop = None
+                    })
+                    .key("image-cancel-crop")
+                    .h(30.0),
+                )
+            } else {
+                bar.child(
+                    label("拖动框选裁剪区域", 12.0, 400.0, p.secondary).key("image-crop-hint"),
+                )
             }
         }
         Tool::Mosaic => {
-            panel = panel
-                .child(range(
-                    "像素块大小",
-                    6,
-                    48,
-                    e.pixel_size.unwrap_or(16),
-                    p,
-                    |s, value| {
-                        s.editor.image.pixel_size = Some(value);
-                    },
-                ))
-                .child(
-                    label(
-                        "框选要模糊的区域。敏感信息建议使用实色遮挡。",
-                        11.0,
-                        400.0,
-                        p.secondary,
-                    )
-                    .w_full()
-                    .wrap(),
-                );
+            bar = bar.child(range(
+                "像素块",
+                6,
+                48,
+                e.pixel_size.unwrap_or(16),
+                p,
+                |s, value| {
+                    s.editor.image.pixel_size = Some(value);
+                },
+            ));
+            if wide {
+                bar = bar.child(label("敏感信息建议使用实色遮挡", 12.0, 400.0, p.secondary));
+            }
+            bar
         }
-        _ => {
-            let caption = if e.tool == Tool::Cover {
-                "遮挡颜色"
-            } else {
-                "颜色"
-            };
-            panel = panel.child(
-                col()
-                    .w_full()
-                    .gap(7.0)
-                    .child(label(caption, 12.0, 550.0, p.secondary))
-                    .child(
-                        el().w_full()
-                            .h(33.0)
-                            .padding(3.0)
-                            .radius(6.0)
-                            .fill(p.surface)
-                            .hover(p.hover)
-                            .border(1.0, p.strong_border)
-                            .label(caption)
-                            .jelly()
-                            .focusable(ready)
-                            .expanded(e.color_picker_open)
-                            .disabled(!ready)
-                            .on_press(|s: &mut State| s.editor.image.toggle_color_picker())
-                            .child(el().w_full().h_full().radius(3.0).fill(e.hsv().to_color())),
-                    ),
-            );
-            if e.color_picker_open {
-                let mut kit = Kit::neutral(p.dark);
-                kit.c.text_base = p.text;
-                kit.c.bg_base = p.surface;
-                let suggestions = COLORS.into_iter().take(5).filter_map(Hsv::from_hex);
-                let width = properties_width - 37.0;
-                panel = panel.child(
+        _ => annotation_controls(bar, e, p),
+    }
+}
+
+fn annotation_controls(mut bar: El, e: &ImageEditor, p: Palette) -> El {
+    let ready = e.pending.is_none();
+    let caption = if e.tool == Tool::Cover {
+        "遮挡颜色"
+    } else {
+        "颜色"
+    };
+    bar = bar.child(
+        el().key("image-color")
+            .size(30.0, 30.0)
+            .padding(4.0)
+            .radius(7.0)
+            .fill(p.surface)
+            .hover(p.hover)
+            .border(1.0, p.strong_border)
+            .label(caption)
+            .help(caption)
+            .jelly()
+            .focusable(ready)
+            .expanded(e.color_picker_open)
+            .disabled(!ready)
+            .on_press(|s: &mut State| s.editor.image.toggle_color_picker())
+            .child(
+                el().w_full()
+                    .h_full()
+                    .radius(4.0)
+                    .fill(e.hsv().to_color())
+                    .border(1.0, Color::BLACK.alpha(0.09)),
+            ),
+    );
+    match e.tool {
+        Tool::Cover => bar.child(label("实色遮挡 · 100% 不透明", 12.0, 400.0, p.secondary)),
+        Tool::Text => bar
+            .child(text_property(e, p))
+            .child(font_size(e.font_size.unwrap_or(28), p))
+            .child(
+                picker(
+                    p,
+                    "image-text-font",
+                    &["无衬线", "衬线", "等宽"],
+                    e.font,
+                    ready,
+                    |s, index| s.editor.image.font = index,
+                )
+                .h(30.0)
+                .px(7.0)
+                .label("字体")
+                .help("字体"),
+            )
+            .child(
+                picker(
+                    p,
+                    "image-text-background",
+                    &["透明", "白色", "深色"],
+                    e.text_background,
+                    ready,
+                    |s, index| s.editor.image.text_background = index,
+                )
+                .h(30.0)
+                .px(7.0)
+                .label("背景")
+                .help("文字背景"),
+            ),
+        _ => bar.child(range(
+            "线条粗细",
+            1,
+            24,
+            e.stroke.unwrap_or(4),
+            p,
+            |s, value| {
+                s.editor.image.stroke = Some(value);
+            },
+        )),
+    }
+}
+
+pub(super) fn overlays(mut root: El, e: &ImageEditor, p: Palette) -> El {
+    if e.color_picker_open {
+        let mut kit = Kit::neutral(p.dark);
+        kit.c.text_base = p.text;
+        kit.c.bg_base = p.surface;
+        root = root.child(
+            col()
+                .key("image-color-panel")
+                .anchored_fit("image-color", rune::Side::Top, Align::Start, 8.0)
+                .w(238.0)
+                .padding(12.0)
+                .radius(12.0)
+                .fill(p.surface)
+                .border(1.0, p.strong_border)
+                .shadow(8.0, 24.0, Color::BLACK.alpha(0.16))
+                .occludes(true)
+                .modal(true, |s: &mut State| {
+                    s.editor.image.color_picker_open = false
+                })
+                .child(
                     ColorPicker::new(e.hsv())
-                        .size(width, 95.0)
-                        .swatches(suggestions)
+                        .size(212.0, 120.0)
+                        .swatches(COLORS.into_iter().filter_map(Hsv::from_hex))
                         .labels(color_label)
                         .hex_field(&e.color_hex, |s: &mut State| &mut s.editor.image.color_hex)
                         .on_change(|s: &mut State, hsv, _| s.editor.image.color = Some(hsv))
                         .eyedropper(e.eyedropper, |s: &mut State, _| {
-                            s.editor.image.eyedropper = !s.editor.image.eyedropper
+                            s.editor.image.color_picker_open = false;
+                            s.editor.image.eyedropper = true;
                         })
                         .build(&kit),
-                );
-            }
-            if e.tool == Tool::Cover {
-                panel = panel.child(notice(
-                    "100% 不透明，保存后与图片合并。",
-                    p.accent_soft,
-                    p.text,
-                ));
-            } else if e.tool == Tool::Text {
-                panel = panel
-                    .child(text_property(e, p))
-                    .child(stepper("字号", e.font_size.unwrap_or(28), p, |s, d| {
-                        s.editor.image.font_size = Some(
-                            (s.editor.image.font_size.unwrap_or(28) as i32 + d * 2).clamp(10, 200)
-                                as u32,
-                        )
-                    }))
-                    .child(
-                        col()
-                            .gap(5.0)
-                            .child(label("字体", 12.0, 550.0, p.secondary))
-                            .child(
-                                picker(
-                                    p,
-                                    "image-text-font",
-                                    &["无衬线", "衬线", "等宽"],
-                                    e.font,
-                                    ready,
-                                    |s, index| s.editor.image.font = index,
-                                )
-                                .w_full()
-                                .label("字体"),
-                            ),
-                    )
-                    .child(
-                        col()
-                            .gap(5.0)
-                            .child(label("背景", 12.0, 550.0, p.secondary))
-                            .child(
-                                picker(
-                                    p,
-                                    "image-text-background",
-                                    &["透明", "白色", "深色"],
-                                    e.text_background,
-                                    ready,
-                                    |s, index| s.editor.image.text_background = index,
-                                )
-                                .w_full()
-                                .label("背景"),
-                            ),
-                    )
-                    .child(
-                        label("点击画布添加文字。", 11.0, 400.0, p.secondary)
-                            .w_full()
-                            .wrap(),
-                    );
-            } else {
-                panel = panel.child(range(
-                    "线条粗细",
-                    1,
-                    24,
-                    e.stroke.unwrap_or(4),
-                    p,
-                    |s, value| {
-                        s.editor.image.stroke = Some(value);
-                    },
-                ));
-            }
-        }
-    }
-    if let Some(index) = e.selected {
-        panel = panel.child(
-            button(
-                "删除所选标注",
-                ButtonStyle::Secondary,
-                ready,
-                p,
-                |s| s.editor.image.delete_selected(),
-            )
-            .w_full(),
+                ),
         );
-        if let Some(mark) = e
-            .document()
-            .and_then(|doc| doc.marks.get(index))
-            .filter(|m| m.tool == Tool::Text)
-        {
-            let at = mark.points[0];
-            panel = panel.child(text_property(e, p)).child(
-                button("更新文字", ButtonStyle::Secondary, ready, p, move |s| {
-                    s.editor.image.request_text(&s.host, at, Some(index))
-                })
-                .w_full(),
-            );
-        }
     }
-    panel = panel.child(el().grow(1.0).min_h(0.0)).child(
-        col()
-            .w_full()
-            .gap(6.0)
-            .child(
-                label("原图会保留", 12.0, 650.0, p.secondary)
+    if e.reset_confirm {
+        root = root.child(
+            modal(
+                p,
+                "重置图片？",
+                "将恢复原图并清除当前草稿的裁剪和标注。",
+                row()
                     .w_full()
-                    .wrap(),
+                    .gap(9.0)
+                    .justify_end()
+                    .child(button("取消", ButtonStyle::Secondary, true, p, |s| {
+                        s.editor.image.reset_confirm = false
+                    }))
+                    .child(button(
+                        "重置为原图",
+                        ButtonStyle::Danger,
+                        true,
+                        p,
+                        |s| s.editor.image.reset(),
+                    )),
             )
-            .child(
-                label(
-                    "保存为新的 PNG 条目。标注会合并到图片，透明背景会保留。",
-                    11.0,
-                    400.0,
-                    p.muted,
-                )
-                .font(TextStyle::new(11.0, 400.0).lh(19.8))
-                .w_full()
-                .wrap(),
-            ),
-    );
-    col()
-        .w(properties_width)
-        .h_full()
-        .shrink_by(0.0)
-        .scroll(ScrollSpec::default())
-        .fill(p.surface)
-        .border_sides([0.0, 0.0, 0.0, 1.0], p.border)
-        .child(panel)
+            .modal(false, |s: &mut State| s.editor.image.reset_confirm = false),
+        );
+    }
+    root
 }
 
 fn color_label(label: ColorPickerLabel) -> Option<String> {
@@ -1562,17 +1615,13 @@ fn range(
             change(s, min + ((max - min) as f32 * fraction).round() as u32);
         }
     };
-    col()
-        .w_full()
-        .gap(5.0)
-        .child(label(
-            format!("{title}  {value}px"),
-            12.0,
-            550.0,
-            p.secondary,
-        ))
+    row()
+        .key(title)
+        .center_y()
+        .gap(6.0)
+        .child(label(format!("{title}  {value}px"), 12.0, 550.0, p.secondary).w(88.0))
         .child(
-            el().w_full()
+            el().w(120.0)
                 .h(22.0)
                 .px(6.0)
                 .center_y()
@@ -1605,53 +1654,251 @@ fn range(
         )
 }
 
-fn stepper(title: &str, value: u32, p: Palette, change: fn(&mut State, i32)) -> El {
-    col()
-        .w_full()
-        .gap(4.0)
-        .child(label(title, 12.0, 550.0, p.secondary))
+fn font_size(value: u32, p: Palette) -> El {
+    let step = |symbol, name, next| {
+        button(symbol, ButtonStyle::Quiet, next != value, p, move |s| {
+            s.editor.image.font_size = Some(next)
+        })
+        .size(26.0, 28.0)
+        .px(0.0)
+        .label(name)
+        .help(name)
+    };
+    row()
+        .key("image-font-size")
+        .center_y()
+        .border(1.0, p.strong_border)
+        .radius(7.0)
+        .child(step("−", "减小字号", (value - 2).max(10)))
         .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(4.0)
-                .child(button("−", ButtonStyle::Secondary, true, p, move |s| {
-                    change(s, -1)
-                }))
-                .child(
-                    label(format!("{value}px"), 12.0, 650.0, p.text)
-                        .grow(1.0)
-                        .align(Align::Center),
-                )
-                .child(button("+", ButtonStyle::Secondary, true, p, move |s| {
-                    change(s, 1)
-                })),
+            label(format!("{value}px"), 12.0, 500.0, p.text)
+                .w(40.0)
+                .align(Align::Center),
         )
+        .child(step("+", "增大字号", (value + 2).min(200)))
 }
 
 fn text_property(e: &ImageEditor, p: Palette) -> El {
-    col()
-        .w_full()
-        .gap(5.0)
-        .child(label("文字内容", 12.0, 550.0, p.secondary))
-        .child(
-            text_input(&e.text, TextStyle::new(12.0, 400.0))
-                .w_full()
-                .return_inserts_newline(true)
-                .h(68.0)
-                .wrap()
-                .padding(6.0)
-                .color(p.text)
-                .fill(p.soft)
-                .radius(6.0)
-                .border(1.0, p.strong_border)
-                .on_edit(|s: &mut State| &mut s.editor.image.text),
-        )
+    text_input(&e.text, TextStyle::new(12.0, 400.0))
+        .key("image-text")
+        .label("文字内容")
+        .help("输入文字后，点击图片添加标注")
+        .w(0.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .max_w(260.0)
+        .return_inserts_newline(true)
+        .h(38.0)
+        .wrap()
+        .px(7.0)
+        .py(4.0)
+        .color(p.text)
+        .fill(p.soft)
+        .radius(6.0)
+        .border(1.0, p.strong_border)
+        .on_edit(|s: &mut State| &mut s.editor.image.text)
+        .on_input_key(|s: &mut State, ev, tx| {
+            ev.key == Key::Enter && !s.editor.image.text.is_composing() && s.key(ev, tx)
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn image_window(size: (f32, f32)) -> rune::Runtime<State> {
+        let mut state = State {
+            label: "clipboard-editor-7".into(),
+            ..State::default()
+        };
+        let mut png = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(RgbaImage::from_pixel(240, 160, Rgba([20, 40, 80, 255])))
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        state.shown(serde_json::Value::Null);
+        state.reply(
+            "editor-snapshot".into(),
+            Ok(json!({
+                "sourceId":7, "kind":"image", "image":STANDARD.encode(png.into_inner()),
+                "width":240, "height":160, "plainCopy":false
+            })),
+        );
+        let mut rt =
+            rune::Runtime::new(state, super::super::view, size, rune::Env::new(false, 1.0));
+        rt.on_key = Some(State::key);
+        rt.set_system_reduced_motion(true);
+        let mut insets = rune::ChromeInsets::default();
+        insets.leading = 76.0;
+        rt.set_chrome_insets(insets);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt
+    }
+
+    fn rect(rt: &rune::Runtime<State>, key: &str) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some(key))
+            .unwrap()
+            .rect
+    }
+
+    #[test]
+    fn every_tool_keeps_the_same_full_width_canvas_and_clear_window_controls() {
+        for size in [(1100., 760.), (720., 560.)] {
+            let mut rt = image_window(size);
+            let bounds = rect(&rt, "image-content");
+            let mut right = 76.;
+            for (tool, _, key) in TOOLS {
+                let [x, y, w, h] = rect(&rt, key);
+                assert!(x >= right && y + h <= 52., "{key} at {x}, {y}");
+                right = x + w;
+                rt.click(key);
+                assert_eq!(rt.state.editor.image.tool, tool);
+                assert_eq!(rect(&rt, "image-canvas"), [0., 52., size.0, size.1 - 106.]);
+                assert_eq!(rect(&rt, "image-content"), bounds);
+                if tool == Tool::Text {
+                    assert!(rt.state.editor.image.text.focused);
+                    assert!(rect(&rt, "image-text")[2] > 100.);
+                }
+            }
+            assert!(rect(&rt, "ArrowCounterClockwise")[0] >= right);
+            let [x, _, w, _] = rect(&rt, "image-peek");
+            assert!(x + w <= size.0);
+        }
+    }
+
+    #[test]
+    fn selection_and_original_preview_leave_the_editable_image_in_place() {
+        let mut rt = image_window((720., 560.));
+        let bounds = rect(&rt, "image-content");
+        rt.click("SquareFill");
+        rt.pointer_down(325., 260.);
+        rt.pointer_move(400., 300.);
+        rt.pointer_up(400., 300.);
+        rt.frame(1.0 / 60.0);
+        rt.click("Cursor");
+        rt.click("image-content");
+        assert_eq!(rt.state.editor.image.selected, Some(0));
+        assert_eq!(rect(&rt, "image-content"), bounds);
+        let (x, y) = rt.find("image-peek").unwrap();
+        rt.pointer_down(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.editor.image.peek);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.editor.image.peek);
+        rt.click("image-delete-mark");
+        assert!(!rt.state.editor.image.dirty());
+    }
+
+    #[test]
+    fn color_picker_overlays_canvas_and_sampling_does_not_draw() {
+        let mut rt = image_window((720., 560.));
+        rt.click("PencilSimple");
+        let bounds = rect(&rt, "image-content");
+        rt.click("image-color");
+        let [x, y, w, h] = rect(&rt, "image-color-panel");
+        assert!(x >= 0. && y >= 52. && x + w <= 720. && y + h < rect(&rt, "image-color")[1]);
+        assert_eq!(rect(&rt, "image-content"), bounds);
+        rt.click("eyedropper");
+        assert!(rt.state.editor.image.eyedropper);
+        assert!(rt.find("image-color-panel").is_none());
+        rt.click("image-content");
+        assert_eq!(rt.state.editor.image.rgba(), [20, 40, 80, 255]);
+        assert!(!rt.state.editor.image.dirty());
+        rt.click("image-color");
+        rt.click("eyedropper");
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Default::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.editor.image.eyedropper);
+        rt.click("image-color");
+        // The popover overlaps the center of this small image. Click just to its right.
+        rt.pointer_down(x + w + 10., y + 10.);
+        rt.pointer_up(x + w + 10., y + 10.);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.editor.image.color_picker_open);
+        assert!(!rt.state.editor.image.dirty());
+    }
+
+    #[test]
+    fn crop_can_be_cancelled_applied_and_undone_in_a_small_window() {
+        let mut rt = image_window((720., 560.));
+        rt.click("Crop");
+        let drag_crop = |rt: &mut rune::Runtime<State>| {
+            rt.pointer_down(300., 250.);
+            rt.pointer_move(400., 310.);
+            rt.pointer_up(400., 310.);
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.editor.image.crop.is_some());
+        };
+        drag_crop(&mut rt);
+        rt.click_by_role("button", "取消裁剪");
+        assert!(!rt.state.editor.image.dirty());
+        drag_crop(&mut rt);
+        rt.click_by_role("button", "应用裁剪");
+        assert_eq!(rt.state.editor.image.current_dimensions(), (100, 60));
+        rt.click("ArrowCounterClockwise");
+        assert_eq!(rt.state.editor.image.current_dimensions(), (240, 160));
+        rt.click("ArrowClockwise");
+        assert_eq!(rt.state.editor.image.current_dimensions(), (100, 60));
+    }
+
+    #[test]
+    fn saving_from_crop_preview_exports_the_selection_and_preserves_the_source() {
+        let mut rt = image_window((720., 560.));
+        let image = &mut rt.state.editor.image;
+        image.crop = Some([15., 5., 130., 75.]);
+        assert!(image.dirty());
+        let (requests, replies) = std::sync::mpsc::channel();
+        image
+            .save(&Host {
+                requests: Some(requests),
+                ..Default::default()
+            })
+            .unwrap();
+        let crate::protocol::Request::Call { args, .. } = replies.try_recv().unwrap() else {
+            panic!()
+        };
+        let png = STANDARD
+            .decode(args["draft"]["png"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            image::load_from_memory(&png)
+                .unwrap()
+                .to_rgba8()
+                .dimensions(),
+            (115, 70)
+        );
+        assert_eq!(image.original.as_ref().unwrap().dimensions(), (240, 160));
+        assert!(image.crop.is_none());
+        image.travel(false);
+        assert!(!image.dirty());
+    }
+
+    #[test]
+    fn pointer_zoom_keeps_the_same_pixel_under_the_cursor_including_at_the_limit() {
+        let mut editor = ImageEditor::default();
+        editor.commit(Document {
+            base: Arc::new(RgbaImage::new(200, 100)),
+            marks: Vec::new(),
+        });
+        let size = [124., 160.];
+        let cursor = [48., 65.];
+        editor.pan = [6., -4.];
+        let pixel = |editor: &ImageEditor| {
+            let ([x, y], scale) = editor.layout(size);
+            [(cursor[0] - x) / scale, (cursor[1] - y) / scale]
+        };
+        let before = pixel(&editor);
+        for factor in [2., 100., 0.5] {
+            editor.zoom_at(size, cursor, factor);
+            assert_eq!(pixel(&editor), before);
+        }
+    }
 
     #[test]
     fn locked_crop_maintains_aspect_ratio_at_image_border() {
@@ -1676,21 +1923,21 @@ mod tests {
     }
 
     #[test]
-    fn fit_keeps_reference_inset_and_zoom_preserves_canvas_center() {
+    fn fit_keeps_compact_inset_and_zoom_preserves_canvas_center() {
         let mut editor = ImageEditor::default();
         editor.commit(Document {
             base: Arc::new(RgbaImage::new(200, 100)),
             marks: Vec::new(),
         });
-        let (origin, zoom) = editor.layout([164.0, 160.0]);
+        let (origin, zoom) = editor.layout([124.0, 160.0]);
         assert_eq!(zoom, 0.5);
-        assert_eq!(origin, [32.0, 55.0]);
+        assert_eq!(origin, [12.0, 55.0]);
 
         editor.pan = [12.0, 8.0];
-        editor.zoom([164.0, 160.0], 2.0);
+        editor.zoom([124.0, 160.0], 2.0);
         assert_eq!(editor.zoom, Some(1.0));
         assert_eq!(editor.pan, [24.0, 16.0]);
-        editor.zoom([164.0, 160.0], 100.0);
+        editor.zoom([124.0, 160.0], 100.0);
         assert_eq!(editor.zoom, Some(4.0));
     }
 }

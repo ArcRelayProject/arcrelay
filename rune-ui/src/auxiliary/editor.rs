@@ -16,6 +16,7 @@ use super::{
 use crate::motion::MotionExt;
 use crate::{Host, Preview};
 
+pub(super) const FOOTER_HEIGHT: f32 = 54.0;
 const PRIMARY_KEY: &str = if cfg!(target_os = "macos") {
     "⌘"
 } else {
@@ -668,13 +669,15 @@ pub(super) fn view(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
         .h_full()
         .fill(p.surface);
 
-    if image || e.access_locked || e.phase == Phase::Loading {
+    if e.access_locked || e.phase == Phase::Loading {
         let title = if image {
             "编辑图片"
         } else {
             "剪贴板编辑器"
         };
         shell = shell.child(title_bar(chrome, p).child(label(title, 14.0, 600.0, p.text)));
+    } else if image {
+        shell = shell.child(super::image_editor::toolbar(s, p, width, chrome));
     } else {
         shell = shell.child(text_toolbar(e, p, width, chrome));
     }
@@ -763,7 +766,10 @@ pub(super) fn view(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
     } else {
         super::image_editor::view(s, p, cx)
     };
-    shell = shell.child(body).child(footer(e, p, lines));
+    shell = shell.child(body).child(footer(s, p, lines, cx));
+    if image && !e.frozen() && !e.close_confirm {
+        shell = super::image_editor::overlays(shell, &e.image, p);
+    }
     if e.close_confirm {
         shell = shell.child(
             modal(
@@ -798,7 +804,7 @@ pub(super) fn view(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
     shell
 }
 
-fn title_bar(chrome: rune::ChromeInsets, p: Palette) -> El {
+pub(super) fn title_bar(chrome: rune::ChromeInsets, p: Palette) -> El {
     row()
         .key("editor-toolbar")
         .w_full()
@@ -812,11 +818,11 @@ fn title_bar(chrome: rune::ChromeInsets, p: Palette) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
 }
 
-fn divider(p: Palette) -> El {
+pub(super) fn divider(p: Palette) -> El {
     el().size(1.0, 16.0).fill(p.border)
 }
 
-fn footer(e: &Editor, p: Palette, lines: Option<usize>) -> El {
+pub(super) fn save_status(e: &Editor, p: Palette, lines: Option<usize>) -> El {
     let busy = e.busy();
     let committed = e.saved_id.is_some();
     let mut details = row()
@@ -855,6 +861,8 @@ fn footer(e: &Editor, p: Palette, lines: Option<usize>) -> El {
         format!("新条目 #{id} 已保存，原记录保留")
     } else if e.access_locked {
         String::new()
+    } else if e.image.loaded() {
+        "另存为 PNG，保留原图".into()
     } else if e.snapshot.as_ref().is_some_and(|snap| snap.plain_copy) {
         "另存为纯文本，原记录不变".into()
     } else {
@@ -867,22 +875,36 @@ fn footer(e: &Editor, p: Palette, lines: Option<usize>) -> El {
         && !e.access_locked
     {
         let source = format!("原记录 #{}", snapshot.source_id);
-        hint = hint.help(if snapshot.plain_copy {
+        hint = hint.help(if snapshot.kind == "image" {
+            format!("{source} · 标注会合并到新图片，保留透明背景")
+        } else if snapshot.plain_copy {
             format!("{source} 的样式、链接格式和嵌入图片不会复制到新条目")
         } else {
             source
         });
     }
+    details.child(hint)
+}
+
+fn footer(s: &State, p: Palette, lines: Option<usize>, cx: &Cx<State>) -> El {
+    let e = &s.editor;
+    let busy = e.busy();
+    let committed = e.saved_id.is_some();
+    let details = if e.image.loaded() && !e.access_locked {
+        super::image_editor::controls(s, p, cx)
+    } else {
+        save_status(e, p, lines)
+    };
     let mut footer = row()
         .key("editor-footer")
         .w_full()
         .shrink_by(0.0)
         .px(16.0)
-        .h(54.0)
+        .h(FOOTER_HEIGHT)
         .gap(8.0)
         .center_y()
         .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
-        .child(details.child(hint));
+        .child(details);
     if committed {
         footer = footer.child(button("关闭", ButtonStyle::Secondary, !busy, p, |s| {
             s.editor.close(&s.host)
