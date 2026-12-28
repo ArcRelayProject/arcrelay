@@ -8,8 +8,9 @@ use super::clipboard_windows_policy::{
 use crate::host::DesktopHost;
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
@@ -20,7 +21,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 static SESSION: OnceLock<Mutex<ClipboardSession>> = OnceLock::new();
 static HOOKS: Mutex<Option<u32>> = Mutex::new(None);
-static WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static WINDOW: AtomicIsize = AtomicIsize::new(0);
+static PREVIEW: AtomicIsize = AtomicIsize::new(0);
 #[cfg(test)]
 const SUBCLASS_ID: usize = 0x41524343;
 
@@ -154,16 +156,25 @@ pub fn modifiers_released() -> bool {
         .all(|key| unsafe { GetAsyncKeyState(key.0 as i32) } as u16 & 0x8000 == 0)
 }
 
-pub fn register_handle(raw: isize) -> Result<(), String> {
+fn ui_window(window: HWND) -> bool {
     let mut pid = 0;
     unsafe {
-        GetWindowThreadProcessId(hwnd(raw), Some(&mut pid));
+        GetWindowThreadProcessId(window, Some(&mut pid));
     }
-    if !crate::native_ui::is_ui_process(pid) {
+    crate::native_ui::is_ui_process(pid)
+}
+
+pub fn register_handle(raw: isize) -> Result<(), String> {
+    if !ui_window(hwnd(raw)) {
         return Err("clipboard handle is not owned by the Rune process".into());
     }
-    WINDOW.store(raw, std::sync::atomic::Ordering::Release);
+    WINDOW.store(raw, Ordering::Release);
     Ok(())
+}
+
+pub fn register_preview(raw: Option<isize>) {
+    let valid = raw.filter(|&raw| ui_window(hwnd(raw)));
+    PREVIEW.store(valid.unwrap_or_default(), Ordering::Release);
 }
 
 #[cfg(test)]
@@ -194,7 +205,8 @@ pub fn begin_native_session(app: &DesktopHost) -> crate::host::Result<()> {
 }
 
 pub fn destroyed() {
-    let raw = WINDOW.load(std::sync::atomic::Ordering::Acquire);
+    PREVIEW.store(0, Ordering::Release);
+    let raw = WINDOW.load(Ordering::Acquire);
     if raw != 0 {
         let _ = native_focusable(hwnd(raw), false);
     }
@@ -224,7 +236,7 @@ pub fn activate() -> u64 {
 }
 
 pub fn set_editing(_app: &DesktopHost, editing: bool) -> Result<u64, String> {
-    let native = hwnd(WINDOW.load(std::sync::atomic::Ordering::Acquire));
+    let native = hwnd(WINDOW.load(Ordering::Acquire));
     if native.0.is_null() {
         if !editing {
             return Ok(session()
@@ -395,6 +407,28 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     CallNextHookEx(None, code, wparam, lparam)
 }
 
+fn outside_clipboard(picker: HWND, preview: HWND, point: POINT) -> bool {
+    // Read live screen rectangles so moving, resizing and switching sides
+    // need no IPC in the hook. The gap between the windows stays external.
+    let hit = |window: HWND| {
+        let mut rect = RECT::default();
+        if window.0.is_null()
+            || !unsafe { IsWindowVisible(window) }.as_bool()
+            || unsafe { GetWindowRect(window, &mut rect) }.is_err()
+        {
+            return None;
+        }
+        Some(
+            point.x >= rect.left
+                && point.x < rect.right
+                && point.y >= rect.top
+                && point.y < rect.bottom,
+        )
+    };
+    // Don't dismiss a picker whose native window is still being created.
+    hit(picker) == Some(false) && hit(preview) != Some(true)
+}
+
 unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32
         && matches!(
@@ -402,17 +436,11 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN
         )
     {
-        let native = hwnd(WINDOW.load(std::sync::atomic::Ordering::Acquire));
-        let mut rect = windows::Win32::Foundation::RECT::default();
-        if !native.0.is_null() && GetWindowRect(native, &mut rect).is_ok() {
-            let point = (*(lparam.0 as *const MSLLHOOKSTRUCT)).pt;
-            if point.x < rect.left
-                || point.x >= rect.right
-                || point.y < rect.top
-                || point.y >= rect.bottom
-            {
-                pause_from_hook();
-            }
+        let picker = hwnd(WINDOW.load(Ordering::Acquire));
+        let preview = hwnd(PREVIEW.load(Ordering::Acquire));
+        let point = (*(lparam.0 as *const MSLLHOOKSTRUCT)).pt;
+        if outside_clipboard(picker, preview, point) {
+            pause_from_hook();
         }
     }
     CallNextHookEx(None, code, wparam, lparam)
@@ -427,10 +455,9 @@ unsafe extern "system" fn foreground_hook(
     _: u32,
     _: u32,
 ) {
-    let mut process = 0;
-    GetWindowThreadProcessId(window, Some(&mut process));
-    if crate::native_ui::is_ui_process(process)
-        && window.0 as isize == WINDOW.load(std::sync::atomic::Ordering::Acquire)
+    if (window == hwnd(WINDOW.load(Ordering::Acquire))
+        || window == hwnd(PREVIEW.load(Ordering::Acquire)))
+        && ui_window(window)
     {
         return;
     }
@@ -595,15 +622,22 @@ pub fn target_application() -> Option<super::clipboard::ClipboardTargetApplicati
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn native_show_reopen_and_style_changes_preserve_foreground_without_tokio() {
+    struct TestWindow(HWND);
+
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            let _ = unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    fn test_window(x: i32) -> TestWindow {
         unsafe {
             let window = CreateWindowExW(
                 WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
                 windows::core::w!("STATIC"),
                 windows::core::w!("ArcRelay nonactivating focus test"),
                 WS_POPUP,
-                0,
+                x,
                 0,
                 32,
                 32,
@@ -613,13 +647,34 @@ mod tests {
                 None,
             )
             .expect("create native focus test window");
-            struct Cleanup(HWND);
-            impl Drop for Cleanup {
-                fn drop(&mut self) {
-                    let _ = unsafe { DestroyWindow(self.0) };
-                }
-            }
-            let _cleanup = Cleanup(window);
+            TestWindow(window)
+        }
+    }
+
+    #[test]
+    fn outside_click_tracks_both_visible_windows_without_tokio() {
+        let picker = test_window(0);
+        let preview = test_window(96);
+        let outside = |x| outside_clipboard(picker.0, preview.0, POINT { x, y: 8 });
+        assert!(!outside(64)); // Picker is not ready yet.
+        show_native(picker.0).unwrap();
+        assert!(!outside(8));
+        assert!(outside(104));
+        show_native(preview.0).unwrap();
+        assert!(!outside(104));
+        assert!(outside(64));
+        assert!(outside(160));
+        unsafe {
+            let _ = ShowWindow(preview.0, SW_HIDE);
+        }
+        assert!(outside(104));
+    }
+
+    #[test]
+    fn native_show_reopen_and_style_changes_preserve_foreground_without_tokio() {
+        let picker = test_window(0);
+        let window = picker.0;
+        unsafe {
             assert!(SetWindowSubclass(window, Some(window_subclass), SUBCLASS_ID, 0).as_bool());
             let foreground = GetForegroundWindow();
             for _ in 0..2 {

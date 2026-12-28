@@ -13,7 +13,7 @@ pub use view::view;
 use crate::{Host, Preview as Rendered};
 use model::{
     Action, Application, Cursor, Drag, Filter, Item, Kind, Label, LabelDialog, Menu, MenuEntry,
-    MenuPage, Ocr, Page, Peer, Preview, RowPreview, Shortcut, Timeline,
+    MenuPage, Ocr, Page, Peer, Preview, PreviewMenu, RowPreview, Shortcut, Timeline,
 };
 use rune::{Key, KeyEvent, Tx};
 use serde::de::DeserializeOwned;
@@ -329,6 +329,11 @@ impl State {
                 }
             }
             "clipboard-window-hidden" => self.hidden(),
+            #[cfg(target_os = "windows")]
+            "native-order-out" | "native-order-front" => {
+                self.order_side(name == "native-order-front");
+                return false;
+            }
             "close-requested" => self.host.hide(),
             "clipboard-changed" => {
                 self.labels_dirty |= self.visible
@@ -1186,7 +1191,7 @@ impl State {
         if self.scroll < height * 0.75 && self.nearby.is_some() {
             self.load_timeline(TimelineRequest::Newer, None);
         }
-        self.follow_side() || ranks || moved || loading != self.loading
+        ranks || moved || loading != self.loading
     }
 
     fn quick_ids(&self) -> Vec<u64> {
@@ -1582,6 +1587,60 @@ impl State {
         self.inputs.remove("clipboard-preview-source");
     }
 
+    fn close_preview_menu(&mut self) {
+        if let Some(preview) = &mut self.preview {
+            preview.menu = None;
+        }
+    }
+
+    fn choose_preview_option(&mut self, index: usize) {
+        let Some(preview) = &mut self.preview else {
+            return;
+        };
+        let Some((menu, _)) = preview.menu.take() else {
+            return;
+        };
+        let Some(&choice) = preview.choices(menu).get(index) else {
+            return;
+        };
+        match menu {
+            PreviewMenu::Format if choice == "source" => {
+                let source = !preview.source_mode;
+                self.preview_source(source);
+            }
+            PreviewMenu::Format => self.preview_format(choice),
+            PreviewMenu::Drag => preview.drag_mode = choice,
+            PreviewMenu::Image => {
+                view::image_tool(preview, choice);
+                preview.menu = Some((menu, index));
+            }
+        }
+    }
+
+    fn preview_menu_key(&mut self, key: &str, repeat: bool) -> bool {
+        let Some(preview) = &mut self.preview else {
+            return false;
+        };
+        let Some((menu, active)) = preview.menu else {
+            return false;
+        };
+        let n = preview.choices(menu).len();
+        match key {
+            "ArrowLeft" if menu == PreviewMenu::Image => {
+                preview.menu = Some((menu, (active + n - 1) % n))
+            }
+            "ArrowRight" if menu == PreviewMenu::Image => {
+                preview.menu = Some((menu, (active + 1) % n))
+            }
+            "ArrowUp" => preview.menu = Some((menu, (active + n - 1) % n)),
+            "ArrowDown" => preview.menu = Some((menu, (active + 1) % n)),
+            "Enter" | " " if !repeat => self.choose_preview_option(active),
+            "Escape" => self.close_preview_menu(),
+            _ => {}
+        }
+        true
+    }
+
     fn preview_source(&mut self, source: bool) {
         let Some(preview) = &mut self.preview else {
             return;
@@ -1600,15 +1659,18 @@ impl State {
         let Some(preview) = &mut self.preview else {
             return;
         };
-        preview.format_menu = false;
-        if preview.loading
-            || preview
-                .text
-                .as_ref()
-                .is_some_and(|text| text.format == format)
-        {
+        if preview.loading {
             return;
         }
+        if preview
+            .text
+            .as_ref()
+            .is_some_and(|text| text.format == format)
+        {
+            self.preview_source(false);
+            return;
+        }
+        preview.source_mode = false;
         self.serial = self.serial.wrapping_add(1);
         let serial = self.serial;
         let id = preview.item.id;
@@ -1661,10 +1723,14 @@ impl State {
     }
 
     fn html_width(&self, dialog: bool) -> u32 {
-        if dialog && let Some(place) = self.side.placement {
-            return (place.frame[2] - side::TIP - 32.).max(100.) as u32;
+        if dialog {
+            let width = self
+                .side
+                .placement
+                .map_or_else(|| view::dialog_width(self), |place| place.frame[2]);
+            return (width - 2. * view::text_inset(width) - 2.).max(100.) as u32;
         }
-        (self.list_width().max(280.0) - if dialog { 58.0 } else { 50.0 }).max(100.0) as u32
+        (self.list_width().max(280.) - 50.).max(100.) as u32
     }
 
     fn html_preview_tag(&self, serial: u64) -> String {
@@ -3014,6 +3080,9 @@ impl State {
         if self.menu.is_some() {
             return self.menu_key(key);
         }
+        if self.preview_menu_key(key, ev.repeat) {
+            return true;
+        }
         if key == "Escape" {
             if let Some(preview) = &mut self.preview
                 && preview.item.kind == Kind::Image
@@ -3074,6 +3143,18 @@ impl State {
                     self.host.select_html_all(self.html_preview_tag(serial));
                     return true;
                 }
+                if base == "a"
+                    && let Some(preview) = &mut self.preview
+                    && let Some(text) = &preview.text
+                    && !preview.loading
+                    && (preview.showing_source() || text.safe_html.is_none())
+                {
+                    let mut edit = rune::TextEdit::new(&text.source);
+                    edit.set_selection(0, text.source.len());
+                    preview.selection.clone_from(&text.source);
+                    self.inputs.insert("clipboard-preview-source".into(), edit);
+                    return true;
+                }
                 if base == "c"
                     && let Some(content) = self
                         .preview
@@ -3108,15 +3189,12 @@ impl State {
                     self.copy_text(text);
                     return true;
                 }
-                if plain && key == "Enter" && !preview.selection.is_empty() {
-                    let text = preview.selection.clone();
-                    self.paste_text(text);
-                    return true;
-                }
             }
-            if plain && key == "Enter" && !other_text {
-                if !ev.repeat {
-                    self.paste_selected(false);
+            if plain && key == "Enter" {
+                if !ev.repeat
+                    && let Some(preview) = &self.preview
+                {
+                    view::preview_action(self, preview.item.id, true);
                 }
                 return true;
             }

@@ -1,3 +1,5 @@
+mod preview_toolbar;
+
 use super::{
     Action, Completion, Filter, Item, Kind, LIST_KEY, MenuPage, SEARCH_KEY, ScrollRequest, State,
     TimelineRequest, code_like, collection_view, icons::icon, toggle,
@@ -292,7 +294,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             }),
         )
         .on_key_preview(|s: &mut State, ev, tx| {
-            if s.menu.is_some() {
+            if s.menu.is_some() || s.preview.as_ref().is_some_and(|p| p.menu.is_some()) {
                 return s.key(ev, tx);
             }
             let space = ev.key == Key::Text(" ".into());
@@ -300,7 +302,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             if ev.mods.is_empty()
                 && ((space && empty_search)
                     || (s.preview.is_some()
-                        && (space || matches!(ev.key, Key::Up | Key::Down | Key::Escape))))
+                        && (space
+                            || matches!(ev.key, Key::Up | Key::Down | Key::Escape)
+                            || (ev.key == Key::Enter
+                                && tx.focused() == Some("clipboard-preview-source")))))
             {
                 return s.key(ev, tx);
             }
@@ -804,10 +809,6 @@ fn history(s: &State, p: Palette, env: rune::Env) -> El {
     let mut view = col()
         .key(LIST_KEY)
         .transition(rune::Transition::none())
-        .on_layout_tx(|s: &mut State, [_, y, _, _], _| {
-            s.side.list_y = y;
-            s.follow_side();
-        })
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -2237,31 +2238,15 @@ pub(super) fn side_window(s: &State, cx: &mut Cx<State>) -> El {
     };
     let (width, height) = cx.window_size();
     let p = Palette::new(s.dark());
-    let tip = super::side::TIP;
-    let x = if place.left { 0. } else { tip };
-    let edge = if place.left { width - tip } else { tip };
-    let body = (width - tip).max(1.);
-    let content = preview_dialog(s, p, preview, Some([body, height]))
-        .absolute(x, 0.)
-        .size(body, height)
+    cx.focus_ring(2., 2., p.accent.alpha(0.38));
+    cx.press_cursor(rune::Cursor::Pointer);
+    let content = preview_dialog(s, p, preview, Some([width, height]))
+        .size(width, height)
         .radius(14.)
         .clip_rounded(14.)
         .fill(p.raised)
         .border(1., p.strong_border)
         .border_layout();
-    let arrow = el()
-        .absolute(edge - 8., place.arrow - 8.)
-        .size(16., 16.)
-        .rotate(std::f32::consts::FRAC_PI_4)
-        .fill(p.raised)
-        .border_sides(
-            if place.left {
-                [1., 1., 0., 0.]
-            } else {
-                [0., 0., 1., 1.]
-            },
-            p.strong_border,
-        );
     let corner = if place.left {
         rune::Cursor::ResizeNesw
     } else {
@@ -2293,89 +2278,42 @@ pub(super) fn side_window(s: &State, cx: &mut Cx<State>) -> El {
         .key("clipboard-preview-window")
         .w_full()
         .h_full()
-        .on_layout_tx(|s: &mut State, [_, _, w, h], _| s.side_resized(w, h))
         .on_key_preview(|s: &mut State, ev, tx| {
             ev.mods.is_empty()
                 && (matches!(ev.key, Key::Up | Key::Down | Key::Escape)
+                    || s.preview.as_ref().is_some_and(|p| p.menu.is_some())
+                    || (ev.key == Key::Enter && tx.focused() == Some("clipboard-preview-source"))
                     || ev.key == Key::Text(" ".into()))
                 && s.key(ev, tx)
         })
         .child(content)
-        .child(arrow)
         .child(grip)
+}
+
+pub(super) fn dialog_width(s: &State) -> f32 {
+    (s.list_width().max(340.) - 28.).min(760.)
+}
+
+// Match the sanitized document's raster width to the native text viewport.
+pub(super) fn text_inset(width: f32) -> f32 {
+    if width < 460. { 18. } else { 26. }
 }
 
 fn preview_dialog(s: &State, p: Palette, preview: &super::Preview, side: Option<[f32; 2]>) -> El {
     let item = &preview.item;
     let id = item.id;
-    let dimensions = s.list_width().max(340.0);
-    let image_ready = item.kind == Kind::Image && preview.image.is_some();
-    let width = if let Some([width, _]) = side {
-        width
-    } else if image_ready {
-        (dimensions - 20.0).min(960.0)
-    } else {
-        (dimensions - 28.0).min(760.0)
-    };
+    let width = side.map_or_else(|| dialog_width(s), |size| size[0]);
+    let max_h = side.map_or((s.list_height() + 139.).max(440.), |size| size[1]);
     let mut content = col()
         .w(width)
-        .max_h(side.map_or((s.list_height() + 139.0).max(440.0), |size| size[1]))
-        .label(s.tr("剪贴板预览", "Clipboard Preview"));
-    if !image_ready {
-        let time = time_label(s, item_timestamp(s, item), true);
-        let description = format!(
-            "{} · {time}",
-            item.source_app
-                .as_deref()
-                .unwrap_or_else(|| s.tr("此电脑", "This Computer"))
-        );
-        let caption = if side.is_some() {
-            label(description, 13., 550., p.secondary).max_lines(1)
-        } else {
-            col()
-                .gap(4.)
-                .child(label(
-                    s.tr("剪贴板预览", "Clipboard Preview"),
-                    17.,
-                    650.,
-                    p.text,
-                ))
-                .child(label(description, 12., 400., p.secondary))
-        };
-        let mut toolbar = row()
-            .w_full()
-            .h(if side.is_some() { 48. } else { 68. })
-            .px(16.)
-            .center_y()
-            .gap(5.)
-            .border_sides([0., 0., 1., 0.], p.border)
-            .child(caption.grow(1.).min_w(0.));
-        if item.kind != Kind::Files {
-            toolbar = toolbar.child(
-                button(
-                    p,
-                    if item.kind == Kind::Html {
-                        s.tr("编辑纯文本副本", "Edit Plain Text Copy")
-                    } else {
-                        s.tr("编辑", "Edit")
-                    },
-                    side.is_none(),
-                    item.available && !preview.loading,
-                    move |s| s.edit(id, false),
-                )
-                .h(if side.is_some() { 30. } else { 36. }),
-            );
-        }
-        content = content.child(toolbar.child(icon_button(
-            p,
-            "close",
-            s.tr("关闭", "Close"),
-            28.0,
-            17.0,
-            State::close_preview,
-        )));
-    }
-    if preview.loading || preview.text.is_none() && !preview.error.is_empty() && !image_ready {
+        .max_h(max_h)
+        .label(s.tr("剪贴板预览", "Clipboard Preview"))
+        .child(preview_toolbar::toolbar(s, p, preview, width));
+    let unavailable = !preview.error.is_empty()
+        && preview.text.is_none()
+        && preview.image.is_none()
+        && preview.files.is_empty();
+    if preview.loading || unavailable {
         let status = if preview.loading {
             s.tr("正在读取完整内容…", "Loading full content…")
         } else {
@@ -2383,93 +2321,71 @@ fn preview_dialog(s: &State, p: Palette, preview: &super::Preview, side: Option<
         };
         let mut status = col()
             .w_full()
-            .h(160.0)
-            .grow(if side.is_some() { 1. } else { 0. })
+            .h(160.)
+            .grow(1.)
             .center()
-            .gap(8.0)
-            .fill(p.sunken)
+            .gap(12.)
+            .px(20.)
             .child(
                 label(
                     status,
-                    13.0,
-                    400.0,
+                    13.,
+                    400.,
                     if preview.loading { p.muted } else { p.danger },
                 )
-                .wrap(),
+                .max_lines(3)
+                .wrap()
+                .help_when_truncated(status),
             );
-        if !preview.loading && item.kind == Kind::Files {
+        if !preview.loading {
             status = status.child(button(p, s.tr("重试", "Retry"), false, true, move |s| {
                 s.open_preview(id)
             }));
         }
         content = content.child(status);
     } else if item.sensitive {
-        content = content.child(row_content(s, p, item, 160.0).w_full());
-    } else if image_ready {
-        content = content.child(image_detail(s, p, preview, width, side));
+        content = content.child(row_content(s, p, item, 160.).w_full());
+    } else if preview.image.is_some() {
+        content = content.child(image_detail(
+            p,
+            preview,
+            width - 2.,
+            side.map_or((s.list_height() * 0.78).clamp(215., 560.), |size| {
+                (size[1] - preview_toolbar::HEIGHT - 2.).max(1.)
+            }),
+        ));
     } else if item.kind == Kind::Files {
         content = content.child(
             col()
                 .w_full()
-                .grow(if side.is_some() { 1. } else { 0. })
-                .max_h(side.map_or((s.list_height() - 16.0).max(205.0), |size| size[1] - 136.))
-                .min_h(68.0)
+                .grow(1.)
+                .min_h(68.)
+                .max_h(max_h - preview_toolbar::HEIGHT - 2.)
                 .scroll(ScrollSpec::default())
                 .child(files(s, p, item, &preview.files, true)),
         );
     } else if preview.text.is_some() {
-        content = content.child(text_detail(s, p, preview, side));
-        return if side.is_some() {
-            content
-        } else {
-            dialog(p, content, State::close_preview)
-        };
+        content = content.child(text_detail(s, p, preview, width, side));
     }
-    if !s.paste_error.is_empty() {
+    if !unavailable && (!preview.error.is_empty() || !s.paste_error.is_empty()) {
+        let message = if preview.error.is_empty() {
+            &s.paste_error
+        } else {
+            &preview.error
+        };
         content = content.child(
-            label(&s.paste_error, 12.0, 400.0, p.danger)
+            label(message, 12., 450., p.danger)
+                .pin(Some(0.), None, Some(0.), Some(0.))
+                .px(16.)
+                .py(7.)
+                .max_lines(2)
                 .wrap()
-                .padding(9.0)
+                .help_when_truncated(message)
                 .fill(p.danger_soft),
         );
     }
-    if !image_ready {
-        let paste = if item.kind == Kind::Files && item.item_count > 1 {
-            if s.tr("zh", "en") == "zh" {
-                format!("插入全部 {} 个文件", item.item_count)
-            } else {
-                format!("Insert All {} Files", item.item_count)
-            }
-        } else if item.kind.is_text() {
-            s.tr("粘贴全文", "Paste All").into()
-        } else {
-            s.tr("插入", "Insert").into()
-        };
-        content = content.child(
-            row()
-                .w_full()
-                .px(20.0)
-                .py(12.0)
-                .justify_end()
-                .gap(9.0)
-                .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
-                .child(button(
-                    p,
-                    s.tr("返回", "Back"),
-                    false,
-                    true,
-                    State::close_preview,
-                ))
-                .child(button(
-                    p,
-                    paste,
-                    true,
-                    item.available
-                        && !s.pasting
-                        && (item.kind != Kind::Files || item.item_count > 0),
-                    move |s| s.paste_item(id, "source"),
-                )),
-        );
+    if let Some((menu, active)) = preview.menu {
+        content = content.child(preview_toolbar::menu(s, p, preview, menu, active, width));
     }
     if side.is_some() {
         content
@@ -2478,84 +2394,36 @@ fn preview_dialog(s: &State, p: Palette, preview: &super::Preview, side: Option<
     }
 }
 
-fn text_detail(s: &State, p: Palette, preview: &super::Preview, side: Option<[f32; 2]>) -> El {
+fn text_detail(
+    s: &State,
+    p: Palette,
+    preview: &super::Preview,
+    width: f32,
+    side: Option<[f32; 2]>,
+) -> El {
     let Some(model) = &preview.text else {
         return el();
     };
-    let item = &preview.item;
-    let id = item.id;
+    let id = preview.item.id;
     let serial = preview.serial;
-    let limited = model.render_limited;
-    let source_mode = preview.source_mode || limited;
-    let selected = !preview.selection.is_empty();
+    let source_mode = preview.showing_source();
     let mut view = col()
         .w_full()
-        .min_h(0.0)
+        .min_h(0.)
         .grow(if side.is_some() { 1. } else { 0. });
-    let format = |format: &str| match format {
-        "html" => "HTML",
-        "markdown" => "Markdown",
-        _ => s.tr("普通文本", "Plain Text"),
-    };
-    let mut toolbar = row()
-        .w_full()
-        .px(16.0)
-        .py(8.0)
-        .center_y()
-        .gap(6.0)
-        .fill(p.raised)
-        .child(button(
-            p,
-            s.tr("预览", "Preview"),
-            !preview.source_mode,
-            !limited,
-            |s| s.preview_source(false),
-        ))
-        .child(button(
-            p,
-            s.tr("源文本", "Source"),
-            preview.source_mode,
-            true,
-            |s| s.preview_source(true),
-        ))
-        .child(el().grow(1.0));
-    if preview.format_menu {
-        for kind in ["text", "html", "markdown"] {
-            toolbar = toolbar.child(
-                button(p, format(kind), model.format == kind, true, move |s| {
-                    s.preview_format(kind)
-                })
-                .min_w(0.0)
-                .px(9.0),
-            );
-        }
-    } else {
-        toolbar = toolbar.child(button(p, format(&model.format), false, true, |s| {
-            if let Some(preview) = &mut s.preview {
-                preview.format_menu = true;
-            }
-        }));
-    }
-    view = view.child(toolbar);
-    if limited {
+    if model.render_limited {
         view = view.child(label(s.tr("内容较长，已显示完整源文本。插入全部仍使用完整内容。",
-            "This item is long. The full source is shown and will be used when you insert all."), 12.0, 450.0, p.secondary).padding(8.0).wrap());
-    }
-    if !preview.error.is_empty() {
-        view = view.child(
-            label(&preview.error, 12.0, 450.0, p.danger)
-                .padding(8.0)
-                .wrap(),
-        );
+            "This item is long. The full source is shown and will be used when you insert all."), 12.,450.,p.secondary).px(18.).py(8.).wrap());
     }
     let scroller = col()
         .w_full()
         .key(format!("preview-body-{serial}"))
-        .min_h(if side.is_some() { 0. } else { 165. })
+        .min_h(if side.is_some() { 0. } else { 192. })
         .grow(if side.is_some() { 1. } else { 0. })
-        .max_h(side.map_or((s.list_height() - 60.0).max(210.0), |size| size[1]))
-        .padding(14.0)
-        .fill(if side.is_some() { p.raised } else { p.sunken })
+        .max_h(side.map_or((s.list_height() + 50.).max(210.), |size| size[1]))
+        .px(text_inset(width))
+        .py(if width < 460. { 16. } else { 22. })
+        .fill(if source_mode { p.sunken } else { p.raised })
         .scroll(ScrollSpec::default());
     let body = if !source_mode && let Some(image) = &s.preview_pixels {
         let key = s.html_preview_tag(serial);
@@ -2647,8 +2515,27 @@ fn text_detail(s: &State, p: Palette, preview: &super::Preview, side: Option<[f3
             .filter(|value| value.text == *source)
             .unwrap_or(&default);
         let initial = source.clone();
-        text_input(edit, TextStyle::new(13.0, 400.0).family(MONO_FONT))
+        let syntax = &preview.item.text_syntax;
+        let monospace = source_mode
+            || syntax.get("code").is_some()
+            || matches!(
+                syntax.as_str(),
+                Some("json" | "yaml" | "xml" | "svg" | "mermaid" | "mx_graph")
+            );
+        let style = if monospace {
+            TextStyle::new(13.5, 400.).family(MONO_FONT).lh(21.)
+        } else {
+            let family = if cfg!(target_os = "macos") {
+                rune::Family::Named(".SF NS, PingFang SC")
+            } else {
+                UI_FONT
+            };
+            TextStyle::new(15., 400.).family(family).lh(25.)
+        };
+        text_input(edit, style)
             .key("clipboard-preview-source")
+            .label(s.tr("拖动选择内容", "Drag to select"))
+            .caret(p.text, p.accent.alpha(0.25))
             .w_full()
             .min_h(140.0)
             .color(p.text)
@@ -2673,137 +2560,37 @@ fn text_detail(s: &State, p: Palette, preview: &super::Preview, side: Option<[f3
                 }
             })
     };
-    view = view.child(scroller.child(body));
-    let mut actions = row()
-        .w_full()
-        .px(12.0)
-        .py(12.0)
-        .center_y()
-        .gap(5.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], p.border);
-    let enabled = !s.pasting && !s.drag_busy() && item.available;
-    let has_source = !model.source.is_empty();
-    let drag_caption = match preview.drag_mode {
-        "plain_text" => s.tr("纯文本", "Plain Text"),
-        "rich_text" => s.tr("富文本", "Rich Text"),
-        "text_file" => "TXT",
-        _ => s.tr("自动格式", "Auto Format"),
-    };
-    actions = actions.child(
-        label(
-            if selected {
-                s.tr("已选择部分内容", "Text selected")
-            } else {
-                s.tr("拖动选择内容", "Drag to select")
-            },
-            11.0,
-            400.0,
-            p.muted,
-        )
-        .grow(1.0)
-        .wrap(),
-    );
-    actions = actions.child(
-        button(p, drag_caption, false, enabled, |s| {
-            if let Some(preview) = &mut s.preview {
-                preview.drag_menu = !preview.drag_menu;
-            }
-        })
-        .min_w(0.0)
-        .px(8.0),
-    );
-    actions = actions.child(drag_handle(
-        icon_control(p, "drag", s.tr("拖出", "Drag Out"), 31.0, 17.0, false),
-        id,
-        preview.drag_mode,
-        true,
-    ));
-    actions = actions.child(
-        button(
-            p,
-            if selected {
-                s.tr("复制选择", "Copy Selection")
-            } else {
-                s.tr("复制全部", "Copy All")
-            },
-            false,
-            enabled && has_source,
-            move |s| preview_action(s, id, false),
-        )
-        .min_w(0.0)
-        .px(8.0),
-    );
-    actions = actions.child(
-        button(
-            p,
-            if selected {
-                s.tr("粘贴选择", "Paste Selection")
-            } else {
-                s.tr("粘贴全部", "Paste All")
-            },
-            true,
-            enabled && has_source,
-            move |s| preview_action(s, id, true),
-        )
-        .min_w(0.0)
-        .px(8.0),
-    );
-    if preview.drag_menu {
-        let choices = [
-            ("auto", s.tr("自动格式", "Auto Format")),
-            ("plain_text", s.tr("纯文本", "Plain Text")),
-            ("rich_text", s.tr("富文本", "Rich Text")),
-            ("text_file", "TXT"),
-        ];
-        view = view.child(
-            row().w_full().padding(7.0).gap(6.0).children(
-                choices
-                    .into_iter()
-                    .filter(|(mode, _)| item.kind == Kind::Html || *mode != "rich_text")
-                    .map(|(mode, caption)| {
-                        button(p, caption, preview.drag_mode == mode, true, move |s| {
-                            if let Some(preview) = &mut s.preview {
-                                preview.drag_mode = mode;
-                                preview.drag_menu = false;
-                            }
-                        })
-                    }),
-            ),
-        );
-    }
-    view.child(actions)
+    view.child(scroller.child(body))
+}
+
+fn preview_enabled(s: &State, preview: &super::Preview) -> bool {
+    let item = &preview.item;
+    item.available
+        && !s.pasting
+        && !s.drag_busy()
+        && !preview.loading
+        && (item.kind != Kind::Files || item.item_count > 0)
+        && preview
+            .text
+            .as_ref()
+            .is_none_or(|text| !text.source.is_empty())
 }
 
 pub(super) fn preview_action(s: &mut State, id: u64, paste: bool) {
     let Some(preview) = &s.preview else {
         return;
     };
-    if preview.item.id != id
-        || preview.loading
-        || !preview.item.available
-        || s.pasting
-        || s.drag_busy()
-    {
+    if preview.item.id != id || !preview_enabled(s, preview) || (!paste && preview.item.sensitive) {
         return;
     }
-    if !preview.selection.is_empty() {
-        let text = preview.selection.clone();
-        if paste {
-            s.paste_text(text);
-        } else {
-            s.copy_text(text);
-        }
-    } else if preview.source_mode
-        || preview
-            .text
-            .as_ref()
-            .is_some_and(|text| text.render_limited)
-    {
-        let text = preview
-            .text
-            .as_ref()
-            .map(|text| text.source.clone())
-            .unwrap_or_default();
+    let text = if !preview.selection.is_empty() {
+        Some(preview.selection.clone())
+    } else if preview.showing_source() {
+        preview.text.as_ref().map(|text| text.source.clone())
+    } else {
+        None
+    };
+    if let Some(text) = text {
         if paste {
             s.paste_text(text);
         } else {
@@ -2851,20 +2638,11 @@ fn drag_handle(element: El, id: u64, mode: &'static str, uses_selection: bool) -
         .on_drag_end(|s: &mut State, outcome, _| s.native_drag_finished(outcome))
 }
 
-fn image_detail(
-    s: &State,
-    p: Palette,
-    preview: &super::Preview,
-    width: f32,
-    side: Option<[f32; 2]>,
-) -> El {
+fn image_detail(p: Palette, preview: &super::Preview, width: f32, canvas_h: f32) -> El {
     let Some(image) = &preview.image else {
         return el();
     };
     let id = preview.item.id;
-    let canvas_h = side.map_or((s.list_height() * 0.78).clamp(215.0, 560.0), |size| {
-        size[1] - 45.
-    });
     let quarter_turn = preview.rotation.rem_euclid(2) != 0;
     let (fit_w, fit_h) = if quarter_turn {
         (image.height, image.width)
@@ -3021,159 +2799,25 @@ fn image_detail(
     } else {
         canvas = drag_handle(canvas, id, "auto", false);
     }
-    let mut toolbar = row()
-        .w_full()
-        .h(43.0)
-        .px(9.0)
-        .gap(5.0)
-        .center_y()
-        .fill(p.raised)
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
-        .child(icon_button(
-            p,
-            "zoom-out",
-            s.tr("缩小", "Zoom Out"),
-            28.0,
-            17.0,
-            |s| {
-                if let Some(preview) = &mut s.preview {
-                    zoom_image(preview, preview.zoom - 0.25);
-                }
-            },
-        ))
-        .child(label(
-            format!("{}%", (preview.zoom * 100.0).round() as i32),
-            11.0,
-            550.0,
-            p.secondary,
-        ))
-        .child(icon_button(
-            p,
-            "zoom-in",
-            s.tr("放大", "Zoom In"),
-            28.0,
-            17.0,
-            |s| {
-                if let Some(preview) = &mut s.preview {
-                    zoom_image(preview, preview.zoom + 0.25);
-                }
-            },
-        ))
-        .child(el().size(1.0, 21.0).fill(p.strong_border))
-        .child(icon_button(
-            p,
-            "rotate-left",
-            s.tr("向左旋转", "Rotate Left"),
-            28.0,
-            17.0,
-            |s| {
-                if let Some(preview) = &mut s.preview {
-                    preview.rotation = (preview.rotation - 1).rem_euclid(4);
-                    preview.pan = [0.0; 2];
-                }
-            },
-        ))
-        .child(icon_button(
-            p,
-            "rotate-right",
-            s.tr("向右旋转", "Rotate Right"),
-            28.0,
-            17.0,
-            |s| {
-                if let Some(preview) = &mut s.preview {
-                    preview.rotation = (preview.rotation + 1).rem_euclid(4);
-                    preview.pan = [0.0; 2];
-                }
-            },
-        ))
-        .child(
-            icon_button(
-                p,
-                "sync",
-                s.tr("复位图片", "Reset Image"),
-                28.0,
-                17.0,
-                |s| {
-                    if let Some(preview) = &mut s.preview {
-                        preview.zoom = 1.0;
-                        preview.rotation = 0;
-                        preview.pan = [0.0; 2];
-                    }
-                },
-            )
-            .disabled(preview.zoom == 1.0 && preview.rotation == 0),
-        )
-        .child(el().grow(1.0));
-    if preview.ocr_visible && preview.ocr.is_none() {
-        let caption = if preview.ocr_error {
-            s.tr("文字识别不可用", "Text recognition unavailable")
-        } else {
-            s.tr("正在识别文字…", "Recognizing text…")
-        };
-        toolbar = toolbar.child(
-            label(caption, 10.0, 500.0, p.muted)
-                .max_w(100.0)
-                .max_lines(1),
-        );
+    canvas
+}
+
+pub(super) fn image_tool(preview: &mut super::Preview, tool: &str) {
+    match tool {
+        "zoom-out" => zoom_image(preview, preview.zoom - 0.25),
+        "zoom-in" => zoom_image(preview, preview.zoom + 0.25),
+        "rotate-left" | "rotate-right" => {
+            preview.rotation =
+                (preview.rotation + if tool == "rotate-left" { -1 } else { 1 }).rem_euclid(4);
+            preview.pan = [0.; 2];
+        }
+        "sync" => {
+            preview.zoom = 1.;
+            preview.rotation = 0;
+            preview.pan = [0.; 2];
+        }
+        _ => {}
     }
-    toolbar = toolbar.child(drag_handle(
-        icon_control(
-            p,
-            "drag",
-            s.tr("拖出原图", "Drag Original"),
-            30.0,
-            17.0,
-            false,
-        ),
-        id,
-        "auto",
-        false,
-    ));
-    if side.is_some() {
-        toolbar = toolbar.child(icon_button(
-            p,
-            "close",
-            s.tr("关闭", "Close"),
-            28.,
-            17.,
-            State::close_preview,
-        ));
-    }
-    let mut view = col().w_full().child(toolbar).child(canvas);
-    if !preview.error.is_empty() {
-        view = view.child(
-            label(&preview.error, 12.0, 450.0, p.danger)
-                .wrap()
-                .padding(8.0),
-        );
-    }
-    if !preview.selection.is_empty() {
-        let copy = preview.selection.clone();
-        let paste = copy.clone();
-        let selection_tools = row()
-            .pin(None, None, Some(14.0), Some(14.0))
-            .center_y()
-            .gap(3.0)
-            .padding(4.0)
-            .radius(10.0)
-            .fill(p.raised)
-            .border(1.0, p.strong_border)
-            .shadow(6.0, 18.0, p.text.alpha(0.18))
-            .child(
-                button(p, s.tr("复制", "Copy"), false, !s.pasting, move |s| {
-                    s.copy_text(copy.clone())
-                })
-                .min_w(0.0),
-            )
-            .child(
-                button(p, s.tr("插入", "Insert"), true, !s.pasting, move |s| {
-                    s.paste_text(paste.clone())
-                })
-                .min_w(0.0),
-            );
-        view = view.child(selection_tools);
-    }
-    view
 }
 
 fn zoom_image(preview: &mut super::Preview, requested: f32) {

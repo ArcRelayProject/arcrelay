@@ -236,6 +236,13 @@ pub(super) struct RowPreview {
     pub html: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PreviewMenu {
+    Format,
+    Drag,
+    Image,
+}
+
 pub(super) struct Preview {
     pub item: Item,
     pub serial: u64,
@@ -255,11 +262,50 @@ pub(super) struct Preview {
     pub ocr_range: Option<(usize, usize)>,
     pub ocr_error: bool,
     pub drag_mode: &'static str,
-    pub format_menu: bool,
-    pub drag_menu: bool,
+    pub menu: Option<(PreviewMenu, usize)>,
 }
 
 impl Preview {
+    pub fn showing_source(&self) -> bool {
+        self.source_mode || self.text.as_ref().is_some_and(|text| text.render_limited)
+    }
+
+    pub fn choices(&self, menu: PreviewMenu) -> &'static [&'static str] {
+        match menu {
+            PreviewMenu::Format if self.text.as_ref().is_some_and(|t| t.render_limited) => {
+                &["text", "html", "markdown"]
+            }
+            PreviewMenu::Format => &["text", "html", "markdown", "source"],
+            PreviewMenu::Drag if self.item.kind == Kind::Html && self.selection.is_empty() => {
+                &["auto", "plain_text", "rich_text", "text_file"]
+            }
+            PreviewMenu::Drag => &["auto", "plain_text", "text_file"],
+            PreviewMenu::Image => &["zoom-out", "zoom-in", "rotate-left", "rotate-right", "sync"],
+        }
+    }
+
+    pub fn current_choice(&self, menu: PreviewMenu) -> &str {
+        match menu {
+            PreviewMenu::Format if self.source_mode => "source",
+            PreviewMenu::Format => self.text.as_ref().map_or("text", |t| t.format.as_str()),
+            PreviewMenu::Drag if self.drag_mode == "rich_text" && !self.selection.is_empty() => {
+                "plain_text"
+            }
+            PreviewMenu::Drag => self.drag_mode,
+            PreviewMenu::Image => "zoom-in",
+        }
+    }
+
+    pub fn open_menu(&mut self, menu: PreviewMenu) {
+        let current = self.current_choice(menu);
+        let active = self
+            .choices(menu)
+            .iter()
+            .position(|&v| v == current)
+            .unwrap_or(0);
+        self.menu = Some((menu, active));
+    }
+
     pub fn new(item: Item, serial: u64) -> Self {
         Self {
             loading: !item.sensitive,
@@ -280,8 +326,7 @@ impl Preview {
             ocr_range: None,
             ocr_error: false,
             drag_mode: "auto",
-            format_menu: false,
-            drag_menu: false,
+            menu: None,
         }
     }
 }

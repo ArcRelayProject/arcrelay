@@ -152,6 +152,8 @@ fn clipboard_window(
     // panel. On macOS open an independent window lazily and retire it on idle.
     #[cfg(not(target_os = "macos"))]
     let picker = picker.windowless();
+    #[cfg(target_os = "windows")]
+    let picker = picker.on_placement(|s, _, _| s.follow_side());
     let handle = picker.handle();
     let host = Host {
         label: "clipboard".into(),
@@ -422,8 +424,20 @@ fn route<S: Surface>(handle: AppHandle<S>) -> Deliver {
                     tx.handoff_drag_out(s.host().remote_drag(name, peer, share, path));
                 }
             }),
-            "native-order-out" => handle.hide(),
-            "native-order-front" => handle.show(),
+            "native-order-out" | "native-order-front" => {
+                // Pinned paste temporarily orders the picker out without
+                // ending the session. Windows has a separate preview HWND.
+                let front = name == "native-order-front";
+                #[cfg(target_os = "windows")]
+                handle.update_if(move |s, _| {
+                    s.host().label == "clipboard" && s.event(&name, payload)
+                });
+                if front {
+                    handle.show();
+                } else {
+                    handle.hide();
+                }
+            }
             "native-frame" => handle.update(move |_, tx| {
                 if let Ok(frame) = serde_json::from_value(payload) {
                     tx.instant();

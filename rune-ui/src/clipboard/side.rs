@@ -3,22 +3,66 @@
 #[cfg(target_os = "macos")]
 mod macos;
 
-use super::{State, view};
-use rune::{CloseResponse, SharedWindowSpec, Tx, WindowHandle, WindowOptions};
+use super::{Item, Kind, State, view};
+#[cfg(target_os = "windows")]
+use crate::protocol::Request as HostRequest;
+use rune::{CloseResponse, SharedWindowSpec, Tx, WindowHandle, WindowOptions, WindowPlacement};
 use serde_json::json;
+#[cfg(target_os = "windows")]
+use std::sync::{Arc, mpsc::Sender};
 
-pub(super) const TIP: f32 = 12.;
+const GAP: f32 = 8.;
 const MARGIN: f32 = 8.;
-const MIN: [f32; 2] = [446., 360.];
+const MIN: [f32; 2] = [352., 284.];
 const DEFAULT: [f32; 2] = [660., 580.];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Placement {
     pub frame: [f32; 4],
     pub left: bool,
-    pub arrow: f32,
+    scale: f32,
     limit: [f32; 2],
-    top_offset: f32,
+}
+
+impl Placement {
+    fn physical_bounds(self) -> ((i32, i32), (u32, u32)) {
+        let [x, y, w, h] = self.frame.map(|v| (v * self.scale).round());
+        ((x as i32, y as i32), (w as u32, h as u32))
+    }
+
+    fn matches(self, pos: WindowPlacement) -> bool {
+        let (origin, size) = self.physical_bounds();
+        pos.content_position == origin && pos.content_size == size
+    }
+
+    fn apply(self, handle: &WindowHandle) {
+        if cfg!(target_os = "windows")
+            && handle
+                .scale()
+                .is_some_and(|scale| scale as f32 != self.scale)
+        {
+            // set_frame uses the window's current scale. Move in physical
+            // pixels first; on_placement finishes the resize at the new DPI.
+            handle.set_position(self.physical_bounds().0);
+        } else {
+            handle.set_frame(self.frame, None);
+        }
+    }
+}
+
+fn preferred_size(item: &Item, saved: Option<[f32; 2]>) -> [f32; 2] {
+    if let Some(saved) = saved {
+        return saved;
+    }
+    // Use the history metadata so the window opens at its final height,
+    // even while the full document or file list is still loading.
+    let height = match item.kind {
+        _ if item.sensitive => MIN[1],
+        Kind::Text | Kind::Html if item.character_count.is_some_and(|n| n <= 160) => 320.,
+        Kind::Files => (180. + item.item_count as f32 * 46.).clamp(MIN[1], DEFAULT[1]),
+        _ => DEFAULT[1],
+    };
+    [DEFAULT[0], height]
 }
 
 // Keep the current side while it fits. On narrow screens, require a
@@ -42,14 +86,16 @@ fn choose_left(before: f32, after: f32, width: f32, current: Option<bool>) -> bo
 fn place(
     panel: [f32; 4],
     screen: [f32; 4],
-    row: f32,
+    scale: f32,
     preferred: [f32; 2],
     current: Option<bool>,
 ) -> Option<Placement> {
     let [x, y, w, _] = panel;
     let [sx, sy, sw, sh] = screen;
-    let before = x - sx - MARGIN;
-    let after = sx + sw - (x + w) - MARGIN;
+    let left_edge = (x - GAP).min(sx + sw - MARGIN);
+    let right_edge = (x + w + GAP).max(sx + MARGIN);
+    let before = left_edge - sx - MARGIN;
+    let after = sx + sw - right_edge - MARGIN;
     let left = choose_left(before, after, preferred[0].max(MIN[0]), current);
     let limit = [
         (if left { before } else { after }).floor(),
@@ -60,46 +106,45 @@ fn place(
     }
     let width = preferred[0].clamp(MIN[0], limit[0]);
     let height = preferred[1].clamp(MIN[1], limit[1]);
-    let anchor = y + row;
-    let px = if left { x - width } else { x + w };
-    // Keep the surface stationary while the arrow can follow the row.
-    let py = (y + 12.)
-        .clamp(anchor - height + 23., anchor - 23.)
-        .clamp(sy + MARGIN, sy + sh - height - MARGIN)
-        .round();
+    let px = if left { left_edge - width } else { right_edge };
+    let py = sy + (y - sy).clamp(MARGIN, sh - height - MARGIN);
     Some(Placement {
         frame: [px, py, width, height],
-        top_offset: py - y,
         left,
-        arrow: (anchor - py).clamp(23., height - 23.).round(),
+        scale,
         limit,
     })
 }
 
-fn already_placed(handle: &WindowHandle, frame: [f32; 4]) -> bool {
-    if !cfg!(target_os = "macos") {
-        return false;
+fn place_for_window(
+    pos: WindowPlacement,
+    preferred: [f32; 2],
+    current: Option<bool>,
+) -> Option<Placement> {
+    // Take both rectangles from one native snapshot. In particular, Windows
+    // desktop origins are physical pixels even on a mixed-DPI desktop.
+    let ((sx, sy), (sw, sh)) = pos.work_area?;
+    let scale = pos.scale as f32;
+    if !scale.is_finite() || scale <= 0. {
+        return None;
     }
-    let Some(pos) = handle.placement() else {
-        return false;
-    };
     let (x, y) = pos.content_position;
     let (w, h) = pos.content_size;
-    [x as f32, y as f32, w as f32, h as f32]
-        .into_iter()
-        .zip(frame)
-        .all(|(actual, desired)| (actual / pos.scale as f32 - desired).abs() < 0.75)
+    let panel = [x as f32, y as f32, w as f32, h as f32].map(|v| v / scale);
+    let screen = [sx as f32, sy as f32, sw as f32, sh as f32].map(|v| v / scale);
+    place(panel, screen, scale, preferred, current)
 }
 
 #[derive(Default)]
 pub(super) struct Side {
     #[cfg(target_os = "macos")]
     movement: Option<macos::Movement>,
+    #[cfg(target_os = "windows")]
+    registration: Option<Arc<Sender<HostRequest>>>,
     handle: Option<WindowHandle>,
     preferred: Option<[f32; 2]>,
     resized: bool,
     pub placement: Option<Placement>,
-    pub list_y: f32,
     pub fallback: bool,
     picker_focus: bool,
     focus: bool,
@@ -131,38 +176,23 @@ impl State {
     }
 
     fn desired_side(&self) -> Option<Placement> {
-        let id = self.preview.as_ref()?.item.id;
-        let layout = self.layout();
-        let i = layout.index(id)?;
-        let mid = (layout.top(i) + layout.top(i + 1) - 8.) / 2. - self.scroll;
-        let row = self.side.list_y + mid.clamp(0., self.list_height());
-        let parent = self.host.native.borrow();
-        let window = parent.as_ref()?;
-        let pos = window.placement()?;
-        let display = window.display()?;
-        let ((sx, sy), (sw, sh)) = display.work_area();
-        let d = pos.scale as f32;
-        let (x, y) = pos.content_position;
-        let (w, h) = pos.content_size;
-        let panel = [x as f32, y as f32, w as f32, h as f32].map(|v| v / d);
-        let screen = [sx as f32, sy as f32, sw as f32, sh as f32].map(|v| v / display.scale as f32);
+        let item = &self.preview.as_ref()?.item;
+        let pos = self.host.native.borrow().as_ref()?.placement()?;
+        let current = self.side.placement.map(|place| place.left);
         #[cfg(target_os = "macos")]
-        let current = self.side.movement.as_ref().map(macos::Movement::left);
-        #[cfg(not(target_os = "macos"))]
-        let current = None;
-        place(
-            panel,
-            screen,
-            row,
-            self.side.preferred.unwrap_or(DEFAULT),
-            current,
-        )
+        let current = self
+            .side
+            .movement
+            .as_ref()
+            .map(macos::Movement::left)
+            .or(current);
+        place_for_window(pos, preferred_size(item, self.side.preferred), current)
     }
 
     fn set_side(&mut self, next: Placement) {
         #[cfg(target_os = "macos")]
         if let Some(movement) = &self.side.movement {
-            movement.update(next);
+            movement.update(next.left);
         }
         let previous = self.side.placement.replace(next);
         if previous.map(|p| p.frame[2]) != Some(next.frame[2]) {
@@ -171,11 +201,9 @@ impl State {
     }
 
     fn reflow_preview(&mut self) {
-        if self
-            .preview
-            .as_ref()
-            .is_some_and(|p| p.text.is_some() && !p.source_mode)
-        {
+        if self.preview.as_ref().is_some_and(|p| {
+            !p.showing_source() && p.text.as_ref().is_some_and(|t| t.safe_html.is_some())
+        }) {
             self.clear_preview_selection();
             self.render_preview();
         }
@@ -197,7 +225,8 @@ impl State {
         let options = WindowOptions::default()
             .borderless(true)
             .transparent(true)
-            .resizable(true)
+            // Only the outside grip can resize this anchored window.
+            .resizable(false)
             .always_on_top(cfg!(target_os = "windows"))
             .min_size((MIN[0], MIN[1]))
             .macos(|native| native.nonactivating_panel(true).shadow(true))
@@ -214,8 +243,6 @@ impl State {
             (w, h),
             view::side_window,
         )
-        .options(options)
-        .logical_position((x.into(), y.into()))
         .open_inactive()
         .on_key(State::key)
         .on_focus(|s, focused, _| s.panel_focus(true, focused))
@@ -224,6 +251,24 @@ impl State {
             CloseResponse::Defer
         })
         .on_open_failed(|s, _, _| s.fallback_side());
+        let spec = if cfg!(target_os = "windows") {
+            // Initial logical positions resolve at the default display's DPI.
+            let (origin, size) = next.physical_bounds();
+            spec.options(options.position(origin).physical_size(size))
+                .on_placement(|s, pos, tx| {
+                    // A cross-monitor move may have applied the OS-suggested
+                    // frame. Finish the resize once the new DPI is active.
+                    if let (Some(handle), Some(target)) = (&s.side.handle, s.side.placement)
+                        && tx.window_key() == Some(handle.key())
+                        && !target.matches(pos)
+                    {
+                        target.apply(handle);
+                    }
+                    false
+                })
+        } else {
+            spec.options(options).logical_position((x.into(), y.into()))
+        };
         #[cfg(target_os = "macos")]
         let spec = {
             let picker = self.host.native.borrow().clone();
@@ -231,6 +276,25 @@ impl State {
                 if let Some(picker) = &picker {
                     macos::attach(picker, preview);
                 }
+            })
+        };
+        #[cfg(target_os = "windows")]
+        let spec = {
+            // Register before the first frame. A late creation callback for a
+            // dismissed preview must not overwrite its replacement.
+            self.side.registration = self.host.requests.clone().map(Arc::new);
+            let registration = self.side.registration.as_ref().map(Arc::downgrade);
+            spec.on_created(move |preview| {
+                let Some(tx) = registration.as_ref().and_then(|r| r.upgrade()) else {
+                    return;
+                };
+                let _ = preview.with_raw_handle(|raw| {
+                    if let rune::raw_window_handle::RawWindowHandle::Win32(w) = raw.as_raw() {
+                        let _ = tx.send(HostRequest::ClipboardPreview {
+                            hwnd: Some(w.hwnd.get()),
+                        });
+                    }
+                });
             })
         };
         let handle = tx.open_shared_window(spec);
@@ -242,7 +306,7 @@ impl State {
                 .native
                 .borrow()
                 .clone()
-                .and_then(|picker| macos::Movement::observe(picker, handle.clone(), next));
+                .and_then(|picker| macos::Movement::observe(picker, handle.clone(), next.left));
         }
         self.side.handle = Some(handle);
         self.set_side(next);
@@ -277,7 +341,7 @@ impl State {
         self.follow_side()
     }
 
-    pub(super) fn follow_side(&mut self) -> bool {
+    pub(crate) fn follow_side(&mut self) -> bool {
         let Some(handle) = &self.side.handle else {
             return false;
         };
@@ -296,10 +360,9 @@ impl State {
         if old.map(|p| p.limit) != Some(next.limit) {
             handle.set_size_limits(Some((MIN[0], MIN[1])), Some(next.limit.into()));
         }
-        // A native child has already translated with its parent. Don't enqueue
-        // a stale absolute position during the next UI turn.
-        if old.map(|p| p.frame) != Some(next.frame) && !already_placed(handle, next.frame) {
-            handle.set_frame(next.frame, None);
+        // An AppKit child may already have moved with its parent.
+        if !(cfg!(target_os = "macos") && handle.placement().is_some_and(|p| next.matches(p))) {
+            next.apply(handle);
         }
         self.set_side(next);
         true
@@ -311,38 +374,42 @@ impl State {
         let Some(place) = self.side.placement else {
             return;
         };
-        let scale = self.scale.max(1.);
-        let (x, y) = drag.screen_point().map_or((drag.dx, drag.dy), |(x, y)| {
-            (x as f32 / scale, y as f32 / scale)
-        });
         if drag.phase == rune::Phase::Down {
-            drag.set_data_rect([x, y, place.frame[2], place.frame[3]]);
+            let (x, y) = drag.screen_point().unwrap_or_default();
+            drag.data = place.scale;
+            drag.set_data_xy(self.side.preferred.unwrap_or_default());
+            drag.set_data_rect([x as f32, y as f32, place.frame[2], place.frame[3]]);
+            return;
+        }
+        if drag.cancelled() {
+            let saved = drag.data_xy();
+            self.side.preferred = (saved != [0.; 2]).then_some(saved);
+            self.side.resized &= self.side.preferred.is_some();
+            self.follow_side();
             return;
         }
         let [start_x, start_y, w, h] = drag.data_rect();
-        let (dx, dy) = if drag.cancelled() {
-            (0., 0.)
-        } else {
-            (x - start_x, y - start_y)
-        };
+        let (dx, dy) = drag.screen_point().map_or((drag.dx, drag.dy), |(x, y)| {
+            (
+                (x as f32 - start_x) / drag.data,
+                (y as f32 - start_y) / drag.data,
+            )
+        });
         self.side_resized(
             (w + if place.left { -dx } else { dx }).clamp(MIN[0], place.limit[0]),
             (h + dy).clamp(MIN[1], place.limit[1]),
         );
     }
 
-    pub(super) fn side_resized(&mut self, width: f32, height: f32) {
+    fn side_resized(&mut self, width: f32, height: f32) {
         let Some(old) = self.side.placement else {
             return;
         };
-        if width < MIN[0] - 1. || height < MIN[1] - 1. {
-            return;
-        }
         let [_, _, w, h] = old.frame;
         if (width - w).abs() < 1. && (height - h).abs() < 1. {
             return;
         }
-        let mut size = self.side.preferred.unwrap_or(DEFAULT);
+        let mut size = self.side.preferred.unwrap_or([w, h]);
         if (width - w).abs() >= 1. {
             size[0] = width.round();
         }
@@ -352,6 +419,15 @@ impl State {
         self.side.preferred = Some(size);
         self.side.resized = true;
         self.follow_side();
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(super) fn order_side(&self, visible: bool) {
+        if self.visible
+            && let Some(handle) = &self.side.handle
+        {
+            handle.set_visible(visible);
+        }
     }
 
     pub(super) fn drop_side(&mut self) {
@@ -369,10 +445,15 @@ impl State {
         {
             self.side.movement = None;
         }
+        #[cfg(target_os = "windows")]
+        if let Some(tx) = self.side.registration.take() {
+            let _ = tx.send(HostRequest::ClipboardPreview { hwnd: None });
+        }
         self.side.placement = None;
         self.side.fallback = false;
         if let Some(handle) = self.side.handle.take() {
-            if self.side.focus
+            if !cfg!(target_os = "windows")
+                && self.side.focus
                 && self.visible
                 && let Some(parent) = self.host.native.borrow().as_ref()
             {
@@ -387,39 +468,119 @@ impl State {
 }
 
 #[cfg(test)]
-mod tests {
+mod placement_tests {
     use super::*;
 
     #[test]
     fn switch_only_when_the_current_side_runs_out_of_space() {
         let screen = [0., 30., 1920., 962.];
-        let at = |x, left| place([x, 80., 540., 760.], screen, 150., DEFAULT, Some(left)).unwrap();
-        assert!(!at(712., false).left);
-        let flipped = at(713., false);
+        let at = |x, left| place([x, 80., 540., 760.], screen, 1., DEFAULT, Some(left)).unwrap();
+        assert!(!at(704., false).left);
+        let flipped = at(705., false);
         assert!(flipped.left);
-        assert_eq!(flipped.frame[0], 53.);
-        assert!(at(668., true).left);
-        assert!(!at(667., true).left);
-        assert_eq!(at(667., true).frame[0], 1207.);
+        assert_eq!(flipped.frame[0], 37.);
+        assert!(at(676., true).left);
+        assert!(!at(675., true).left);
+        assert_eq!(at(675., true).frame[0], 1223.);
         assert!(!choose_left(601., 599., 660., Some(false)));
         assert!(choose_left(599., 601., 660., Some(true)));
         assert!(choose_left(620., 580., 660., Some(false)));
-        assert!(choose_left(450., 444., 660., Some(false)));
+        assert!(choose_left(356., 350., 660., Some(false)));
     }
 
     #[test]
-    fn anchor_moves_before_window_moves_and_stays_in_work_area() {
+    fn preview_aligns_with_the_picker_and_stays_in_the_work_area() {
         let screen = [0., 32., 1920., 944.];
-        let panel = [64., 50., 540., 820.];
-        let top = place(panel, screen, 160., DEFAULT, None).unwrap();
-        let next = place(panel, screen, 260., DEFAULT, None).unwrap();
+        let at = |y| place([64., y, 540., 820.], screen, 2., DEFAULT, None).unwrap();
+        let top = at(50.);
         assert!(!top.left);
-        assert_eq!(top.frame[0], 604.);
-        assert_eq!(top.frame, next.frame);
-        assert_eq!(top.arrow + 100., next.arrow);
-        let bottom = place(panel, screen, 730., DEFAULT, None).unwrap();
-        assert_eq!(bottom.frame[1] + bottom.arrow, 780.);
-        assert!(bottom.frame[1] + bottom.frame[3] <= 968.);
+        assert_eq!(top.frame, [612., 50., 660., 580.]);
+        assert_eq!(at(10.).frame[1], 40.);
+        let bottom = at(730.);
+        assert_eq!(bottom.frame[1] + bottom.frame[3], 968.);
+    }
+
+    #[test]
+    fn physical_placement_uses_the_pickers_dpi_on_either_display() {
+        let left = WindowPlacement {
+            content_position: (-1110, 90),
+            content_size: (810, 1140),
+            scale: 1.5,
+            work_area: Some(((-2880, 48), (2880, 1392))),
+            ..Default::default()
+        };
+        let first = place_for_window(left, DEFAULT, None).unwrap();
+        assert_eq!(first.physical_bounds(), ((-2112, 90), (990, 870)));
+        let right = WindowPlacement {
+            content_position: (2525, 125),
+            content_size: (675, 950),
+            scale: 1.25,
+            work_area: Some(((2400, 0), (2400, 1350))),
+            ..Default::default()
+        };
+        let moved = place_for_window(right, DEFAULT, Some(first.left)).unwrap();
+        assert_eq!(moved.physical_bounds(), ((3210, 125), (825, 725)));
+        assert!(moved.matches(WindowPlacement {
+            content_position: (3210, 125),
+            content_size: (825, 725),
+            ..right
+        }));
+    }
+
+    #[test]
+    fn automatic_height_uses_metadata_until_the_user_resizes() {
+        let mut item = Item {
+            character_count: Some(160),
+            ..Item::default()
+        };
+        assert_eq!(preferred_size(&item, None), [660., 320.]);
+        item.character_count = Some(800);
+        assert_eq!(preferred_size(&item, None), DEFAULT);
+        item.kind = Kind::Image;
+        assert_eq!(preferred_size(&item, None), DEFAULT);
+        item.kind = Kind::Files;
+        item.item_count = 1;
+        assert_eq!(preferred_size(&item, None)[1], MIN[1]);
+        item.item_count = 5;
+        assert_eq!(preferred_size(&item, None)[1], 410.);
+        item.item_count = 128;
+        assert_eq!(preferred_size(&item, None), DEFAULT);
+        item.sensitive = true;
+        assert_eq!(preferred_size(&item, None)[1], MIN[1]);
+        assert_eq!(preferred_size(&item, Some([426., 388.])), [426., 388.]);
+    }
+
+    #[test]
+    fn narrow_display_fits_the_minimum_with_a_gap_on_both_edges() {
+        let panel = [0., 0., 420., 560.];
+        let fit = |width| place(panel, [0., 0., width, 720.], 1., DEFAULT, None);
+        assert_eq!(fit(788.).unwrap().frame, [428., 8., 352., 580.]);
+        assert!(fit(787.).is_none());
+    }
+
+    #[test]
+    fn only_a_grip_resize_persists_the_requested_dimensions() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut state = State::default();
+        state.host.requests = Some(tx);
+        let short = place(
+            [48., 80., 420., 700.],
+            [0., 0., 1540., 900.],
+            1.,
+            [660., 320.],
+            None,
+        );
+        state.side.placement = short;
+        state.drop_side();
+        assert!(rx.try_recv().is_err());
+        state.side.placement = short;
+        state.side_resized(520., 320.);
+        state.drop_side();
+        let crate::protocol::Request::Call { command, args, .. } = rx.try_recv().unwrap() else {
+            panic!("expected to save preview dimensions");
+        };
+        assert_eq!(command, "native_clipboard_preview_size");
+        assert_eq!(args, json!({"width": 520., "height": 320.}));
     }
 
     #[test]
@@ -427,12 +588,12 @@ mod tests {
         let screen = [-1440., -100., 1440., 860.];
         let panel = [-624., -80., 540., 800.];
         let saved = [880., 910.];
-        let left = place(panel, screen, 142., saved, None).unwrap();
+        let left = place(panel, screen, 1., saved, None).unwrap();
         assert!(left.left);
-        assert_eq!(left.frame, [-1432., -92., 808., 844.]);
-        assert_eq!(left.frame[0] + left.frame[2], panel[0]);
+        assert_eq!(left.frame, [-1432., -92., 800., 844.]);
+        assert_eq!(left.frame[0] + left.frame[2] + GAP, panel[0]);
         assert_eq!(
-            place(panel, [-1920., -100., 1920., 1080.], 142., saved, None)
+            place(panel, [-1920., -100., 1920., 1080.], 1., saved, None)
                 .unwrap()
                 .frame[2..],
             saved
@@ -441,7 +602,7 @@ mod tests {
             place(
                 [330., 0., 540., 700.],
                 [0., 0., 1200., 800.],
-                150.,
+                1.,
                 DEFAULT,
                 None
             )
@@ -470,3 +631,6 @@ mod tests {
         assert_eq!(states, [true, true, true, false]);
     }
 }
+
+#[cfg(all(test, feature = "headless"))]
+mod tests;

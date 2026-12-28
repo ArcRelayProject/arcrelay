@@ -266,6 +266,31 @@ fn continuous_paste_passes_selection_order_and_exact_record_previews() {
 }
 
 #[test]
+fn windows_navigation_space_ignores_repeats_and_stale_sessions() {
+    let (mut state, _requests) = picker();
+    state.items = vec![decode_reply(item(1)).unwrap()];
+    state.selected = Some(1);
+    state.navigation_generation = 7;
+    let space = |state: &mut State, generation: u64, repeat: bool| {
+        state.event(
+            "clipboard-navigation-key",
+            json!({"key":" ", "code":"Space", "generation":generation, "repeat":repeat}),
+        );
+    };
+    space(&mut state, 6, false);
+    assert!(state.preview.is_none());
+    space(&mut state, 7, false);
+    space(&mut state, 7, true);
+    assert_eq!(state.preview.as_ref().unwrap().item.id, 1);
+    space(&mut state, 7, false);
+    assert!(state.preview.is_none());
+    assert!(state.visible);
+    state.event("clipboard-navigation-paused", Value::Null);
+    space(&mut state, 7, false);
+    assert!(state.preview.is_none());
+}
+
+#[test]
 fn empty_search_space_previews_and_navigation_ignores_late_results() {
     let (mut s, requests) = picker();
     s.items = (1..=3).map(|id| decode_reply(item(id)).unwrap()).collect();

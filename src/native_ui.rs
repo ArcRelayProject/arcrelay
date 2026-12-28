@@ -376,6 +376,10 @@ fn request(app: &DesktopHost, req: Request) -> crate::host::Result<()> {
                 });
             }
         }
+        #[cfg(target_os = "windows")]
+        Request::ClipboardPreview { hwnd } => {
+            crate::windowing::clipboard_windows::register_preview(hwnd);
+        }
         Request::Quit => app.exit(0),
     }
     Ok(())

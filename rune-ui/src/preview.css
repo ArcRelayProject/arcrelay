@@ -10,7 +10,7 @@
 }
 html, body { margin: 0; padding: 0; color: var(--text); background: var(--background); }
 body { font: 12px/1.45 system-ui, sans-serif; overflow-wrap: anywhere; }
-body.detail { font-size: 14px; line-height: 1.6; }
+body.detail { font-size: 15px; line-height: 1.67; }
 body > :first-child { margin-top: 0; }
 body > :last-child { margin-bottom: 0; }
 .row :is(h1,h2,h3,h4,h5,h6) { margin: 0 0 5px; font-size: 13px; font-weight: 650; line-height: 1.35; }

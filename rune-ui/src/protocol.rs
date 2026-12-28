@@ -46,6 +46,12 @@ pub enum Request {
         window: String,
         focused: bool,
     },
+    // Keep preview registration and removal in pipe order, even when a
+    // second preview opens before the first window has finished closing.
+    #[cfg(target_os = "windows")]
+    ClipboardPreview {
+        hwnd: Option<isize>,
+    },
     Quit,
 }
 
