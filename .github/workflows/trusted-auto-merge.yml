@@ -1,9 +1,7 @@
 name: Trusted maintainer auto-merge
 
 on:
-  pull_request_target:
-    branches: [main]
-    types: [opened, synchronize, reopened, ready_for_review, edited]
+  # Keep privileged work on the default branch after the checks finish.
   workflow_run:
     workflows: [CI, CLA, CodeQL, Dependency review]
     types: [completed]

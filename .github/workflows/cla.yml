@@ -1,7 +1,8 @@
 name: CLA
 
 on:
-  pull_request_target:
+  # Validate event metadata only. This check needs no write token or secrets.
+  pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review]
 
 permissions:
