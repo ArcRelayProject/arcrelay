@@ -1048,18 +1048,18 @@ async fn system_gesture_requires_current_owner_epoch_and_negotiated_capabilities
     };
     let other = ServiceInstanceId::parse("another-controller").unwrap();
     assert!(matches!(
-        runtime.handle_input(other, batch.clone()),
+        runtime.handle_input(other, batch.clone(), None),
         Err(RuntimeError::WrongPeer)
     ));
     let mut stale = batch.clone();
     stale.header.as_mut().unwrap().control_epoch = 6;
     assert!(matches!(
-        runtime.handle_input(peer.clone(), stale),
+        runtime.handle_input(peer.clone(), stale, None),
         Err(RuntimeError::Control(_))
     ));
     // Even a valid session may not inject without a new peer's explicit opt-in.
     assert!(matches!(
-        runtime.handle_input(peer, batch),
+        runtime.handle_input(peer, batch, None),
         Err(RuntimeError::InvalidInput(_))
     ));
     assert!(!runtime.system_gesture_route_is_current(0));
@@ -1137,18 +1137,22 @@ async fn consumer_keys_require_owner_epoch_whitelist_and_display_capabilities() 
         ..Default::default()
     };
     assert!(matches!(
-        runtime.handle_input(ServiceInstanceId::parse("other").unwrap(), batch(0xe9)),
+        runtime.handle_input(
+            ServiceInstanceId::parse("other").unwrap(),
+            batch(0xe9),
+            None
+        ),
         Err(RuntimeError::WrongPeer)
     ));
     let mut stale = batch(0xe9);
     stale.header.as_mut().unwrap().control_epoch = 6;
     assert!(matches!(
-        runtime.handle_input(peer.clone(), stale),
+        runtime.handle_input(peer.clone(), stale, None),
         Err(RuntimeError::Control(_))
     ));
     // An old peer does not opt in, even if the local OS supports the key.
     assert!(matches!(
-        runtime.handle_input(peer.clone(), batch(0xe9)),
+        runtime.handle_input(peer.clone(), batch(0xe9), None),
         Err(RuntimeError::InvalidInput(_))
     ));
     write(&runtime.remote_capabilities).insert(
@@ -1161,11 +1165,11 @@ async fn consumer_keys_require_owner_epoch_whitelist_and_display_capabilities() 
     // Neither an unknown consumer key nor brightness for an unsupported display
     // may reach native injection. These tests never change system settings.
     assert!(matches!(
-        runtime.handle_input(peer.clone(), batch(0x30)),
+        runtime.handle_input(peer.clone(), batch(0x30), None),
         Err(RuntimeError::InvalidInput(_))
     ));
     assert!(matches!(
-        runtime.handle_input(peer.clone(), batch(0x6f)),
+        runtime.handle_input(peer.clone(), batch(0x6f), None),
         Err(RuntimeError::InvalidInput(_))
     ));
     let old_generation = runtime.consumer_generation.load(Ordering::Acquire);

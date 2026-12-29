@@ -8,8 +8,8 @@
   import { SubscriptionScope } from "./subscriptions";
   import { onMount, tick } from "svelte";
   import { parseTrayDestination } from "./trayNavigation";
-  import type { UnlistenFn } from "@tauri-apps/api/event";
-  import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+  type UnlistenFn = () => void;
+
   import { Checkbox, Dialog } from "bits-ui";
   import {
     AppWindow,
@@ -63,8 +63,6 @@
   import BrandLogo from "./BrandLogo.svelte";
   import ActionIcon from "./ActionIcon.svelte";
   import ActionsFeature from "./features/actions/ActionsFeature.svelte";
-  import PrivacyFeature from "./features/privacy/PrivacyFeature.svelte";
-  import SettingsView from "./features/settings/SettingsView.svelte";
   import InstalledAppIcon from "./InstalledAppIcon.svelte";
   import { bridge } from "./bridge";
   import { setLanguage, translate } from "./i18n";
@@ -227,6 +225,14 @@
   let AutomationPage: typeof import("./AutomationPage.svelte").default | undefined;
   let InputSharingPage:
     typeof import("./features/input-sharing/InputSharingPage.svelte").default | undefined;
+  let PrivacyFeature: typeof import("./features/privacy/PrivacyFeature.svelte").default | undefined;
+  const loadPrivacyFeature = createCachedLoader(
+    async () => (await import("./features/privacy/PrivacyFeature.svelte")).default,
+  );
+  let SettingsView: typeof import("./features/settings/SettingsView.svelte").default | undefined;
+  const loadSettingsView = createCachedLoader(
+    async () => (await import("./features/settings/SettingsView.svelte")).default,
+  );
   let lazyPageErrors: Partial<Record<Page, string>> = {};
   const loadNotificationsPage = createCachedLoader(
     async () => (await import("./NotificationsPage.svelte")).default,
@@ -282,16 +288,14 @@
     let modulesObserved = false;
     void (async () => {
       try {
-        await scope.add(
-          bridge.onAppSettingsChanged((settings) => {
-            if (settings.revision >= appSettings.revision) {
-              appSettings = settings;
-              applyAppearance(settings);
-            }
-          }),
-        );
         await Promise.all(
           [
+            bridge.onAppSettingsChanged((settings) => {
+              if (settings.revision >= appSettings.revision) {
+                appSettings = settings;
+                applyAppearance(settings);
+              }
+            }),
             bridge.onState((state) => applySnapshot(state)),
             bridge.onRuntimeModules((modules) => {
               modulesObserved = true;
@@ -338,16 +342,22 @@
         if (disposed) {
           return;
         }
-        const [initialState, settings, maximized, updateStatus] = await Promise.all([
+        // Update metadata is independent of the first usable view. A newer
+        // event or manual check takes precedence over a late startup reply.
+        void bridge
+          .getAppUpdateStatus()
+          .then((status) => {
+            if (!disposed) appUpdateStatus ??= status;
+          })
+          .catch((error) => {
+            if (!disposed && !appUpdateStatus) showToast(errorMessage(error), "error");
+          });
+        const [initialState, settings, maximized] = await Promise.all([
           bridge.getBootstrapState(),
           bridge.getAppSettings(),
           bridge.isWindowMaximized(),
-          bridge.getAppUpdateStatus().catch((error) => {
-            showToast(errorMessage(error), "error");
-            return null;
-          }),
         ]);
-        appUpdateStatus = updateStatus;
+        if (disposed) return;
         void bridge
           .getRuntimeModules()
           .then((modules) => {
@@ -369,24 +379,22 @@
           appSettings.theme === "system" && applyAppearance(appSettings);
         appearanceMedia.addEventListener("change", handleSystemThemeChange);
         windowMaximized = maximized;
-        await consumeTrayNavigation();
-        const pendingTransferRequest = await bridge.takePendingTransferRequest();
+        // Read pending requests together but retain tray → transfer → share
+        // navigation order, even if the host replies in a different order.
+        const [, pendingTransferRequest, pendingSystemShares] = await Promise.all([
+          consumeTrayNavigation(),
+          bridge.takePendingTransferRequest().catch((error) => {
+            showToast(errorMessage(error), "error");
+            return null;
+          }),
+          bridge.listSystemShareRequests().catch((error) => {
+            showToast(errorMessage(error), "error");
+            return [];
+          }),
+        ]);
+        if (disposed) return;
         if (pendingTransferRequest) openTransferRequest(pendingTransferRequest);
-        const pendingSystemShares = await bridge.listSystemShareRequests();
         for (const request of pendingSystemShares) openSystemShareRequest(request);
-        if ("__TAURI_INTERNALS__" in window) {
-          const currentWindow = getCurrentWebviewWindow();
-          await scope.add(
-            currentWindow.onResized(async () => {
-              windowMaximized = await bridge.isWindowMaximized();
-            }),
-          );
-          await scope.add(
-            currentWindow.onFocusChanged(({ payload }) => {
-              windowFocused = payload;
-            }),
-          );
-        }
       } catch (error) {
         showToast(errorMessage(error), "error");
       } finally {
@@ -931,6 +939,12 @@
   async function ensureLazyPage(target: Page) {
     try {
       switch (target) {
+        case "settings":
+          SettingsView ??= await loadSettingsView();
+          break;
+        case "privacy":
+          PrivacyFeature ??= await loadPrivacyFeature();
+          break;
         case "notifications":
           NotificationsPage ??= await loadNotificationsPage();
           break;
@@ -1020,22 +1034,21 @@
 >
   <header
     class="custom-titlebar"
-    data-tauri-drag-region
     role="toolbar"
     aria-label={uiTranslate("窗口标题栏", $uiLanguage)}
     tabindex="-1"
     on:dblclick={toggleWindowMaximize}
   >
-    <div class="titlebar-leading" data-tauri-drag-region>
+    <div class="titlebar-leading">
       {#if windowPlatform !== "macos"}
-        <div class="titlebar-app-identity" data-tauri-drag-region>
+        <div class="titlebar-app-identity">
           <span class="titlebar-app-mark"><BrandLogo size={16} /></span>
           <span>ArcRelay</span>
         </div>
       {/if}
     </div>
 
-    <div class="titlebar-main" data-tauri-drag-region>
+    <div class="titlebar-main">
       {#if windowPlatform !== "macos"}
         <div class="windows-window-controls" aria-label={uiTranslate("窗口控制", $uiLanguage)}>
           <button
@@ -1249,15 +1262,24 @@
         </main>
       {/if}
     {:else if page === "privacy"}
-      <PrivacyFeature
-        {snapshot}
-        language={appSettings.language}
-        notify={showToast}
-        confirm={requestConfirmation}
-        onSnapshot={applySnapshot}
-      />
-    {:else}
-      <SettingsView
+      {#if PrivacyFeature}
+        <svelte:component
+          this={PrivacyFeature}
+          {snapshot}
+          language={appSettings.language}
+          notify={showToast}
+          confirm={requestConfirmation}
+          onSnapshot={applySnapshot}
+        />
+      {:else}
+        <main class="loading-state">
+          <span class="loading-spinner"></span>
+          {#if lazyPageErrors.privacy}<p>{lazyPageErrors.privacy}</p>{/if}
+        </main>
+      {/if}
+    {:else if SettingsView}
+      <svelte:component
+        this={SettingsView}
         {snapshot}
         bind:settingsTab
         {appSettings}
@@ -1302,6 +1324,11 @@
         {confirmForgetPairedDevice}
         {confirmQuitApp}
       />
+    {:else}
+      <main class="loading-state">
+        <span class="loading-spinner"></span>
+        {#if lazyPageErrors.settings}<p>{lazyPageErrors.settings}</p>{/if}
+      </main>
     {/if}
   </div>
 </div>

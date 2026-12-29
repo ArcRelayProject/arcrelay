@@ -1,29 +1,26 @@
 use super::{MaskStyle, NativeWindow};
+use crate::host::DesktopHost;
 use core_graphics::display::{CGDirectDisplayID, CGDisplayRegisterReconfigurationCallback};
 use objc2::rc::Retained;
 use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSBackingStoreType, NSColor, NSFont, NSImage, NSImageScaling,
-    NSImageView, NSNormalWindowLevel, NSPanel, NSTextAlignment, NSTextField, NSView,
-    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowStyleMask, NSWorkspace,
-    NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidHideApplicationNotification,
-    NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidTerminateApplicationNotification,
-    NSWorkspaceDidUnhideApplicationNotification,
+    NSAutoresizingMaskOptions, NSBackingStoreType, NSColor, NSImage, NSImageScaling, NSImageView,
+    NSNormalWindowLevel, NSPanel, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSVisualEffectView, NSWindowCollectionBehavior, NSWindowOrderingMode,
+    NSWindowStyleMask, NSWorkspace, NSWorkspaceDidActivateApplicationNotification,
+    NSWorkspaceDidHideApplicationNotification, NSWorkspaceDidLaunchApplicationNotification,
+    NSWorkspaceDidTerminateApplicationNotification, NSWorkspaceDidUnhideApplicationNotification,
 };
 use objc2_foundation::{
-    NSData, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
+    NSData, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use tauri::AppHandle;
 use tokio::sync::Notify;
 
-const LOGO_BYTES: &[u8] = include_bytes!("../../icons/icon-macos-1024.png");
-const CENTER_ALIGNMENT: NSTextAlignment = NSTextAlignment(1);
 static EVENT_WAKE: OnceLock<Arc<Notify>> = OnceLock::new();
 static FORCE_OVERLAY_REFRESH: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 static DISPLAY_CALLBACK_RESULT: OnceLock<Result<(), String>> = OnceLock::new();
@@ -57,17 +54,15 @@ struct NativeOverlay {
     panel: Retained<NSPanel>,
     content_view: Retained<NSView>,
     effect_view: Retained<NSVisualEffectView>,
-    logo_view: Retained<NSImageView>,
-    title_label: Retained<NSTextField>,
-    subtitle_label: Retained<NSTextField>,
-    shortcut_label: Retained<NSTextField>,
+    badge: Retained<NSImageView>,
+    app_name: String,
+    rendered: Option<(MaskStyle, bool)>,
     geometry: Geometry,
     style: MaskStyle,
 }
 
 thread_local! {
     static OVERLAYS: RefCell<HashMap<u64, NativeOverlay>> = RefCell::new(HashMap::new());
-    static LOGO_IMAGE: RefCell<Option<Retained<NSImage>>> = const { RefCell::new(None) };
     static WORKSPACE_OBSERVER: RefCell<Option<Retained<WorkspaceObserver>>> = const { RefCell::new(None) };
 }
 
@@ -77,7 +72,7 @@ extern "C" {
 }
 
 pub fn install_event_wake(
-    app: &AppHandle,
+    app: &DesktopHost,
     wake: Arc<Notify>,
     force_overlay_refresh: Arc<AtomicBool>,
 ) {
@@ -205,6 +200,7 @@ pub fn reconcile(
             if overlay.style != style {
                 apply_style(overlay, style);
                 overlay.style = style;
+                layout_overlay(overlay);
             }
             if created || force_reorder {
                 let target_window_number = target_window_number(target.id)?;
@@ -273,46 +269,22 @@ fn create_overlay(
     effect_view.setAutoresizingMask(
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
     );
-    let logo_view = NSImageView::initWithFrame(marker.alloc(), NSRect::ZERO);
-    let logo = logo_image(marker)?;
-    logo_view.setImage(Some(&logo));
-    logo_view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-
-    let title_label = NSTextField::labelWithString(&NSString::from_str("隐私内容已隐藏"), marker);
-    title_label.setAlignment(CENTER_ALIGNMENT);
-    title_label.setFont(Some(&NSFont::boldSystemFontOfSize(20.0)));
-
-    let subtitle = format!("{} 已由 ArcRelay 投屏隐私模式保护", target.app_name);
-    let subtitle_label = NSTextField::labelWithString(&NSString::from_str(&subtitle), marker);
-    subtitle_label.setAlignment(CENTER_ALIGNMENT);
-    subtitle_label.setFont(Some(&NSFont::systemFontOfSize(12.0)));
-
-    let shortcut_label = NSTextField::labelWithString(
-        &NSString::from_str("按 ⌘⇧U 解锁当前应用 · 鼠标可直接操作下层窗口"),
-        marker,
-    );
-    shortcut_label.setAlignment(CENTER_ALIGNMENT);
-    shortcut_label.setFont(Some(&NSFont::systemFontOfSize(12.0)));
-
+    let badge = NSImageView::initWithFrame(marker.alloc(), NSRect::ZERO);
+    badge.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
     content.addSubview(&effect_view);
-    content.addSubview(&logo_view);
-    content.addSubview(&title_label);
-    content.addSubview(&subtitle_label);
-    content.addSubview(&shortcut_label);
-
-    let overlay = NativeOverlay {
+    content.addSubview(&badge);
+    let mut overlay = NativeOverlay {
         panel,
         content_view: content,
         effect_view,
-        logo_view,
-        title_label,
-        subtitle_label,
-        shortcut_label,
+        badge,
+        app_name: target.app_name.clone(),
+        rendered: None,
         geometry,
         style,
     };
     apply_style(&overlay, style);
-    layout_overlay(&overlay);
+    layout_overlay(&mut overlay);
     Ok(overlay)
 }
 
@@ -323,82 +295,68 @@ impl WorkspaceObserver {
     }
 }
 
-fn logo_image(marker: MainThreadMarker) -> Result<Retained<NSImage>, String> {
-    LOGO_IMAGE.with(|cached| {
-        if let Some(image) = cached.borrow().as_ref() {
-            return Ok(image.clone());
+fn badge_image(overlay: &NativeOverlay, compact: bool) -> Option<Retained<NSImage>> {
+    use image::ImageEncoder;
+    let pixels = arcrelay_rune_ui::privacy_badge(
+        &overlay.app_name,
+        overlay.style == MaskStyle::Solid,
+        compact,
+    )?;
+    let mut rgba = pixels.premultiplied_bgra.clone();
+    for [r, g, b, a] in rgba.as_chunks_mut::<4>().0 {
+        std::mem::swap(r, b);
+        if *a != 0 && *a != 255 {
+            for channel in [r, g, b] {
+                *channel = (u16::from(*channel) * 255 / u16::from(*a)).min(255) as u8;
+            }
         }
-        let data =
-            unsafe { NSData::dataWithBytes_length(LOGO_BYTES.as_ptr().cast(), LOGO_BYTES.len()) };
-        let image =
-            NSImage::initWithData(marker.alloc(), &data).ok_or("failed to decode ArcRelay logo")?;
-        *cached.borrow_mut() = Some(image.clone());
-        Ok(image)
-    })
+    }
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(
+            &rgba,
+            pixels.width,
+            pixels.height,
+            image::ExtendedColorType::Rgba8,
+        )
+        .ok()?;
+    let data = unsafe { NSData::dataWithBytes_length(png.as_ptr().cast(), png.len()) };
+    NSImage::initWithData(MainThreadMarker::new()?.alloc(), &data)
 }
 
 fn apply_style(overlay: &NativeOverlay, style: MaskStyle) {
-    let (background, title, subtitle) = match style {
-        MaskStyle::Frosted => (
-            NSColor::colorWithWhite_alpha(0.96, 0.26),
-            NSColor::labelColor(),
-            NSColor::secondaryLabelColor(),
-        ),
-        MaskStyle::Solid => (
-            NSColor::blackColor(),
-            NSColor::whiteColor(),
-            NSColor::lightGrayColor(),
-        ),
+    let background = match style {
+        MaskStyle::Frosted => NSColor::colorWithWhite_alpha(0.96, 0.26),
+        MaskStyle::Solid => NSColor::blackColor(),
     };
     if let Some(layer) = overlay.content_view.layer() {
-        let background = background.CGColor();
-        layer.setBackgroundColor(Some(&background));
+        layer.setBackgroundColor(Some(&background.CGColor()));
     }
-    overlay
-        .effect_view
-        .setHidden(matches!(style, MaskStyle::Solid));
-    overlay.title_label.setTextColor(Some(&title));
-    overlay.subtitle_label.setTextColor(Some(&subtitle));
-    overlay.shortcut_label.setTextColor(Some(&subtitle));
+    overlay.effect_view.setHidden(style == MaskStyle::Solid);
 }
 
-fn layout_overlay(overlay: &NativeOverlay) {
-    let width = overlay.geometry.width;
-    let height = overlay.geometry.height;
+fn layout_overlay(overlay: &mut NativeOverlay) {
+    let Geometry { width, height, .. } = overlay.geometry;
     overlay
         .effect_view
         .setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(width, height)));
-    let show_controls = width >= 300.0 && height >= 240.0;
-    overlay.title_label.setHidden(!show_controls);
-    overlay.subtitle_label.setHidden(!show_controls);
-    overlay.shortcut_label.setHidden(!show_controls);
-
-    if show_controls {
-        let center_x = width / 2.0;
-        let center_y = height / 2.0;
-        overlay.logo_view.setFrame(NSRect::new(
-            NSPoint::new(center_x - 36.0, center_y + 34.0),
-            NSSize::new(72.0, 72.0),
-        ));
-        overlay.title_label.setFrame(NSRect::new(
-            NSPoint::new(24.0, center_y - 4.0),
-            NSSize::new((width - 48.0).max(1.0), 28.0),
-        ));
-        overlay.subtitle_label.setFrame(NSRect::new(
-            NSPoint::new(24.0, center_y - 31.0),
-            NSSize::new((width - 48.0).max(1.0), 20.0),
-        ));
-        overlay.shortcut_label.setFrame(NSRect::new(
-            NSPoint::new(24.0, center_y - 58.0),
-            NSSize::new((width - 48.0).max(1.0), 20.0),
-        ));
-    } else {
-        let size = width.min(height).mul_add(0.42, 0.0).clamp(28.0, 56.0);
-        overlay.logo_view.setFrame(NSRect::new(
-            NSPoint::new((width - size) / 2.0, (height - size) / 2.0),
-            NSSize::new(size, size),
-        ));
+    let compact = width < 300. || height < 240.;
+    if overlay.rendered != Some((overlay.style, compact)) {
+        // A failed badge must never prevent the OS from displaying the mask.
+        let image = badge_image(overlay, compact);
+        overlay.badge.setImage(image.as_deref());
+        overlay.rendered = Some((overlay.style, compact));
     }
+    let (w, h, offset) = if compact {
+        let size = (width.min(height) * 0.42).clamp(28., 56.);
+        (size, size, 0.)
+    } else {
+        (520., 176., 24.)
+    };
+    overlay.badge.setFrame(NSRect::new(
+        NSPoint::new((width - w) * 0.5, (height - h) * 0.5 + offset),
+        NSSize::new(w, h),
+    ));
 }
 
 fn ns_rect(geometry: Geometry) -> NSRect {

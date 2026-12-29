@@ -2,6 +2,12 @@ use super::*;
 use arcrelay_core::domain::collections::*;
 use serde::Deserialize;
 
+mod ui_messages {
+    pub const APP_CHANGED: &str = "前台应用已切换，请重新打开菜单后置顶";
+    pub const TOTP_EXPIRING: &str = "TOTP 即将更新，请稍后再试";
+    pub const TOTP_EXPIRED: &str = "TOTP 已更新，请重新复制";
+}
+
 #[derive(Deserialize, ts_rs::TS)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum CollectionRequest {
@@ -61,21 +67,15 @@ pub struct CollectionResponse {
 
 #[arcrelay_desktop_ipc::command]
 pub async fn collection_request(
-    window: tauri::WebviewWindow,
+    window: crate::native_ui::NativeWindow,
     state: State<'_, DesktopState>,
-    app: AppHandle,
+    app: DesktopHost,
     request: CollectionRequest,
 ) -> Result<CollectionResponse, String> {
     if !matches!(window.label(), "main" | "clipboard") {
         return Err("Collections are available only in the local clipboard interface".into());
     }
-    let url = window.url().map_err(|_| "Cannot verify local interface")?;
-    if !(matches!(url.scheme(), "tauri" | "asset")
-        || url.host_str() == Some("tauri.localhost")
-        || (cfg!(debug_assertions) && matches!(url.host_str(), Some("localhost" | "127.0.0.1"))))
-    {
-        return Err("Collections require a local interface".into());
-    }
+    // Only the private native UI pipe can supply a host-issued window identity.
     crate::presence_access::require_clipboard_access(&state)?;
     let p = state.clipboard.sync_preferences();
     let mut response = CollectionResponse {
@@ -96,7 +96,7 @@ pub async fn collection_request(
             let target =
                 crate::windowing::clipboard_target_application(&app).map_err(|e| e.to_string())?;
             if target.as_ref().map(|target| target.id.as_str()) != Some(app_id.as_str()) {
-                return Err("前台应用已切换，请重新打开菜单后置顶".into());
+                return Err(ui_messages::APP_CHANGED.into());
             }
             state
                 .clipboard
@@ -209,7 +209,7 @@ pub async fn collection_request(
                 if value.expires_at_ms != 0
                     && value.expires_at_ms - chrono::Utc::now().timestamp_millis() < 5000
                 {
-                    return Err("TOTP 即将更新，请稍后再试".to_owned());
+                    return Err(ui_messages::TOTP_EXPIRING.to_owned());
                 }
                 crate::presence_access::require_clipboard_access(&state)?;
                 if let Some(target) = &target {
@@ -224,7 +224,7 @@ pub async fn collection_request(
                     if value.expires_at_ms != 0
                         && value.expires_at_ms <= chrono::Utc::now().timestamp_millis()
                     {
-                        return Err("TOTP 已更新，请重新复制".to_owned());
+                        return Err(ui_messages::TOTP_EXPIRED.to_owned());
                     }
                     clipboard::ensure_paste_target_unchanged(&app, target)?;
                     state

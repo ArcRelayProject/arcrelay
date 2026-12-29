@@ -1,0 +1,14 @@
+[package]
+name = "arcrelay-update-sign"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+minisign = "0.9"
+base64 = "0.22"
+
+[dev-dependencies]
+minisign-verify = "0.2.5"

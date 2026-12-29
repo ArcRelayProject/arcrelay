@@ -165,7 +165,7 @@ async fn obsolete_transport_events_cannot_reset_reconnected_metadata() {
             batch: proto::InputEventBatch::default(),
         },
     ] {
-        source.handle_network_event(event).await.unwrap();
+        source.handle_network_event(event, None).await.unwrap();
     }
     assert_eq!(read(&source.remote_sharing_enabled).get(&peer), Some(&true));
     assert_eq!(
@@ -182,6 +182,101 @@ async fn obsolete_transport_events_cannot_reset_reconnected_metadata() {
         .get()
         .unwrap()
         .shutdown("test complete");
+}
+
+#[tokio::test]
+async fn queued_positions_keep_sequences_and_drag_paths_across_a_real_input_link() {
+    let directory = tempfile::tempdir().unwrap();
+    let (source, target) = connected_runtimes(directory.path()).await;
+    let peer = source.identity.service_instance_id.clone();
+    let local = target.identity.service_instance_id.clone();
+    let mut config = target.store.snapshot();
+    config.input_sharing_enabled = true;
+    target.store.save(config).unwrap();
+    // Stop actual placements at NoLayout, before the native mouse API. Each
+    // such error identifies a frame that reached the placement path.
+    *write(&target.router) = None;
+    *lock(&target.session) = Some(ControlSession {
+        workspace_id: WorkspaceId::parse("desk").unwrap(),
+        controller: peer.clone(),
+        current_target: local.clone(),
+        current_display: DisplayId::parse("screen").unwrap(),
+        topology_revision: TopologyRevision(1),
+        control_epoch: ControlEpoch(9),
+        next_sequence: 1,
+        state: SessionState::Remote,
+        held: HeldInputState::default(),
+    });
+    let mut incoming = target.network.subscribe();
+    for (start, count, dragging) in [(1, 12, false), (13, 3, true), (16, 1, false)] {
+        let mut held = HeldInputState::default();
+        if dragging {
+            held.held_mouse_buttons.insert(1);
+        }
+        lock(&target.session).as_mut().unwrap().held = held.clone();
+        lock(&target.diagnostics).clear();
+        let (tx, mut rx) = broadcast::channel(32);
+        for sequence in start..start + count {
+            let batch = proto::InputEventBatch {
+                header: Some(proto::RuntimeHeader {
+                    workspace_id: "desk".into(),
+                    topology_revision: 1,
+                    control_epoch: 9,
+                    source_device_id: peer.to_string(),
+                    target_device_id: local.to_string(),
+                    sequence,
+                }),
+                events: vec![proto::InputEvent {
+                    event: Some(proto::input_event::Event::PointerMotion(
+                        proto::PointerMotion {
+                            desk_x_um: sequence as i64,
+                            desk_y_um: 0,
+                        },
+                    )),
+                }],
+                held_state_checksum: held.checksum(),
+                ..Default::default()
+            };
+            source.network.send_input(&local, batch, false).unwrap();
+            let decoded = tokio::time::timeout(Duration::from_secs(2), incoming.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            tx.send(decoded).unwrap();
+        }
+        target
+            .dispatch_ready_events(rx.try_recv().unwrap(), &mut rx)
+            .await;
+        assert!(rx.is_empty());
+        let placements = if dragging { count } else { 1 };
+        assert_eq!(
+            lock(&target.session).as_ref().unwrap().next_sequence,
+            start + count
+        );
+        assert_eq!(
+            target
+                .pipeline_timings
+                .coalesced_motion
+                .swap(0, Ordering::Relaxed),
+            count - placements
+        );
+        let errors = lock(&target.diagnostics)
+            .iter()
+            .filter(|record| record.category == "protocol")
+            .map(|record| record.message.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            errors,
+            vec![RuntimeError::NoLayout.to_string(); placements as usize]
+        );
+    }
+    for runtime in [source, target] {
+        runtime
+            .unified_network
+            .get()
+            .unwrap()
+            .shutdown("test complete");
+    }
 }
 
 async fn pair_input_nodes(left: &ArcInputRuntime, right: &ArcInputRuntime) {
@@ -319,7 +414,7 @@ async fn check_three_peer_input_mesh(
                                 | proto::control_frame::Body::EmergencyRelease(_))
                         )
                     );
-                    let result = runtime.handle_network_event(event).await;
+                    let result = runtime.handle_network_event(event, None).await;
                     if control_exit
                         && matches!(
                             result,
@@ -613,7 +708,8 @@ async fn check_three_peer_input_mesh(
                         sequence: 2,
                     }),
                     ..Default::default()
-                }
+                },
+                None,
             )
             .is_err());
         // Losing one relay leg must fail closed at both endpoints immediately,

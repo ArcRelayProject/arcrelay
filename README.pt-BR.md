@@ -49,7 +49,7 @@ O ArcRelay encontra dispositivos na rede local e estabelece conexões autenticad
 
 - QUIC e TLS 1.3 protegem as conexões entre dispositivos.
 - O pareamento registra a identidade e permissões separadas para cada capacidade.
-- Os pacotes de atualização são assinados com a chave do Tauri updater e verificados antes da instalação.
+- Os pacotes de atualização são assinados com a chave do Minisign e verificados antes da instalação.
 - Os pacotes oficiais para macOS recebem assinatura Developer ID e notarização da Apple.
 - Vulnerabilidades podem ser relatadas em particular conforme a [política de segurança](SECURITY.md).
 
@@ -66,16 +66,16 @@ Escolha Stable ou Test em **Configurações → Geral → Canal de atualização
 
 ## Executar a partir do código-fonte
 
-Requisitos: Rust stable, Node.js 22 e as dependências de desenvolvimento do Tauri 2 para a plataforma.
+Requisitos: Rust stable, Node.js 22 e as dependências de desenvolvimento do Rune para a plataforma.
 
 ```bash
 git clone https://github.com/ArcRelayProject/arcrelay.git
 cd arcrelay
 npm ci
-npm run tauri -- dev
+cargo run --locked -p arcrelay-desktop
 ```
 
-Este repositório contém o host Tauri, a interface Svelte, as integrações desktop e a automação de releases. Issues e Pull Requests com escopo claro são bem-vindos. Leia [CONTRIBUTING.md](CONTRIBUTING.md) antes de contribuir.
+Este repositório contém o host Rust, a interface Rune, as integrações desktop e a automação de releases. Issues e Pull Requests com escopo claro são bem-vindos. Leia [CONTRIBUTING.md](CONTRIBUTING.md) antes de contribuir.
 
 ## Licença e marcas
 

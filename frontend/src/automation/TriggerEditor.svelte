@@ -268,7 +268,7 @@
           next
             ? `${formatDate(next, trigger.timezone)} · ${trigger.timezone}`
             : previewError ||
-                (bridge.isTauri()
+                (bridge.isDesktop()
                   ? "请填写有效时间、日期和时区"
                   : "下次运行时间由桌面调度服务计算"),
           $uiLanguage,

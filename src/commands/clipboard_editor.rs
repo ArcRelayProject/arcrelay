@@ -1,10 +1,10 @@
 use super::*;
+use crate::native_ui::NativeWindow;
 use arcrelay_core::domain::clipboard::{
     ClipboardPayload, ClipboardTextFormat, ClipboardTextPreview,
 };
 use serde::Deserialize;
 use std::sync::Arc;
-use tauri::{WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 const TEXT_LIMIT: usize = 1024 * 1024;
 const IMAGE_LIMIT: usize = 20 * 1024 * 1024;
@@ -41,7 +41,7 @@ pub enum ClipboardEditorDraft {
 impl ClipboardEditorSessions {
     fn session(
         &self,
-        window: &WebviewWindow,
+        window: &NativeWindow,
     ) -> Result<Arc<tokio::sync::Mutex<EditorSession>>, String> {
         self.sessions
             .lock()
@@ -50,24 +50,21 @@ impl ClipboardEditorSessions {
             .cloned()
             .ok_or_else(|| "editor session is unavailable".into())
     }
-    pub fn reconcile_access(&self, app: &AppHandle, locked: bool) {
+    pub fn reconcile_access(&self, app: &DesktopHost, locked: bool) {
         let Ok(mut hidden) = self.hidden_for_lock.lock() else {
             return;
         };
         if locked {
-            for (label, window) in app.webview_windows() {
+            for label in crate::native_ui::visible_labels(app) {
                 if label.starts_with("clipboard-editor-")
-                    && window.is_visible().unwrap_or(false)
-                    && window.hide().is_ok()
+                    && crate::native_ui::hide(app, &label).is_ok()
                 {
                     hidden.insert(label);
                 }
             }
         } else {
             for label in hidden.drain() {
-                if let Some(window) = app.get_webview_window(&label) {
-                    let _ = window.show();
-                }
+                let _ = crate::native_ui::show(app, &label, serde_json::json!({"resume":true}));
             }
         }
     }
@@ -83,7 +80,7 @@ impl ClipboardEditorSessions {
 
 #[arcrelay_desktop_ipc::command]
 pub async fn clipboard_editor_open(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, DesktopState>,
     sessions: State<'_, ClipboardEditorSessions>,
     id: u64,
@@ -92,10 +89,14 @@ pub async fn clipboard_editor_open(
     crate::presence_access::require_clipboard_access(&state)?;
     let _opening = sessions.opening.lock().await;
     let label = format!("clipboard-editor-{id}");
-    if let Some(window) = app.get_webview_window(&label) {
-        window.unminimize().map_err(|e| e.to_string())?;
-        window.show().map_err(|e| e.to_string())?;
-        return window.set_focus().map_err(|e| e.to_string());
+    if sessions
+        .sessions
+        .lock()
+        .map_err(|_| "editor sessions are unavailable")?
+        .contains_key(&label)
+    {
+        return crate::native_ui::show(&app, &label, serde_json::json!({"resume":true}))
+            .map_err(|e| e.to_string());
     }
     if sessions
         .sessions
@@ -167,18 +168,7 @@ pub async fn clipboard_editor_open(
                 saved_id: None,
             })),
         );
-    let result = WebviewWindowBuilder::new(
-        &app,
-        &label,
-        WebviewUrl::App("clipboard-editor.html".into()),
-    )
-    .title("ArcRelay · Clipboard editor")
-    .inner_size(1100., 760.)
-    .min_inner_size(720., 560.)
-    .resizable(true)
-    .always_on_top(false)
-    .center()
-    .build();
+    let result = crate::native_ui::show(&app, &label, serde_json::Value::Null);
     if let Err(error) = result {
         sessions.remove(&label);
         return Err(error.to_string());
@@ -190,7 +180,7 @@ pub async fn clipboard_editor_open(
 pub async fn clipboard_editor_snapshot(
     state: State<'_, DesktopState>,
     sessions: State<'_, ClipboardEditorSessions>,
-    window: WebviewWindow,
+    window: NativeWindow,
 ) -> Result<ClipboardEditorSnapshot, String> {
     crate::presence_access::require_clipboard_access(&state)?;
     let session = sessions.session(&window)?;
@@ -225,7 +215,7 @@ pub fn clipboard_editor_preview(
 pub async fn clipboard_editor_save(
     state: State<'_, DesktopState>,
     sessions: State<'_, ClipboardEditorSessions>,
-    window: WebviewWindow,
+    window: NativeWindow,
     draft: ClipboardEditorDraft,
 ) -> Result<u64, String> {
     crate::presence_access::require_clipboard_access(&state)?;
@@ -255,7 +245,7 @@ pub async fn clipboard_editor_save(
                 .work(256 * 1024 * 1024)
                 .await
                 .map_err(|e| e.to_string())?;
-            let payload = tauri::async_runtime::spawn_blocking(
+            let payload = crate::application_runtime::spawn_blocking(
                 move || -> Result<ClipboardPayload, String> {
                     let reader =
                         image::ImageReader::with_format(Cursor::new(&png), image::ImageFormat::Png);
@@ -294,7 +284,7 @@ pub async fn clipboard_editor_save(
 pub async fn clipboard_editor_copy(
     state: State<'_, DesktopState>,
     sessions: State<'_, ClipboardEditorSessions>,
-    window: WebviewWindow,
+    window: NativeWindow,
 ) -> Result<(), String> {
     crate::presence_access::require_clipboard_access(&state)?;
     let session = sessions.session(&window)?;
@@ -311,9 +301,9 @@ pub async fn clipboard_editor_copy(
 #[arcrelay_desktop_ipc::command]
 pub fn clipboard_editor_close(
     sessions: State<'_, ClipboardEditorSessions>,
-    window: WebviewWindow,
+    window: NativeWindow,
 ) -> Result<(), String> {
-    // The UI confirms dirty drafts; destruction releases the webview and all session memory.
+    // The UI confirms dirty drafts; destruction releases the window and all session memory.
     window.destroy().map_err(|e| e.to_string())?;
     sessions.remove(window.label());
     Ok(())

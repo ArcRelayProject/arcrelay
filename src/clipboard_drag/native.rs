@@ -1,25 +1,7 @@
-//! Native drag sources. Call `start` on the window's UI thread; completion is
-//! delivered exactly once after a successfully started session has ended.
-
+//! Export validation before handing drag data to the Rune process.
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-
-#[cfg(target_os = "macos")]
-#[path = "native_macos.rs"]
-mod platform;
-#[cfg(target_os = "windows")]
-#[path = "native_windows.rs"]
-mod platform;
-#[cfg(target_os = "linux")]
-#[path = "native_linux.rs"]
-mod platform;
-
-// The Windows wire encoders have no OS dependency, so their UTF-16/CF_HTML
-// contracts are exercised by the native test suite on every platform.
-#[cfg(all(test, not(target_os = "windows")))]
-#[path = "native_windows.rs"]
-mod windows_encoding_tests;
 
 pub(super) struct NativeDragPayload {
     pub files: Vec<PathBuf>,
@@ -32,15 +14,7 @@ pub(super) struct NativeDragPayload {
     pub offered: Arc<AtomicBool>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum NativeDragOutcome {
-    Dropped,
-    Cancelled,
-}
-
-pub(super) type Completion = Box<dyn FnOnce(NativeDragOutcome) + Send + 'static>;
-
-fn validate_payload(payload: &NativeDragPayload) -> Result<(), String> {
+pub(super) fn validate_payload(payload: &NativeDragPayload) -> Result<(), String> {
     if payload.files.is_empty() && payload.text.is_none() && payload.html.is_none() {
         return Err("clipboard drag has no content".into());
     }
@@ -54,19 +28,6 @@ fn validate_payload(payload: &NativeDragPayload) -> Result<(), String> {
         return Err("clipboard drag preview is missing".into());
     }
     Ok(())
-}
-
-pub(super) fn start(
-    window: &tauri::WebviewWindow,
-    payload: NativeDragPayload,
-    completion: Completion,
-) -> Result<(), String> {
-    validate_payload(&payload)?;
-    if payload.cancelled.load(Ordering::Acquire) {
-        completion(NativeDragOutcome::Cancelled);
-        return Ok(());
-    }
-    platform::start(window, payload, completion)
 }
 
 #[cfg(test)]

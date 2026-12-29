@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "macos")]
-use tauri::AppHandle;
+use crate::host::DesktopHost;
 
 #[cfg(target_os = "macos")]
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
@@ -16,7 +16,7 @@ const HANG_THRESHOLD: Duration = Duration::from_secs(5);
 const CAPTURE_COOLDOWN: Duration = Duration::from_secs(60);
 
 #[cfg(target_os = "macos")]
-pub fn start(app: AppHandle) {
+pub fn start(app: DesktopHost) {
     let heartbeat_ms = Arc::new(AtomicU64::new(now_ms()));
     let heartbeat_pending = Arc::new(AtomicBool::new(false));
     let _ = std::thread::Builder::new()
@@ -123,4 +123,4 @@ fn now_ms() -> u64 {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn start(_app: tauri::AppHandle) {}
+pub fn start(_app: crate::host::DesktopHost) {}

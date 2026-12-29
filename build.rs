@@ -7,16 +7,27 @@ use std::{
 use syn::{FnArg, Item, Pat, ReturnType, Type};
 
 fn main() {
-    tauri_build::build();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rerun-if-changed=icons/icon.ico");
+        println!("cargo:rerun-if-changed=native/windows.rc");
+        println!("cargo:rerun-if-changed=native/windows.manifest");
+        // rfd links TaskDialogIndirect, which requires Common Controls v6
+        // at load time, even for test binaries that never open a dialog.
+        embed_resource::compile_for_everything("native/windows.rc", embed_resource::NONE)
+            .manifest_required()
+            .unwrap();
+    }
     println!("cargo:rerun-if-changed=src");
-    generate_command_contracts(Path::new("src"));
+    let mut dispatch = NativeDispatch::new();
+    generate_command_contracts(Path::new("src"), &mut dispatch);
+    dispatch.write();
 }
 
-fn generate_command_contracts(directory: &Path) {
+fn generate_command_contracts(directory: &Path, dispatch: &mut NativeDispatch) {
     for entry in fs::read_dir(directory).expect("source directory") {
         let path = entry.unwrap().path();
         if path.is_dir() {
-            generate_command_contracts(&path);
+            generate_command_contracts(&path, dispatch);
             continue;
         }
         if path.extension().and_then(|p| p.to_str()) != Some("rs") {
@@ -37,6 +48,7 @@ fn generate_command_contracts(directory: &Path) {
             }) {
                 continue;
             }
+
             count += 1;
             let cfg = function
                 .attrs
@@ -57,7 +69,7 @@ fn generate_command_contracts(directory: &Path) {
                     if ty.path.segments.last().is_some_and(|segment| {
                         matches!(
                             segment.ident.to_string().as_str(),
-                            "State" | "AppHandle" | "WebviewWindow" | "Window"
+                            "State" | "DesktopHost" | "NativeWindow"
                         )
                     }) {
                         continue;
@@ -87,6 +99,7 @@ fn generate_command_contracts(directory: &Path) {
                     }
                 }
             };
+            dispatch.add(&function, output == "()");
             generated.push_str(&format!("let result=registry.ty::<{output}>();\nregistry.command({:?}, args, result);\n}}\n",function.sig.ident.to_string()));
         }
         if count == 0 {
@@ -101,5 +114,94 @@ fn generate_command_contracts(directory: &Path) {
             PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join(format!("{name}_ipc.rs"));
         fs::write(destination, generated).unwrap();
         println!("cargo:rerun-if-changed={}", path.display());
+    }
+}
+
+// Compile the explicitly registered host commands into native, typed calls. Infer
+// argument types from each function so no wire model is duplicated in the UI.
+struct NativeDispatch {
+    paths: std::collections::BTreeMap<String, String>,
+    arms: std::collections::BTreeMap<String, String>,
+}
+
+impl NativeDispatch {
+    fn new() -> Self {
+        let mut paths = std::collections::BTreeMap::new();
+        for path in include_str!("src/native_commands.txt").lines() {
+            let name = path.rsplit("::").next().unwrap().to_owned();
+            assert!(
+                paths.insert(name, path.to_owned()).is_none(),
+                "duplicate command {path}"
+            );
+        }
+        Self {
+            paths,
+            arms: Default::default(),
+        }
+    }
+
+    fn add(&mut self, function: &syn::ItemFn, unit: bool) {
+        let name = function.sig.ident.to_string();
+        let path = self
+            .paths
+            .remove(&name)
+            .unwrap_or_else(|| panic!("unregistered command {name}"));
+        let mut args = Vec::new();
+        for input in &function.sig.inputs {
+            let FnArg::Typed(arg) = input else {
+                panic!("invalid command argument")
+            };
+            let Pat::Ident(id) = &*arg.pat else {
+                panic!("expected a named command argument")
+            };
+            let ty = match &*arg.ty {
+                Type::Path(p) => p.path.segments.last().unwrap().ident.to_string(),
+                _ => String::new(),
+            };
+            args.push(match ty.as_str() {
+                "State" => "app.state()".to_owned(),
+                "DesktopHost" => "app.clone()".to_owned(),
+                "NativeWindow" => "window.clone()".to_owned(),
+                _ => format!(
+                    "argument(&mut args, {:?})?",
+                    id.ident.to_string().to_lower_camel_case()
+                ),
+            });
+        }
+        let asynchronous = if function.sig.asyncness.is_some() {
+            ".await"
+        } else {
+            ""
+        };
+        let fallible = match &function.sig.output {
+            ReturnType::Type(_, ty) if matches!(&**ty, Type::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "Result")) => {
+                ".map_err(|e| e.to_string())?"
+            }
+            _ => "",
+        };
+        let call = format!("crate::{path}({}){asynchronous}{fallible}", args.join(","));
+        let body = if unit {
+            format!("{call}; Ok(Value::Null)")
+        } else {
+            format!("let output={call}; serde_json::to_value(output).map_err(|e|e.to_string())")
+        };
+        self.arms
+            .insert(name.clone(), format!("{name:?} => {{ {body} }},"));
+    }
+
+    fn write(self) {
+        assert!(
+            self.paths.is_empty(),
+            "missing command definitions: {:?}",
+            self.paths
+        );
+        let arms = self.arms.into_values().collect::<Vec<_>>().join("\n");
+        let code =
+            format!("match command {{ {arms} _ => Err(\"unknown native command\".into()) }}");
+        fs::write(
+            PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("native_dispatch.rs"),
+            code,
+        )
+        .unwrap();
     }
 }

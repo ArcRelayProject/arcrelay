@@ -32,7 +32,7 @@ export type ActivationPolicy = "Immediate" | { "RequireModifier": { hid_usage: n
 
 export type ActivityStatus = "awaitingConfirmation" | "skipped" | "queued" | "running" | "succeeded" | "failed" | "canceled" | "interrupted";
 
-export type AppSettings = { revision: number, deviceName: string, theme: ThemePreference, language: LanguagePreference, launchAtStartup: boolean, launchSilently: boolean, autoUpdateEnabled: boolean, updateChannel: UpdateChannel, notifications: NotificationPreferences, sounds: SoundPreferences, clipboardEnabled: boolean, clipboardReceiveFiles: boolean, clipboardShortcut: string, clipboardAutoFocusSearch: boolean, clipboardSortBy: ClipboardSortPreference, clipboardSyncEnabled: boolean, clipboardSyncUpdateSystemClipboard: boolean, clipboardSyncEditsAndDeletes: boolean, clipboardSyncFavorites: boolean, clipboardLockWhenOwnerUnconfirmed: boolean, nearbyDiscoverable: boolean, enhancedScreenshotEnabled: boolean, screenshotShortcut: string, screenshotIncludeCursor: boolean, screenshotFormat: ScreenshotFormat, screenshotFileNameTemplate: string, webFiles: WebGatewaySettings, };
+export type AppSettings = { revision: number, clipboardActive?: boolean, inputActive?: boolean, clipboardNetworkEnabled?: boolean, deviceName: string, theme: ThemePreference, language: LanguagePreference, launchAtStartup: boolean, launchSilently: boolean, autoUpdateEnabled: boolean, updateChannel: UpdateChannel, notifications: NotificationPreferences, sounds: SoundPreferences, clipboardEnabled: boolean, clipboardReceiveFiles: boolean, clipboardShortcut: string, clipboardAutoFocusSearch: boolean, clipboardSortBy: ClipboardSortPreference, clipboardSyncEnabled: boolean, clipboardSyncUpdateSystemClipboard: boolean, clipboardSyncEditsAndDeletes: boolean, clipboardSyncFavorites: boolean, clipboardLockWhenOwnerUnconfirmed: boolean, nearbyDiscoverable: boolean, enhancedScreenshotEnabled: boolean, screenshotShortcut: string, screenshotIncludeCursor: boolean, screenshotFormat: ScreenshotFormat, screenshotFileNameTemplate: string, webFiles: WebGatewaySettings, };
 
 export type AppSettingsPatch = { deviceName?: string, theme?: ThemePreference, language?: LanguagePreference, launchAtStartup?: boolean, launchSilently?: boolean, autoUpdateEnabled?: boolean, updateChannel?: UpdateChannel, notifications?: NotificationPreferencesPatch, sounds?: SoundPreferencesPatch, clipboardEnabled?: boolean, clipboardReceiveFiles?: boolean, clipboardShortcut?: string, clipboardAutoFocusSearch?: boolean, clipboardSortBy?: ClipboardSortPreference, clipboardSyncEnabled?: boolean, clipboardSyncUpdateSystemClipboard?: boolean, clipboardSyncEditsAndDeletes?: boolean, clipboardSyncFavorites?: boolean, clipboardLockWhenOwnerUnconfirmed?: boolean, nearbyDiscoverable?: boolean, enhancedScreenshotEnabled?: boolean, screenshotShortcut?: string, screenshotIncludeCursor?: boolean, screenshotFormat?: ScreenshotFormat, screenshotFileNameTemplate?: string, webFiles?: WebGatewaySettingsPatch, };
 
@@ -560,6 +560,7 @@ export type WorkspaceLayout = { workspaceId: WorkspaceId, revision: TopologyRevi
 
 export interface CommandMap {
   activate_clipboard_navigation: { args: { }; result: number };
+  activate_input_owner: { args: { }; result: null };
   add_remote_file_share: { args: { }; result: LocalSharedDirectory | null };
   add_system_folder: { args: { peerId: string; shareId: string; }; result: SystemFolder };
   arrange_input_workspace: { args: { configuration: WorkspaceConfiguration; }; result: WorkspaceConfiguration };
@@ -747,6 +748,7 @@ export interface CommandMap {
   reset_sound_preferences: { args: { }; result: AppSettings };
   respond_pairing: { args: { accepted: boolean; approvedGrantIds: Array<string> | null; }; result: null };
   respond_transfer: { args: { accepted: boolean; automaticReceive: boolean; transferId: string; }; result: null };
+  restart_product: { args: { }; result: null };
   resume_transfer: { args: { transferId: string; }; result: null };
   revoke_mcp_client: { args: { clientId: string; }; result: null };
   revoke_web_sessions: { args: { shareId: string | null; }; result: number };
@@ -775,6 +777,7 @@ export interface CommandMap {
   set_remote_file_share_writable: { args: { shareId: string; writable: boolean; }; result: LocalSharedDirectory };
   set_sound_temporary_mute: { args: { muted: boolean; }; result: number | null };
   set_transfer_receive_policy: { args: { automatic: boolean; peerId: string; }; result: TransferSnapshot };
+  show_clipboard_window: { args: { }; result: null };
   show_test_system_notification: { args: { }; result: string };
   start_clipboard_window_drag: { args: { }; result: null };
   start_gaze_tracking: { args: { cameraId: string; }; result: GazeStatusView };

@@ -18,9 +18,9 @@ function ConvertTo-XmlText([string]$Value) {
 
 function Resolve-PackageVersion([string]$RequestedVersion) {
     if (-not $RequestedVersion) {
-        $applicationVersion = (Get-Content (Join-Path $projectRoot "tauri.conf.json") -Raw | ConvertFrom-Json).version
+        $applicationVersion = (Get-Content (Join-Path $projectRoot "desktop.json") -Raw | ConvertFrom-Json).version
         if ($applicationVersion -notmatch '^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$') {
-            throw "Tauri version '$applicationVersion' cannot be converted to a Microsoft Store package version."
+            throw "Desktop version '$applicationVersion' cannot be converted to a Microsoft Store package version."
         }
         # An MSIX major version cannot be zero. Keeping a fixed +1 offset makes
         # pre-1.0 SemVer releases valid without breaking ordering at ArcRelay 1.0.

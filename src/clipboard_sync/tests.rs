@@ -50,13 +50,16 @@ async fn current_clipboard_handshake_keeps_connection_for_bidirectional_replicat
         let responder = incoming.recv().await.unwrap();
         left.confirm_pairing_with_grants(
             &pairing,
-            vec![arcrelay_peer::Grant {
-                peer_id: right.device_id(),
-                capability: CapabilityId::ClipboardSync,
-                direction: GrantDirection::Inbound,
-                constraints: arcrelay_peer::GrantConstraints::None,
-                granted_at_ms: 1,
-            }],
+            [GrantDirection::Inbound, GrantDirection::Outbound]
+                .into_iter()
+                .map(|direction| arcrelay_peer::Grant {
+                    peer_id: right.device_id(),
+                    capability: CapabilityId::ClipboardSync,
+                    direction,
+                    constraints: arcrelay_peer::GrantConstraints::None,
+                    granted_at_ms: 1,
+                })
+                .collect(),
         )
         .await
         .unwrap();
@@ -102,6 +105,11 @@ async fn current_clipboard_handshake_keeps_connection_for_bidirectional_replicat
             &proto::ServerControlFrame {
                 body: Some(proto::server_control_frame::Body::Welcome(
                     proto::ControlWelcome {
+                        grants: vec![proto::GrantedCapability {
+                            capability: CapabilityId::ClipboardSync.token().into(),
+                            direction: proto::CapabilityDirection::Inbound as i32,
+                            ..Default::default()
+                        }],
                         features: vec![proto::FeatureVersion {
                             feature: proto::Feature::ClipboardSync as i32,
                             min_version: VERSION,
@@ -117,7 +125,7 @@ async fn current_clipboard_handshake_keeps_connection_for_bidirectional_replicat
         .unwrap();
         let _server = AbortTaskOnDrop(tokio::spawn(manager::serve_reverse_remote_file_streams(
             session.transport_handle(),
-            Arc::new(ReverseFileProvider),
+            Some(Arc::new(ReverseFileProvider)),
             RemoteFileAccess::from_grants(&[], GrantDirection::Inbound),
             Some(remote.clone()),
         )));
@@ -544,7 +552,7 @@ async fn responder_can_browse_initiator_files_over_the_same_control_connection()
 
     let reverse_server = tokio::spawn(manager::serve_reverse_remote_file_streams(
         left_control.transport_handle(),
-        Arc::new(ReverseFileProvider),
+        Some(Arc::new(ReverseFileProvider)),
         RemoteFileAccess::from_grants(
             &[arcrelay_peer::Grant {
                 peer_id: right.device_id(),
@@ -778,13 +786,13 @@ async fn manual_replication_uses_incoming_transport_and_reports_actual_changes()
     let access = || RemoteFileAccess::from_grants(&[], GrantDirection::Inbound);
     let _left_server = AbortTaskOnDrop(tokio::spawn(manager::serve_reverse_remote_file_streams(
         outgoing.transport_handle(),
-        Arc::new(ReverseFileProvider),
+        Some(Arc::new(ReverseFileProvider)),
         access(),
         Some(a.clone()),
     )));
     let _right_server = AbortTaskOnDrop(tokio::spawn(manager::serve_reverse_remote_file_streams(
         incoming.transport_handle(),
-        Arc::new(ReverseFileProvider),
+        Some(Arc::new(ReverseFileProvider)),
         access(),
         Some(b.clone()),
     )));
@@ -856,4 +864,168 @@ async fn manual_replication_uses_incoming_transport_and_reports_actual_changes()
     .await
     .expect("a new worker must recover the durable copy without another notification");
     outgoing.close("test complete");
+}
+
+#[test]
+fn standalone_desktops_request_only_their_feature_in_each_direction() {
+    let clipboard = ControlProductScope::new(false, true, false);
+    let input = ControlProductScope::new(false, false, true);
+    for (scope, capability) in [
+        (clipboard, CapabilityId::ClipboardSync),
+        (input, CapabilityId::CrossScreenInject),
+    ] {
+        let grants = desktop_pairing_grants(scope);
+        assert_eq!(grants.len(), 2);
+        assert!(grants.iter().all(|grant| grant.capability == capability));
+        assert_ne!(grants[0].direction, grants[1].direction);
+        let Some(proto::client_control_frame::Body::Hello(hello)) = control_hello(scope).body
+        else {
+            panic!("expected control hello")
+        };
+        let has =
+            |feature: proto::Feature| hello.features.iter().any(|f| f.feature == feature as i32);
+        assert_eq!(has(proto::Feature::ClipboardSync), scope == clipboard);
+        assert_eq!(has(proto::Feature::Blobs), scope == clipboard);
+        assert!(!has(proto::Feature::RemoteFiles));
+        assert!(!has(proto::Feature::InputReliable));
+        assert_eq!(selected_clipboard_version(scope, &[]).unwrap(), None);
+    }
+    let invalid = [proto::FeatureVersion {
+        feature: proto::Feature::ClipboardSync as i32,
+        min_version: 1,
+        max_version: u32::MAX,
+    }];
+    assert!(selected_clipboard_version(clipboard, &invalid).is_err());
+    assert_eq!(selected_clipboard_version(input, &invalid).unwrap(), None);
+    assert_eq!(
+        desktop_pairing_grants(ControlProductScope::new(true, true, true)).len(),
+        16
+    );
+}
+
+#[tokio::test]
+async fn control_handshake_without_clipboard_keeps_input_and_file_sessions_available() {
+    for suite in [true, false] {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let root = tempfile::tempdir().unwrap();
+            let left = test_network_runtime(&root.path().join("left"), "Left").await;
+            let right = test_network_runtime(&root.path().join("right"), "Right").await;
+            let mut incoming = right.subscribe();
+            let peer = test_advertisement(&right);
+            let pairing = left.connect(&peer, SessionKind::Pairing).await.unwrap();
+            let responder = incoming.recv().await.unwrap();
+            let capability = if suite {
+                CapabilityId::RemoteFilesRead
+            } else {
+                CapabilityId::CrossScreenInject
+            };
+            let access = arcrelay_peer::Grant {
+                peer_id: left.device_id(),
+                capability,
+                direction: GrantDirection::Inbound,
+                constraints: arcrelay_peer::GrantConstraints::None,
+                granted_at_ms: 1,
+            };
+            left.confirm_pairing_with_grants(
+                &pairing,
+                vec![arcrelay_peer::Grant {
+                    peer_id: right.device_id(),
+                    direction: GrantDirection::Outbound,
+                    ..access.clone()
+                }],
+            )
+            .await
+            .unwrap();
+            right
+                .confirm_pairing_with_grants(&responder, vec![access.clone()])
+                .await
+                .unwrap();
+            pairing.close("paired");
+            let network = Arc::new(tokio::sync::OnceCell::new());
+            assert!(network.set(left.clone()).is_ok());
+            let (events, mut event_rx) = mpsc::channel(16);
+            let mut manager = ClipboardSyncManager::new(
+                Arc::new(ClipboardApplicationService::inactive()),
+                network,
+                Arc::new(ReverseFileProvider),
+                root.path(),
+                events,
+            );
+            Arc::get_mut(&mut manager).unwrap().scope =
+                ControlProductScope::new(suite, false, true);
+            let client = manager.clone();
+            let _client = AbortTaskOnDrop(tokio::spawn(async move {
+                client.run_connection(peer, false).await
+            }));
+            let session = incoming.recv().await.unwrap();
+            let mut stream = session.accept_feature_stream().await.unwrap();
+            let frame: proto::ClientControlFrame =
+                read_message(&mut stream.receive, MAX_CONTROL_FRAME_SIZE)
+                    .await
+                    .unwrap();
+            let Some(proto::client_control_frame::Body::Hello(hello)) = frame.body else {
+                panic!("expected control hello")
+            };
+            let has =
+                |kind: proto::Feature| hello.features.iter().any(|f| f.feature == kind as i32);
+            assert!(!has(proto::Feature::ClipboardSync));
+            assert_eq!(has(proto::Feature::RemoteFiles), suite);
+            write_message(
+                &mut stream.send,
+                &proto::ServerControlFrame {
+                    body: Some(proto::server_control_frame::Body::Welcome(
+                        proto::ControlWelcome {
+                            features: hello.features,
+                            grants: vec![proto::GrantedCapability {
+                                capability: capability.token().into(),
+                                direction: proto::CapabilityDirection::Inbound as i32,
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        },
+                    )),
+                },
+                MAX_CONTROL_FRAME_SIZE,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                event_rx.recv().await,
+                Some(ServerEvent::DeviceConnected { .. })
+            ));
+            assert!(manager.replica_connections.lock().await.is_empty());
+            let ping: proto::ClientControlFrame =
+                read_message(&mut stream.receive, MAX_CONTROL_FRAME_SIZE)
+                    .await
+                    .unwrap();
+            assert!(matches!(
+                ping.body,
+                Some(proto::client_control_frame::Body::Ping(_))
+            ));
+            if suite {
+                let _server =
+                    AbortTaskOnDrop(tokio::spawn(manager::serve_reverse_remote_file_streams(
+                        session.transport_handle(),
+                        Some(Arc::new(ReverseFileProvider)),
+                        RemoteFileAccess::from_grants(&[access], GrantDirection::Inbound),
+                        None,
+                    )));
+                let response = manager
+                    .remote_file_request(right.device_id().as_str(), RemoteFileRequest::ListShares)
+                    .await
+                    .unwrap();
+                assert_eq!(response.shares[0].id, "left-share");
+            } else {
+                assert!(manager.remote_file_devices().await.is_empty());
+                assert!(manager
+                    .remote_file_request(right.device_id().as_str(), RemoteFileRequest::ListShares)
+                    .await
+                    .is_err());
+            }
+            left.shutdown("test complete");
+            right.shutdown("test complete");
+        })
+        .await
+        .expect("control must connect even without a clipboard feature or repository");
+    }
 }

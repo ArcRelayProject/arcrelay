@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::host::DesktopHost;
 use arcrelay_transfer::{NearbyPeer, TransferSnapshot, TransferStatus};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager};
 
 const INBOX_VERSION: u32 = 1;
 const MAX_SHARE_FILES: usize = 256;
@@ -608,21 +608,21 @@ impl SystemShareService {
     }
 }
 
-pub fn announce_pending(app: &AppHandle, service: &SystemShareService) {
+pub fn announce_pending(app: &DesktopHost, service: &SystemShareService) {
     let pending = service.pending();
     if pending.is_empty() {
         return;
     }
     crate::windowing::request_main_window(app.clone());
-    if let Some(window) = app.get_webview_window("main") {
+    if let Some(window) = crate::native_ui::window(app, "main") {
         for request in pending {
             let _ = window.emit(OPEN_SYSTEM_SHARE_EVENT, request);
         }
     }
 }
 
-pub fn start_external_monitor(app: AppHandle, service: Arc<SystemShareService>) {
-    tauri::async_runtime::spawn(async move {
+pub fn start_external_monitor(app: DesktopHost, service: Arc<SystemShareService>) {
+    crate::application_runtime::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_millis(750));
         loop {
             interval.tick().await;

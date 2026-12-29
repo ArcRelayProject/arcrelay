@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use crate::ipc::State;
 use serde::{Deserialize, Serialize};
-use tauri::State;
 
 use arcrelay_input::{align_system_display_groups, DeskPointUm, DeskVectorUm, DisplayId};
 use arcrelay_peer::ServiceInstanceId;

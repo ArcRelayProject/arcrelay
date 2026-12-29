@@ -45,7 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let paths = std::env::var_os("ARC_INPUT_E2E_ROOT")
         .map(|root| ProductPaths::from_root(root.into()))
-        .unwrap_or(ProductPaths::default_for_user()?);
+        .unwrap_or(ProductPaths::for_application("ArcRelay")?);
     let repository: Arc<dyn PeerRepository> =
         Arc::new(SqlitePeerRepository::open(&paths.data.join("peers.sqlite3")).await?);
     let network = NetworkRuntime::bind(NetworkRuntimeConfig::new(

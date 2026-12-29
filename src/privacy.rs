@@ -6,10 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use crate::host::DesktopHost;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager};
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-use tauri::{WebviewUrl, WebviewWindowBuilder};
 use tokio::sync::Notify;
 
 pub const PRIVACY_ACTION_ID: &str = "builtin-privacy-mode";
@@ -171,7 +169,7 @@ pub struct PrivacyManager {
     settings_path: PathBuf,
     settings: RwLock<PrivacySettings>,
     runtime: RwLock<RuntimeState>,
-    app: Mutex<Option<AppHandle>>,
+    app: Mutex<Option<DesktopHost>>,
     wake: Arc<Notify>,
     scan_cache: Mutex<WindowScanCache>,
     overlay_scheduler: Arc<OverlayScheduler>,
@@ -199,18 +197,18 @@ impl PrivacyManager {
         })
     }
 
-    pub fn start(self: &Arc<Self>, app: AppHandle) {
+    pub fn start(self: &Arc<Self>, app: DesktopHost) {
         *self.app.lock().unwrap_or_else(|error| error.into_inner()) = Some(app.clone());
         install_platform_event_wake(&app, self.wake.clone(), self.force_overlay_refresh.clone());
         if self.started.swap(true, Ordering::SeqCst) {
             return;
         }
         let manager = self.clone();
-        tauri::async_runtime::spawn(async move {
+        crate::application_runtime::spawn(async move {
             loop {
                 let poll_manager = manager.clone();
                 let poll_app = app.clone();
-                if let Err(error) = tauri::async_runtime::spawn_blocking(move || {
+                if let Err(error) = crate::application_runtime::spawn_blocking(move || {
                     poll_manager.poll_once(&poll_app);
                 })
                 .await
@@ -347,7 +345,7 @@ impl PrivacyManager {
         Ok(Some(disabled_name))
     }
 
-    fn poll_once(&self, app: &AppHandle) {
+    fn poll_once(&self, app: &DesktopHost) {
         let event_force_order_front = self.force_overlay_refresh.swap(false, Ordering::SeqCst);
         let settings = self
             .settings
@@ -436,8 +434,8 @@ impl PrivacyManager {
         }
     }
 
-    fn emit_snapshot_to(&self, app: &AppHandle) {
-        if let Some(window) = app.get_webview_window("main") {
+    fn emit_snapshot_to(&self, app: &DesktopHost) {
+        if let Some(window) = crate::native_ui::window(app, "main") {
             let _ = window.emit("privacy-state", self.snapshot());
         }
     }
@@ -546,7 +544,7 @@ fn normalize_settings(mut settings: PrivacySettings) -> PrivacySettings {
 
 fn schedule_overlay_reconcile(
     scheduler: Arc<OverlayScheduler>,
-    app: AppHandle,
+    app: DesktopHost,
     windows: Vec<NativeWindow>,
     style: MaskStyle,
     force_order_front: bool,
@@ -573,7 +571,7 @@ fn schedule_overlay_reconcile(
     }
 }
 
-fn dispatch_overlay_reconcile(scheduler: Arc<OverlayScheduler>, app: AppHandle) {
+fn dispatch_overlay_reconcile(scheduler: Arc<OverlayScheduler>, app: DesktopHost) {
     let callback_scheduler = scheduler.clone();
     let callback_app = app.clone();
     if let Err(error) = app.run_on_main_thread(move || {
@@ -647,7 +645,7 @@ fn reconcile_overlays(
 
 #[cfg(target_os = "macos")]
 fn install_platform_event_wake(
-    app: &AppHandle,
+    app: &DesktopHost,
     wake: Arc<Notify>,
     force_overlay_refresh: Arc<AtomicBool>,
 ) {
@@ -656,7 +654,7 @@ fn install_platform_event_wake(
 
 #[cfg(target_os = "windows")]
 fn install_platform_event_wake(
-    _app: &AppHandle,
+    _app: &DesktopHost,
     wake: Arc<Notify>,
     force_overlay_refresh: Arc<AtomicBool>,
 ) {
@@ -665,7 +663,7 @@ fn install_platform_event_wake(
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn install_platform_event_wake(
-    _app: &AppHandle,
+    _app: &DesktopHost,
     _wake: Arc<Notify>,
     _force_overlay_refresh: Arc<AtomicBool>,
 ) {

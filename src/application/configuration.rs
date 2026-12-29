@@ -1,8 +1,8 @@
 //! Shared desktop/MCP mutations. Callers hold the global configuration mutation
 //! gate while checking versions, dependencies, privileges and applying a change.
+use crate::host::DesktopHost;
 use crate::{backend::DesktopState, domain::quick_action::QuickAction};
 use arcrelay_automation::{AutomationDefinition, AutomationStep, AutomationTrigger};
-use tauri::{AppHandle, Emitter};
 
 pub async fn action_references(
     state: &DesktopState,
@@ -24,7 +24,7 @@ pub async fn action_references(
 }
 
 pub async fn save_action_locked(
-    app: &AppHandle,
+    app: &DesktopHost,
     state: &DesktopState,
     mut action: QuickAction,
     actor: &str,
@@ -109,7 +109,7 @@ pub async fn save_action_locked(
 }
 
 pub async fn delete_action_locked(
-    app: &AppHandle,
+    app: &DesktopHost,
     state: &DesktopState,
     id: &str,
     expected_revision: Option<u64>,
@@ -180,7 +180,7 @@ pub async fn delete_action_locked(
 }
 
 pub async fn save_automation_locked(
-    app: &AppHandle,
+    app: &DesktopHost,
     state: &DesktopState,
     mut definition: AutomationDefinition,
     actor: &str,
@@ -251,7 +251,7 @@ pub async fn save_automation_locked(
 }
 
 pub async fn delete_automation_locked(
-    app: &AppHandle,
+    app: &DesktopHost,
     state: &DesktopState,
     id: &str,
     expected_revision: Option<u64>,

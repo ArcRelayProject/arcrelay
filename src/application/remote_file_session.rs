@@ -2,8 +2,6 @@ use arcrelay_protocol::remote_files::{
     RemoteFileEntry, RemoteFileRequest, RemoteFileResponse, RemoteFileResult,
 };
 use std::{path::PathBuf, sync::Arc};
-#[cfg(target_os = "windows")]
-use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, serde::Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
@@ -24,10 +22,9 @@ pub struct RemoteFileTransferProgress {
 pub type RemoteFileProgressCallback =
     Arc<dyn Fn(RemoteFileTransferProgress) + Send + Sync + 'static>;
 
-#[cfg(target_os = "windows")]
-pub type RemoteFileStreamReceiver = mpsc::Receiver<Result<Vec<u8>, String>>;
-
 /// File operations require a session capability, independent of clipboard replication.
+// async_trait adds #[must_use] to every boxed Future.
+#[allow(clippy::double_must_use)]
 #[async_trait::async_trait]
 pub trait RemoteFileSession: Send + Sync {
     async fn remote_file_devices(&self) -> Vec<RemoteFileDeviceView>;
@@ -87,11 +84,4 @@ pub trait RemoteFileSession: Send + Sync {
         source: PathBuf,
         expected_modified_at_ms: i64,
     ) -> RemoteFileResult<()>;
-    #[cfg(target_os = "windows")]
-    async fn stream_remote_file(
-        &self,
-        peer_id: &str,
-        share_id: String,
-        relative_path: String,
-    ) -> Result<RemoteFileStreamReceiver, String>;
 }

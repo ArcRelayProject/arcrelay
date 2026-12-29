@@ -693,7 +693,7 @@
   }}
 />
 <main class="au-page" class:has-pane={pane !== null && screen === "edit"} bind:this={pageNode}>
-  {#if !bridge.isTauri()}<div class="au-preview-notice">
+  {#if !bridge.isDesktop()}<div class="au-preview-notice">
       {uiTranslate("浏览器预览 · 仅模拟数据与交互，不执行这台电脑上的动作", $uiLanguage)}
     </div>{/if}
   {#if error}<div class="au-error au-page-error" role="alert" tabindex="-1">

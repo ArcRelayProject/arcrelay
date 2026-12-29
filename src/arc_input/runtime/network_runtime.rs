@@ -1,3 +1,4 @@
+use super::super::network::{is_pointer_motion_batch, supersedes_motion};
 use super::*;
 
 impl ArcInputRuntime {
@@ -70,11 +71,7 @@ impl ArcInputRuntime {
                     self.update_discovered(peers).await;
                 },
                 event = network_events.recv() => match event {
-                    Ok(event) => {
-                        if let Err(error) = self.handle_network_event(event).await {
-                            self.record("protocol", error.to_string(), None);
-                        }
-                    },
+                    Ok(event) => self.dispatch_ready_events(event, &mut network_events).await,
                     Err(broadcast::error::RecvError::Lagged(count)) => {
                         self.record("network", format!("event receiver lagged by {count}"), None);
                     }
@@ -107,9 +104,40 @@ impl ArcInputRuntime {
         let _ = self.events.send(RuntimeEvent::SnapshotChanged);
     }
 
+    // Look ahead only at frames already queued. Never wait to see whether a
+    // newer position arrives. Bound the drain so other select branches run.
+    pub(super) async fn dispatch_ready_events(
+        self: &Arc<Self>,
+        mut event: NetworkEvent,
+        events: &mut broadcast::Receiver<NetworkEvent>,
+    ) {
+        for remaining in (0..32).rev() {
+            let next = if remaining > 0
+                && matches!(&event, NetworkEvent::Input { batch, .. } if is_pointer_motion_batch(batch))
+            {
+                match events.try_recv() {
+                    Ok(next) => Some(next),
+                    Err(broadcast::error::TryRecvError::Lagged(count)) => {
+                        self.record("network", format!("event receiver lagged by {count}"), None);
+                        None
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+            if let Err(error) = self.handle_network_event(event, next.as_ref()).await {
+                self.record("protocol", error.to_string(), None);
+            }
+            let Some(next) = next else { break };
+            event = next;
+        }
+    }
+
     pub(super) async fn handle_network_event(
         self: &Arc<Self>,
         event: NetworkEvent,
+        next: Option<&NetworkEvent>,
     ) -> Result<(), RuntimeError> {
         match event {
             NetworkEvent::Connected {
@@ -237,7 +265,16 @@ impl ArcInputRuntime {
                         .receive_queue
                         .record(received_at.elapsed());
                     let started = Instant::now();
-                    let result = self.handle_input(service_instance_id, batch);
+                    let following = match next {
+                        Some(NetworkEvent::Input {
+                            service_instance_id: peer,
+                            session_id: link,
+                            batch,
+                            ..
+                        }) if peer == &service_instance_id && *link == session_id => Some(batch),
+                        _ => None,
+                    };
+                    let result = self.handle_input(service_instance_id, batch, following);
                     self.pipeline_timings
                         .receive_handler
                         .record(started.elapsed());
@@ -1276,10 +1313,12 @@ impl ArcInputRuntime {
         &self,
         peer: ServiceInstanceId,
         batch: proto::InputEventBatch,
+        following: Option<&proto::InputEventBatch>,
     ) -> Result<(), RuntimeError> {
         if !self.input_sharing_enabled() {
             return Err(RuntimeError::InputSharingDisabled);
         }
+        let superseded = following.is_some_and(|next| supersedes_motion(&batch, next));
         let header = domain_header(batch.header.ok_or(RuntimeError::MissingHeader)?)?;
         if header.source_device_id != peer {
             return Err(RuntimeError::WrongPeer);
@@ -1289,6 +1328,15 @@ impl ArcInputRuntime {
         session.validate_header(&header)?;
         for event in batch.events {
             match event.event {
+                // Omit only the redundant native placement. Sequence validation
+                // and the final held-state checksum still run for every frame.
+                Some(proto::input_event::Event::PointerMotion(_))
+                    if superseded && session.held.is_empty() =>
+                {
+                    self.pipeline_timings
+                        .coalesced_motion
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 Some(proto::input_event::Event::PointerMotion(pointer)) => {
                     let router = read(&self.router).clone().ok_or(RuntimeError::NoLayout)?;
                     let routing = router.snapshot();
@@ -2412,6 +2460,10 @@ impl ArcInputRuntime {
         let scroll_inject_max_micros = self
             .input_scroll_inject_max_micros
             .swap(0, Ordering::AcqRel);
+        let coalesced_motion = self
+            .pipeline_timings
+            .coalesced_motion
+            .swap(0, Ordering::Relaxed);
         let transport = self.network.take_input_metrics();
         let active = lock(&self.session).is_some();
         if !active
@@ -2445,6 +2497,7 @@ impl ArcInputRuntime {
                 enqueued = transport.enqueued,
                 written = transport.written,
                 received = transport.received,
+                coalesced_motion,
                 queue_full = transport.queue_full,
                 queue_pending = transport.pending,
                 queue_max_pending = transport.max_pending,
@@ -2469,6 +2522,7 @@ impl ArcInputRuntime {
                 enqueued = transport.enqueued,
                 written = transport.written,
                 received = transport.received,
+                coalesced_motion,
                 queue_full = transport.queue_full,
                 queue_pending = transport.pending,
                 queue_max_pending = transport.max_pending,

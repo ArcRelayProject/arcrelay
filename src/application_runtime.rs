@@ -1,5 +1,39 @@
 //! One application-owned runtime, retained until the desktop event loop exits.
 
+use std::sync::OnceLock;
+use tokio::runtime::Handle;
+
+static HOST: OnceLock<Handle> = OnceLock::new();
+
+pub fn install(runtime: &tokio::runtime::Runtime) {
+    HOST.set(runtime.handle().clone())
+        .expect("single application runtime");
+}
+
+fn handle() -> Handle {
+    HOST.get().cloned().unwrap_or_else(Handle::current)
+}
+
+pub fn spawn<F>(job: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    handle().spawn(job)
+}
+
+pub fn spawn_blocking<F, T>(job: F) -> tokio::task::JoinHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    handle().spawn_blocking(job)
+}
+
+pub fn block_on<F: std::future::Future>(job: F) -> F::Output {
+    handle().block_on(job)
+}
+
 pub fn build() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()

@@ -71,7 +71,7 @@ ArcRelay is local-first rather than offline-only. Features that cross devices st
 - QUIC with TLS 1.3 protects device connections in transit.
 - Pairing records device identity and capability grants instead of granting every feature at once.
 - Shared folders, remote input, printing, and agent access each have separate controls.
-- Update packages are signed with the Tauri updater key before publication.
+- Update packages are signed with the Minisign key before publication.
 - Official macOS packages use a Developer ID Application signature and Apple notarization.
 - Security reports can be submitted privately through the [security policy](SECURITY.md).
 
@@ -105,13 +105,13 @@ Operating-system permissions are requested only when the corresponding feature n
 
 ## Build from source
 
-Requirements: Rust stable, Node.js 22, and the platform development dependencies required by Tauri 2.
+Requirements: the Rust toolchain pinned in `rust-toolchain.toml`, Node.js 22, and the platform development dependencies required by Rune.
 
 ```bash
 git clone https://github.com/ArcRelayProject/arcrelay.git
 cd arcrelay
 npm ci
-npm run tauri -- dev
+cargo run --locked -p arcrelay-desktop
 ```
 
 Run the normal checks before submitting a change:
@@ -120,6 +120,7 @@ Run the normal checks before submitting a change:
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
+cargo test --locked -p arcrelay-rune-ui --lib
 npm run check
 npm run lint
 npm run format:check
@@ -134,7 +135,7 @@ Official builds include an optional proprietary screenshot/OCR sidecar. Communit
 
 ## Project structure
 
-This repository contains the Tauri host, Svelte interface, native desktop integrations, and desktop release automation. Shared protocol and domain crates live under the [ArcRelayProject organization](https://github.com/ArcRelayProject) and are pinned to reviewed commits. The public workspace manifest is maintained separately in [`arcrelay-workspace`](https://github.com/ArcRelayProject/arcrelay-workspace).
+The desktop interface uses [Rune](https://github.com/anomalyco/rune) windows and [Blitz](https://github.com/DioxusLabs/blitz) for clipboard HTML. A windowless Rust host manages tray commands, shortcuts, notifications, native integrations and updates. The Svelte sources still provide the browser-facing file gateway and reference fixtures for UI comparisons. See [native desktop checks](docs/rune-desktop.md). Shared protocol and domain crates live under the [ArcRelayProject organization](https://github.com/ArcRelayProject) and are pinned to reviewed commits. The public workspace manifest is maintained separately in [`arcrelay-workspace`](https://github.com/ArcRelayProject/arcrelay-workspace).
 
 Portable quick actions use the JSON format documented in [Action Text Format](docs/action-text-format.md).
 
@@ -162,6 +163,11 @@ Set the workflow dispatch `sniptra_release` input (or repository variable
 macOS uses universal Intel/Apple Silicon components; Windows x86_64 uses native
 binaries. Windows 11 ARM64 uses x64 emulation and validates both executable
 protocols on the ARM64 runner; there is no native ARM64 Sniptra artifact.
+
+When enhanced screenshots are enabled, ArcRelay checks the bundled component in the
+background. If it advertises `capture_worker_command`, ArcRelay keeps one process waiting
+for an area capture. Disabling the feature closes the pipe. Older components and missing
+workers use `one-shot`. Replacing the executable invalidates the cached capability check.
 
 Community source builds can omit Sniptra. To embed an official component, run
 `node scripts/sniptra-release.mjs resolve sniptra-lock.json`, then

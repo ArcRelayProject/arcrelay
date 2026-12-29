@@ -2,9 +2,8 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
+use crate::host::DesktopHost;
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager};
-use tauri_plugin_notification::NotificationExt;
 
 use crate::notification::HostNotification;
 use crate::settings::{LanguagePreference, NotificationPreferences, SettingsManager};
@@ -168,7 +167,7 @@ fn previews_allowed(user_enabled: bool, presence_restricted: bool) -> bool {
 }
 
 pub fn show(
-    app: &AppHandle,
+    app: &DesktopHost,
     settings: &SettingsManager,
     notification: DesktopNotification,
 ) -> Result<DesktopNotificationDelivery, String> {
@@ -195,8 +194,7 @@ pub fn show(
     };
     if preferences.only_when_inactive && crate::windowing::main_window_active() {
         if notification.category.requires_foreground_feedback() {
-            let window = app
-                .get_webview_window("main")
+            let window = crate::native_ui::window(app, "main")
                 .ok_or_else(|| "main window is active but unavailable for feedback".to_string())?;
             window
                 .emit(
@@ -222,7 +220,7 @@ pub fn show(
 /// Attention events deliver their visual feedback before playing audio.
 /// Passive events preserve the existing audio-first behavior.
 pub fn show_with_sound(
-    app: &AppHandle,
+    app: &DesktopHost,
     settings: &SettingsManager,
     notification: DesktopNotification,
     sound: crate::sound::SoundEvent,
@@ -253,87 +251,37 @@ pub fn take_pending_transfer_request() -> Option<String> {
     PENDING_TRANSFER_REQUEST.lock().ok()?.take()
 }
 
-// Both visual-notification paths use the same silent adapter. macOS leaves
-// sound unset; notify-rust's Windows adapter uses Toast::sound(None). XDG needs
-// an explicit suppress-sound hint. Audio belongs exclusively to SoundService.
-fn silent_notification(
-    app: &AppHandle,
-    title: &str,
-    body: &str,
-) -> Result<notify_rust::Notification, String> {
-    let mut notification = notify_rust::Notification::new();
-    notification.summary(title).body(body);
-    #[cfg(target_os = "windows")]
-    {
-        let executable =
-            tauri::utils::platform::current_exe().map_err(|error| error.to_string())?;
-        let directory = executable
-            .parent()
-            .ok_or_else(|| "failed to resolve the ArcRelay application directory".to_string())?
-            .display()
-            .to_string();
-        let separator = std::path::MAIN_SEPARATOR;
-        if !(directory.ends_with(&format!("{separator}target{separator}debug"))
-            || directory.ends_with(&format!("{separator}target{separator}release")))
-        {
-            notification.app_id(&app.config().identifier);
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let identifier = if tauri::is_dev() {
-            "com.apple.Terminal"
-        } else {
-            &app.config().identifier
-        };
-        let _ = notify_rust::set_application(identifier);
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    notification.appname(&app.config().identifier);
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    notification.hint(notify_rust::Hint::SuppressSound(true));
-    Ok(notification)
-}
+mod platform;
 
 fn show_actionable(
-    app: &AppHandle,
+    app: &DesktopHost,
     title: String,
     body: String,
     action: DesktopNotificationAction,
     language: LanguagePreference,
 ) -> Result<(), String> {
-    let mut notification = silent_notification(app, &title, &body)?;
-    notification.action("open", &localized(language, "查看请求", "View request"));
-    let handle = notification
-        .show()
-        .map_err(|error| format!("failed to send system notification: {error}"))?;
     let app = app.clone();
-    std::thread::Builder::new()
-        .name("arcrelay-notification-action".into())
-        .spawn(move || {
-            handle.wait_for_action(move |selected| {
-                if selected == "__closed" {
-                    return;
+    let label = localized(language, "查看请求", "View request");
+    platform::deliver(
+        title,
+        body,
+        Some((
+            label,
+            Box::new(move || {
+                let DesktopNotificationAction::OpenTransferRequest(transfer_id) = action;
+                if let Ok(mut pending) = PENDING_TRANSFER_REQUEST.lock() {
+                    *pending = Some(transfer_id.clone());
                 }
-                match action {
-                    DesktopNotificationAction::OpenTransferRequest(transfer_id) => {
-                        if let Ok(mut pending) = PENDING_TRANSFER_REQUEST.lock() {
-                            *pending = Some(transfer_id.clone());
-                        }
-                        crate::windowing::request_main_window(app.clone());
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.emit("open-transfer-request", transfer_id);
-                        }
-                    }
+                crate::windowing::request_main_window(app.clone());
+                if let Some(window) = crate::native_ui::window(&app, "main") {
+                    let _ = window.emit("open-transfer-request", transfer_id);
                 }
-            });
-        })
-        .map_err(|error| format!("failed to listen for system notification actions: {error}"))?;
-    Ok(())
+            }),
+        )),
+    )
 }
 
-pub fn show_test(app: &AppHandle, settings: &SettingsManager) -> Result<(), String> {
+pub fn show_test(app: &DesktopHost, settings: &SettingsManager) -> Result<(), String> {
     let snapshot = settings.snapshot();
     if !snapshot.notifications.enabled {
         return Err("turn on desktop notifications first".to_string());
@@ -353,14 +301,8 @@ pub fn show_test(app: &AppHandle, settings: &SettingsManager) -> Result<(), Stri
     )
 }
 
-fn show_unfiltered(app: &AppHandle, title: String, body: String) -> Result<(), String> {
-    app.notification()
-        .request_permission()
-        .map_err(|error| format!("failed to request notification permission: {error}"))?;
-    silent_notification(app, &title, &body)?
-        .show()
-        .map(|_| ())
-        .map_err(|error| format!("failed to send system notification: {error}"))
+fn show_unfiltered(_app: &DesktopHost, title: String, body: String) -> Result<(), String> {
+    platform::deliver(title, body, None)
 }
 
 pub fn localized(language: LanguagePreference, zh_cn: &str, en_us: &str) -> String {

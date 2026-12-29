@@ -49,7 +49,7 @@ ArcRelay는 로컬 네트워크에서 기기를 찾고 인증된 암호화 연�
 
 - QUIC 및 TLS 1.3으로 기기 연결을 보호합니다.
 - 페어링은 기기 신원과 기능별 권한을 기록합니다.
-- 업데이트 패키지는 Tauri updater 키로 서명하며 설치 전에 검증합니다.
+- 업데이트 패키지는 Minisign 키로 서명하며 설치 전에 검증합니다.
 - 공식 macOS 패키지는 Developer ID 서명과 Apple 공증을 거칩니다.
 - 보안 문제는 [보안 정책](SECURITY.md)에 따라 비공개로 신고할 수 있습니다.
 
@@ -66,16 +66,16 @@ ArcRelay는 로컬 네트워크에서 기기를 찾고 인증된 암호화 연�
 
 ## 소스에서 실행
 
-Rust stable, Node.js 22, Tauri 2 플랫폼 개발 의존성이 필요합니다.
+Rust stable, Node.js 22, Rune 플랫폼 개발 의존성이 필요합니다.
 
 ```bash
 git clone https://github.com/ArcRelayProject/arcrelay.git
 cd arcrelay
 npm ci
-npm run tauri -- dev
+cargo run --locked -p arcrelay-desktop
 ```
 
-이 저장소에는 Tauri 호스트, Svelte UI, 데스크톱 통합, 릴리스 자동화가 들어 있습니다. 이슈와 범위가 명확한 Pull Request를 환영합니다. 제출하기 전에 [CONTRIBUTING.md](CONTRIBUTING.md)를 읽어 주세요.
+이 저장소에는 Rust 호스트, Rune UI, 데스크톱 통합, 릴리스 자동화가 들어 있습니다. 이슈와 범위가 명확한 Pull Request를 환영합니다. 제출하기 전에 [CONTRIBUTING.md](CONTRIBUTING.md)를 읽어 주세요.
 
 ## 라이선스와 상표
 

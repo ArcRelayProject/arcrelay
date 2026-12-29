@@ -1,6 +1,6 @@
 """Build/verify Finder layouts without requiring a GUI session on the CI host.
 
-The application is built and signed by Tauri. This script only packages that
+The application is built and signed by the desktop build script. This script only packages that
 existing bundle; the CI signs and notarizes the resulting DMG afterward.
 """
 
@@ -17,7 +17,7 @@ ICON_SIZE = 96
 
 
 def read_config(project=PROJECT):
-    return json.loads((project / "tauri.conf.json").read_text())
+    return json.loads((project / "desktop.json").read_text())
 
 
 def layout_settings(config, app, project=PROJECT):

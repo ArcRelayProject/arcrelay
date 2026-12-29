@@ -381,7 +381,7 @@ pub fn start_session_events(owner: DesktopAutomations) {
         let owner = owner.clone();
         let block = block2::RcBlock::new(move |_: NonNull<NSNotification>| {
             let owner = owner.clone();
-            tauri::async_runtime::spawn(async move {
+            crate::application_runtime::spawn(async move {
                 owner.system_event(kind).await;
             });
         });

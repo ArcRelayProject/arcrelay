@@ -30,7 +30,7 @@ static INSTALLED_APP_ICONS: OnceLock<Mutex<HashMap<String, Option<String>>>> = O
 #[arcrelay_desktop_ipc::command]
 pub async fn get_bootstrap_state(state: State<'_, DesktopState>) -> Result<BootstrapState, String> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || state.snapshot())
+    crate::application_runtime::spawn_blocking(move || state.snapshot())
         .await
         .map_err(|error| error.to_string())
 }
@@ -40,7 +40,7 @@ pub async fn get_action_presets(
     state: State<'_, DesktopState>,
 ) -> Result<Vec<ActionPresetView>, String> {
     let service = state.action_service.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::application_runtime::spawn_blocking(move || {
         service
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -52,12 +52,12 @@ pub async fn get_action_presets(
 
 #[arcrelay_desktop_ipc::command]
 pub async fn install_action_preset(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, DesktopState>,
     preset_id: String,
 ) -> Result<BootstrapState, String> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::application_runtime::spawn_blocking(move || {
         state
             .action_service
             .lock()
@@ -84,13 +84,13 @@ pub async fn list_installed_apps(refresh: bool) -> Result<Vec<InstalledAppView>,
     }
 
     #[cfg(target_os = "linux")]
-    let apps = tauri::async_runtime::spawn_blocking(
+    let apps = crate::application_runtime::spawn_blocking(
         crate::application::automations::platform::installed_linux_apps,
     )
     .await
     .map_err(|e| e.to_string())??;
     #[cfg(not(target_os = "linux"))]
-    let apps = tauri::async_runtime::spawn_blocking(|| {
+    let apps = crate::application_runtime::spawn_blocking(|| {
         let options = app_info::ListOptions::new();
         let report = app_info::get_installed_apps_with_options(options)
             .map_err(|error| format!("failed to scan installed applications: {error}"))?;
@@ -165,7 +165,7 @@ pub async fn get_installed_app_icon(path: String) -> Result<Option<String>, Stri
         return Ok(icon);
     }
     let icon_path = path.clone();
-    let icon = tauri::async_runtime::spawn_blocking(move || {
+    let icon = crate::application_runtime::spawn_blocking(move || {
         app_info::get_file_icon(&icon_path, 48)
             .ok()
             .as_ref()
@@ -200,7 +200,7 @@ fn icon_data_url(icon: &app_info::Icon) -> Option<String> {
 #[arcrelay_desktop_ipc::command]
 pub async fn export_actions_text(state: State<'_, DesktopState>) -> Result<String, String> {
     let service = state.action_service.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::application_runtime::spawn_blocking(move || {
         service
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -216,7 +216,7 @@ pub async fn import_actions_text(
     text: String,
 ) -> Result<ImportActionsResponse, String> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::application_runtime::spawn_blocking(move || {
         let result = state
             .action_service
             .lock()
@@ -233,14 +233,14 @@ pub async fn import_actions_text(
 
 #[arcrelay_desktop_ipc::command]
 pub async fn validate_action_shortcut(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, DesktopState>,
     action_id: String,
     shortcut: String,
 ) -> Result<(), String> {
     let _mutation = crate::action_shortcuts::MUTATION.lock().await;
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::application_runtime::spawn_blocking(move || {
         {
             let service = state
                 .action_service
@@ -263,7 +263,7 @@ pub async fn validate_action_shortcut(
 
 #[arcrelay_desktop_ipc::command]
 pub async fn save_action(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, DesktopState>,
     action: QuickAction,
 ) -> Result<BootstrapState, String> {
@@ -274,7 +274,7 @@ pub async fn save_action(
 
 #[arcrelay_desktop_ipc::command]
 pub async fn delete_action(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, DesktopState>,
     action_id: String,
 ) -> Result<BootstrapState, String> {
@@ -288,7 +288,7 @@ pub async fn delete_action(
 
 #[arcrelay_desktop_ipc::command]
 pub async fn execute_action(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, DesktopState>,
     action_id: String,
 ) -> Result<String, String> {
@@ -307,7 +307,7 @@ pub async fn execute_action(
         .unwrap_or_else(|error| error.into_inner())
         .find(&action_id)
         .is_some_and(QuickAction::is_toggle);
-    let result = tauri::async_runtime::spawn_blocking(move || {
+    let result = crate::application_runtime::spawn_blocking(move || {
         crate::application::action_service::execute_by_id(&service, &action_id)
     })
     .await
@@ -324,7 +324,7 @@ pub async fn set_privacy_enabled(
     enabled: bool,
 ) -> Result<PrivacySnapshot, String> {
     let privacy = state.privacy.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::application_runtime::spawn_blocking(move || {
         privacy.set_enabled(enabled);
         privacy.snapshot()
     })
@@ -338,7 +338,7 @@ pub async fn update_privacy_settings(
     settings: PrivacySettings,
 ) -> Result<PrivacySnapshot, String> {
     let privacy = state.privacy.clone();
-    tauri::async_runtime::spawn_blocking(move || privacy.update_settings(settings))
+    crate::application_runtime::spawn_blocking(move || privacy.update_settings(settings))
         .await
         .map_err(|error| error.to_string())?
 }
@@ -349,7 +349,7 @@ pub async fn get_action_output(
     action_id: String,
 ) -> Result<crate::application::output_manager::ActionOutputSnapshot, String> {
     let output = state.output_manager.clone();
-    tauri::async_runtime::spawn_blocking(move || output.snapshot(&action_id))
+    crate::application_runtime::spawn_blocking(move || output.snapshot(&action_id))
         .await
         .map_err(|error| error.to_string())
 }
@@ -361,7 +361,7 @@ pub async fn list_notifications(
     limit: usize,
 ) -> Result<Vec<NotificationView>, String> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::application_runtime::spawn_blocking(move || {
         state.notification_views(include_read, limit.min(500))
     })
     .await
@@ -370,11 +370,11 @@ pub async fn list_notifications(
 
 #[arcrelay_desktop_ipc::command]
 pub async fn create_test_notification(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, DesktopState>,
 ) -> Result<Vec<NotificationView>, String> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::application_runtime::spawn_blocking(move || {
         state.notification_store.create(NewNotification {
             title: "测试通知：Host 队列工作正常".to_string(),
             body: "这条通知由桌面端写入 Host 持久队列。手机离线时会保留，任一已配对设备阅读后会在 Host 标记为全局已读。".to_string(),
@@ -391,12 +391,12 @@ pub async fn create_test_notification(
 
 #[arcrelay_desktop_ipc::command]
 pub async fn mark_notification_read(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, DesktopState>,
     notification_id: String,
 ) -> Result<Vec<NotificationView>, String> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::application_runtime::spawn_blocking(move || {
         state.notification_store.mark_read(
             &notification_id,
             Some("desktop-host"),
@@ -411,12 +411,12 @@ pub async fn mark_notification_read(
 
 #[arcrelay_desktop_ipc::command]
 pub async fn delete_notification(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, DesktopState>,
     notification_id: String,
 ) -> Result<Vec<NotificationView>, String> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::application_runtime::spawn_blocking(move || {
         if !state.notification_store.delete(&notification_id)? {
             return Err("notification does not exist".to_string());
         }

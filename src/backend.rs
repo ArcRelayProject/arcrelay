@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
+use crate::host::DesktopHost;
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::info;
 
@@ -66,25 +66,29 @@ fn compose_native_service(
     device_id: String,
     device_name: String,
     resources: Arc<arcrelay_content::ContentResources>,
+    history_enabled: bool,
 ) -> arcrelay_core::Result<ArcRelayService> {
     let input_control: Arc<dyn InputControlRepository> = Arc::new(NativeInputControl::new());
     let window_manager: Arc<dyn WindowManagerRepository> = Arc::new(NativeWindowManager::new());
-    let clipboard_repository: Arc<dyn ClipboardRepository> =
-        Arc::new(NativeClipboard::with_resources(
-            database_path,
-            window_manager.clone(),
-            device_id,
-            device_name,
-            resources,
-        )?);
+    let clipboard = if crate::product::clipboard_active() {
+        let repository: Arc<dyn ClipboardRepository> =
+            Arc::new(NativeClipboard::with_resources_and_history(
+                database_path,
+                window_manager.clone(),
+                device_id,
+                device_name,
+                resources,
+                history_enabled,
+            )?);
+        ClipboardApplicationService::new(repository, input_control.clone())
+    } else {
+        ClipboardApplicationService::inactive()
+    };
     Ok(ArcRelayService::compose(
         Arc::new(SysInfoMonitor::new()),
         Arc::new(SysInfoProcessRepo::new()),
         Arc::new(NativeMediaControl::new()),
-        Arc::new(ClipboardApplicationService::new(
-            clipboard_repository,
-            input_control.clone(),
-        )),
+        Arc::new(clipboard),
         Arc::new(NativeDeviceRepo::new()),
         window_manager,
         input_control,
@@ -244,10 +248,12 @@ struct PendingPairingResponse {
 impl RuntimeViewState {
     fn new(port: u16) -> Self {
         let mut activity = VecDeque::with_capacity(MAX_ACTIVITY_LINES);
-        activity.push_back(format!("service started on port {port}"));
-        activity.push_back("waiting for device connections".to_string());
+        if port != 0 {
+            activity.push_back(format!("service started on port {port}"));
+            activity.push_back("waiting for device connections".to_string());
+        }
         Self {
-            server_running: true,
+            server_running: port != 0,
             connected_devices: Vec::new(),
             connected_device_counts: HashMap::new(),
             input_connected_device_ids: HashSet::new(),
@@ -483,7 +489,9 @@ impl DesktopState {
     pub fn snapshot(&self) -> BootstrapState {
         let mut revision = lock_unpoison(&self.snapshot_revision);
         *revision += 1;
-        let actions = {
+        let actions = if !crate::product::is_suite() {
+            Vec::new()
+        } else {
             let mut service = lock_unpoison(&self.action_service);
             service.reap_finished_toggles();
             let items = service.actions().to_vec();
@@ -552,7 +560,11 @@ impl DesktopState {
                 runtime.activity.iter().cloned().collect(),
             )
         };
-        let unread_notification_count = self.notification_store.unread_count().unwrap_or_default();
+        let unread_notification_count = if crate::product::is_suite() {
+            self.notification_store.unread_count().unwrap_or_default()
+        } else {
+            0
+        };
         DesktopRuntimeState {
             revision,
             port: self.port,
@@ -713,21 +725,21 @@ impl DesktopState {
         Ok(())
     }
 
-    pub fn emit_runtime_snapshot(&self, app: &AppHandle) {
-        if let Some(window) = app.get_webview_window("main") {
+    pub fn emit_runtime_snapshot(&self, app: &DesktopHost) {
+        if let Some(window) = crate::native_ui::window(app, "main") {
             let mut revision = lock_unpoison(&self.snapshot_revision);
             *revision += 1;
             let _ = window.emit("desktop-runtime", self.runtime_snapshot(*revision));
         }
     }
 
-    pub fn emit_snapshot(&self, app: &AppHandle) {
-        if let Some(window) = app.get_webview_window("main") {
+    pub fn emit_snapshot(&self, app: &DesktopHost) {
+        if let Some(window) = crate::native_ui::window(app, "main") {
             let _ = window.emit("desktop-state", self.snapshot());
         }
     }
 
-    pub fn set_pending_pairing(&self, request: PairingRequestForApproval, app: &AppHandle) {
+    pub fn set_pending_pairing(&self, request: PairingRequestForApproval, app: &DesktopHost) {
         let view = PendingPairingView {
             device_name: request.device_name.clone(),
             device_id: request.device_id.clone(),
@@ -802,7 +814,7 @@ impl DesktopState {
             .is_some_and(|pending| pending.device_id == device_id)
     }
 
-    pub fn finish_pairing(&self, accepted: bool, app: &AppHandle) {
+    pub fn finish_pairing(&self, accepted: bool, app: &DesktopHost) {
         let mut runtime = write_unpoison(&self.runtime);
         if let Some(pairing) = runtime.pending_pairing.take() {
             runtime.push_activity(format!(
@@ -815,7 +827,7 @@ impl DesktopState {
         self.emit_runtime_snapshot(app);
     }
 
-    fn apply_server_event(&self, event: ServerEvent, app: &AppHandle) {
+    fn apply_server_event(&self, event: ServerEvent, app: &DesktopHost) {
         log_server_event(&event);
         let metrics_only = matches!(&event, ServerEvent::InputMetrics { .. });
         let permission_required = matches!(&event, ServerEvent::InputPermissionRequired { .. });
@@ -975,7 +987,7 @@ impl DesktopState {
             }
         }
         if metrics_only {
-            if let Some(window) = app.get_webview_window("main") {
+            if let Some(window) = crate::native_ui::window(app, "main") {
                 let metrics = read_unpoison(&self.runtime).input_metrics.clone();
                 let _ = window.emit("input-metrics", metrics);
             }
@@ -984,19 +996,23 @@ impl DesktopState {
         }
     }
 
-    pub fn set_input_connected_devices(&self, devices: Vec<ConnectedDeviceView>, app: &AppHandle) {
+    pub fn set_input_connected_devices(
+        &self,
+        devices: Vec<ConnectedDeviceView>,
+        app: &DesktopHost,
+    ) {
         let changed = write_unpoison(&self.runtime).sync_input_connected_devices(devices);
         if changed {
             self.emit_runtime_snapshot(app);
         }
     }
 
-    pub fn set_paired_devices(&self, devices: Vec<ConnectedDeviceView>, app: &AppHandle) {
+    pub fn set_paired_devices(&self, devices: Vec<ConnectedDeviceView>, app: &DesktopHost) {
         write_unpoison(&self.runtime).paired_devices = devices;
         self.emit_runtime_snapshot(app);
     }
 
-    pub fn set_input_permission(&self, permission: InputPermissionState, app: &AppHandle) {
+    pub fn set_input_permission(&self, permission: InputPermissionState, app: &DesktopHost) {
         let previous = {
             let mut runtime = write_unpoison(&self.runtime);
             let previous = runtime.input_permission;
@@ -1020,7 +1036,7 @@ impl DesktopState {
             .try_send(BackendCommand::RefreshInputPermission(None));
     }
 
-    fn set_server_running(&self, running: bool, app: &AppHandle) {
+    fn set_server_running(&self, running: bool, app: &DesktopHost) {
         let mut runtime = write_unpoison(&self.runtime);
         runtime.server_running = running;
         if !running {
@@ -1036,7 +1052,7 @@ impl DesktopState {
         self.clipboard_sync.clone()
     }
 
-    pub async fn shutdown_and_exit(&self, app: AppHandle) {
+    pub async fn shutdown_and_exit(&self, app: DesktopHost) {
         if self.quitting.swap(true, Ordering::SeqCst) {
             return;
         }

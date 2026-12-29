@@ -138,12 +138,14 @@ impl ClipboardSyncManager {
             .manual_merge_gate
             .try_lock()
             .map_err(|_| "clipboard synchronization is already running".to_owned())?;
-        if !self.clipboard.sync_preferences().enabled {
+        if !self.scope.allows(CapabilityId::ClipboardSync)
+            || !self.clipboard.sync_preferences().enabled
+        {
             return Err("clipboard synchronization is disabled".into());
         }
         let transports = self.replica_transports().await;
         if transports.is_empty() {
-            return Err("no online desktop supports reliable clipboard synchronization; update both desktops and reconnect".into());
+            return Err("no connected desktop has clipboard sync access; check pairing permissions and app versions".into());
         }
         let mut result = ClipboardMergeSummary {
             devices: transports.len(),
@@ -154,19 +156,30 @@ impl ClipboardSyncManager {
             connected.extend(registry.list_connected().await);
         }
         let discovered = self.discovered.lock().await;
-        let unsupported = connected
+        let other_desktops = connected
             .into_iter()
             .filter(|id| !transports.contains_key(id))
             .filter_map(|id| discovered.get(&id))
             .filter(|peer| hosts_desktop_control_service(&peer.metadata.platform))
-            .map(|peer| {
-                format!(
-                    "{}: update this desktop to use reliable clipboard synchronization",
-                    peer.metadata.name
-                )
-            })
+            .map(|peer| (peer.device_id.clone(), peer.metadata.name.clone()))
             .collect::<Vec<_>>();
         drop(discovered);
+        // A connected keyboard-only desktop is intentionally missing this
+        // feature. Count only peers paired for clipboard replication.
+        let mut unsupported = Vec::new();
+        if let Some(network) = self.network.get() {
+            for (peer_id, name) in other_desktops {
+                let grants = network.grants(&peer_id).await.map_err(|e| e.to_string())?;
+                if grants.iter().any(|grant| {
+                    grant.capability == CapabilityId::ClipboardSync
+                        && grant.direction == GrantDirection::Outbound
+                }) {
+                    unsupported.push(format!(
+                        "{name}: check clipboard sync availability, pairing permissions and app version"
+                    ));
+                }
+            }
+        }
         // A second pass propagates records learned from one peer to another peer
         // visited earlier. Success requires a stable zero-change round for all.
         for _ in 0..3 {

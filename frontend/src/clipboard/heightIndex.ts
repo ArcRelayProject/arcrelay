@@ -6,9 +6,9 @@ export class HeightIndex {
   private readonly sums: Float64Array;
 
   constructor(rows: readonly { id: number; height: number }[]) {
-    this.ids = rows.map(row => row.id);
+    this.ids = rows.map((row) => row.id);
     this.positions = new Map(rows.map((row, index) => [row.id, index]));
-    this.heights = Float64Array.from(rows, row => HeightIndex.validHeight(row.height));
+    this.heights = Float64Array.from(rows, (row) => HeightIndex.validHeight(row.height));
     this.sums = new Float64Array(rows.length + 1);
     for (let i = 1; i < this.sums.length; i++) {
       this.sums[i] += this.heights[i - 1];
@@ -18,12 +18,21 @@ export class HeightIndex {
   }
 
   private static validHeight(height: number) {
-    if (!Number.isFinite(height) || height <= 0) throw new RangeError("Row height must be positive and finite");
+    if (!Number.isFinite(height) || height <= 0)
+      throw new RangeError("Row height must be positive and finite");
     return height;
   }
 
-  get length() { return this.ids.length; }
-  get total() { return this.offset(this.length); }
+  get length() {
+    return this.ids.length;
+  }
+  get total() {
+    return this.offset(this.length);
+  }
+
+  indexOf(id: number | null) {
+    return id === null ? -1 : (this.positions.get(id) ?? -1);
+  }
 
   set(id: number, height: number) {
     const index = this.positions.get(id);
@@ -35,7 +44,8 @@ export class HeightIndex {
 
   offset(index: number) {
     let sum = 0;
-    for (let i = Math.max(0, Math.min(Math.trunc(index), this.length)); i > 0; i -= i & -i) sum += this.sums[i];
+    for (let i = Math.max(0, Math.min(Math.trunc(index), this.length)); i > 0; i -= i & -i)
+      sum += this.sums[i];
     return sum;
   }
 

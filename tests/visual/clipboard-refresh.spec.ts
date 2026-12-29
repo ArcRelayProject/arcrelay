@@ -111,6 +111,8 @@ test("an update refreshes paginated rows and keeps the viewport", async ({ page 
   await expect
     .poll(() => page.evaluate(() => (window as any).__clipboardRefresh.reads))
     .toBeGreaterThanOrEqual(2);
+  // A bridge read starts before the next page has extended the scroll range.
+  await expect(page.locator("[data-clipboard-id]").first()).toHaveAttribute("aria-setsize", "120");
   await page.locator(".clipboard-list").evaluate((node) => {
     node.scrollTop += 1200;
   });

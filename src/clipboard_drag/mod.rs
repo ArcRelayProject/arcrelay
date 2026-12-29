@@ -1,4 +1,4 @@
-//! Local clipboard drag-out. Payloads stay in Rust; the WebView receives only
+//! Local clipboard drag-out. The native picker prepares
 //! short-lived, window-bound tokens. Preparing a drag never activates a record.
 mod cache;
 mod html;
@@ -12,16 +12,18 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+use crate::host::DesktopHost;
+use crate::native_ui::NativeWindow;
 use arcrelay_core::domain::clipboard::{
     ClipboardExportRecord, ClipboardPayload, CLIPBOARD_EXPORT_MAX_RECORDS,
 };
+use base64::Engine as _;
 use image::ImageEncoder;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
 use crate::backend::DesktopState;
 use cache::{ExportFile, ExportLease};
-use native::{NativeDragOutcome, NativeDragPayload};
+use native::NativeDragPayload;
 
 const PREPARED_TTL: Duration = Duration::from_secs(120);
 const MAX_PREPARED: usize = 4;
@@ -121,7 +123,7 @@ pub struct ClipboardDragService {
     slots: Arc<tokio::sync::Semaphore>,
     generation: AtomicU64,
     stop: tokio_util::sync::CancellationToken,
-    maintenance: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    maintenance: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl Default for ClipboardDragService {
@@ -141,6 +143,26 @@ pub fn is_dragging() -> bool {
     ACTIVE.load(Ordering::Acquire)
 }
 
+// AppKit may never end a drag started as the mouse was released. Give normal
+// drop callbacks time to arrive, without imposing a timeout on a held drag.
+#[cfg(any(target_os = "macos", test))]
+async fn missing_drag_completion(mut button_down: impl FnMut() -> Option<bool>) -> bool {
+    let mut released = None;
+    loop {
+        match button_down() {
+            None => return false, // Completed or superseded.
+            Some(true) => released = None,
+            Some(false) => {
+                let since = released.get_or_insert_with(tokio::time::Instant::now);
+                if since.elapsed() >= Duration::from_secs(1) {
+                    return true;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 fn require_access(state: &DesktopState) -> Result<(), String> {
     crate::presence_access::require_clipboard_access(state)?;
     if !state.settings.snapshot().clipboard_enabled {
@@ -149,16 +171,15 @@ fn require_access(state: &DesktopState) -> Result<(), String> {
     Ok(())
 }
 
-fn require_owner(window: &WebviewWindow) -> Result<(), String> {
+fn require_owner(window: &NativeWindow) -> Result<(), String> {
     if window.label() != crate::windowing::CLIPBOARD_WINDOW_LABEL {
         return Err("clipboard dragging is only available in the clipboard window".into());
     }
     Ok(())
 }
 
-fn cache_root(app: &AppHandle) -> Result<PathBuf, String> {
-    app.path()
-        .app_cache_dir()
+fn cache_root(_app: &DesktopHost) -> Result<PathBuf, String> {
+    crate::host::cache_dir()
         .map(|root| root.join("clipboard-exports"))
         .map_err(|_| "clipboard export cache is unavailable".into())
 }
@@ -197,7 +218,7 @@ impl ClipboardDragService {
 
     /// Called from setup, after the application's long-lived async runtime is
     /// installed. `default()` itself performs no IO and requires no runtime.
-    pub fn start_maintenance(self: &Arc<Self>, app: &AppHandle) {
+    pub fn start_maintenance(self: &Arc<Self>, app: &DesktopHost) {
         let Ok(root) = cache_root(app) else { return };
         let mut handle = self.maintenance.lock().unwrap_or_else(|e| e.into_inner());
         if handle.is_some() {
@@ -205,13 +226,13 @@ impl ClipboardDragService {
         }
         let service = Arc::downgrade(self);
         let stop = self.stop.clone();
-        *handle = Some(tauri::async_runtime::spawn(async move {
+        *handle = Some(crate::application_runtime::spawn(async move {
             loop {
                 let Some(service) = service.upgrade() else {
                     break;
                 };
                 let root = root.clone();
-                let _ = tauri::async_runtime::spawn_blocking(move || {
+                let _ = crate::application_runtime::spawn_blocking(move || {
                     service.expire_prepared();
                     let _gate = service.cache_gate.lock().unwrap_or_else(|e| e.into_inner());
                     let _ =
@@ -229,7 +250,7 @@ impl ClipboardDragService {
     pub async fn prepare(
         self: &Arc<Self>,
         state: &DesktopState,
-        window: &WebviewWindow,
+        window: &NativeWindow,
         ids: Vec<u64>,
         mode: ClipboardDragMode,
         selection: Option<ClipboardDragSelection>,
@@ -257,7 +278,7 @@ impl ClipboardDragService {
             .collect();
         let root = cache_root(window.app_handle())?;
         let service = self.clone();
-        let (payload, lease) = tauri::async_runtime::spawn_blocking(move || {
+        let (payload, lease) = crate::application_runtime::spawn_blocking(move || {
             // Keep admission until the blocking IO completes, even if IPC is cancelled.
             let _permit = permit;
             let assembly = assemble(records, mode, selection)?;
@@ -291,6 +312,7 @@ impl ClipboardDragService {
         .await
         .map_err(|e| e.to_string())??;
         require_access(state)?;
+        native::validate_payload(&payload)?;
         if self.generation.load(Ordering::Acquire) != generation {
             return Err("clipboard drag preparation was cancelled".into());
         }
@@ -334,7 +356,7 @@ impl ClipboardDragService {
     pub async fn start(
         self: &Arc<Self>,
         state: &DesktopState,
-        window: &WebviewWindow,
+        window: &NativeWindow,
         token: String,
     ) -> Result<(), String> {
         require_owner(window)?;
@@ -361,7 +383,7 @@ impl ClipboardDragService {
                 .files
                 .clone()
         };
-        tauri::async_runtime::spawn_blocking(move || validate_files(files))
+        crate::application_runtime::spawn_blocking(move || validate_files(files))
             .await
             .map_err(|e| e.to_string())??;
         if !state
@@ -402,54 +424,68 @@ impl ClipboardDragService {
             });
             prepared.payload
         };
-        let app = window.app_handle().clone();
-        let native_window = window.clone();
-        let service = self.clone();
-        let failure_service = self.clone();
-        let failure_app = app.clone();
-        let failure_token = token.clone();
-        if let Err(error) = window.run_on_main_thread(move || {
-            // Authorization can change while the UI dispatch was queued.
-            if let Some(state) = app.try_state::<DesktopState>() {
-                if require_access(&state).is_err() {
-                    service.finish(&app, &token, ClipboardDragOutcome::Cancelled, None);
-                    return;
-                }
-            }
-            let callback_service = service.clone();
-            let callback_app = app.clone();
-            let callback_token = token.clone();
-            let result = native::start(
-                &native_window,
-                prepared,
-                Box::new(move |outcome| {
-                    callback_service.finish(
-                        &callback_app,
-                        &callback_token,
-                        match outcome {
-                            NativeDragOutcome::Dropped => ClipboardDragOutcome::Dropped,
-                            NativeDragOutcome::Cancelled => ClipboardDragOutcome::Cancelled,
-                        },
-                        None,
-                    );
-                }),
-            );
-            if let Err(error) = result {
-                service.finish(&app, &token, ClipboardDragOutcome::Failed, Some(error));
-            }
-        }) {
-            failure_service.finish(
-                &failure_app,
-                &failure_token,
-                ClipboardDragOutcome::Failed,
-                Some(error.to_string()),
-            );
-            return Err(error.to_string());
+        let app = window.app_handle();
+        let event = serde_json::json!({
+            "token":token, "files":prepared.files, "text":prepared.text, "html":prepared.html,
+            "preview":base64::engine::general_purpose::STANDARD.encode(prepared.preview_png),
+        });
+        // A release can race the outgoing event. Publish the lease flag before
+        // cancellation or a fast native callback can take the active lease.
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if prepared.cancelled.load(Ordering::Acquire) || require_access(state).is_err() {
+            drop(sessions);
+            self.finish(app, &token, ClipboardDragOutcome::Cancelled, None);
+            return Err("clipboard drag was cancelled".into());
         }
+        let result = window.emit("native-drag", event);
+        prepared.offered.store(result.is_ok(), Ordering::Release);
+        drop(sessions);
+        if let Err(e) = result {
+            self.finish(
+                app,
+                &token,
+                ClipboardDragOutcome::Failed,
+                Some(e.to_string()),
+            );
+            return Err(e.to_string());
+        }
+        #[cfg(target_os = "macos")]
+        self.watch_release(app, token);
         Ok(())
     }
 
-    pub fn cancel(&self, window: &WebviewWindow, token: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    fn watch_release(self: &Arc<Self>, app: &DesktopHost, token: String) {
+        let service = self.clone();
+        let app = app.clone();
+        crate::application_runtime::spawn(async move {
+            let missing = missing_drag_completion(|| {
+                let sessions = service.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                let drag = sessions.active.as_ref()?;
+                (drag.token == token && !drag.finishing && !service.stop.is_cancelled())
+                    .then(|| objc2_app_kit::NSEvent::pressedMouseButtons() & 1 != 0)
+            })
+            .await;
+            if missing {
+                tracing::warn!(
+                    event = "clipboard.drag.missing_completion",
+                    "ending clipboard drag after mouse release without a native callback"
+                );
+                service.finish(&app, &token, ClipboardDragOutcome::Cancelled, None);
+            }
+        });
+    }
+
+    pub fn native_complete(self: &Arc<Self>, app: &DesktopHost, token: &str, dropped: bool) {
+        let outcome = if dropped {
+            ClipboardDragOutcome::Dropped
+        } else {
+            ClipboardDragOutcome::Cancelled
+        };
+        self.finish(app, token, outcome, None);
+    }
+
+    pub fn cancel(self: &Arc<Self>, window: &NativeWindow, token: &str) -> Result<(), String> {
         require_owner(window)?;
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let prepared = if sessions
@@ -461,21 +497,31 @@ impl ClipboardDragService {
         } else {
             None
         };
-        if let Some(active) = sessions
+        let active = sessions
             .active
             .as_ref()
-            .filter(|p| p.token == token && p.owner == window.label())
-        {
-            active.cancelled.store(true, Ordering::Release);
+            .filter(|p| p.token == token && p.owner == window.label());
+        let cancel_active = active.is_some();
+        if let Some(drag) = active {
+            drag.cancelled.store(true, Ordering::Release);
         }
         drop(sessions);
         drop(prepared);
+        if cancel_active {
+            // Rune does not send an OS completion for an aborted handoff.
+            self.finish(
+                window.app_handle(),
+                token,
+                ClipboardDragOutcome::Cancelled,
+                None,
+            );
+        }
         Ok(())
     }
 
     fn finish(
         self: &Arc<Self>,
-        app: &AppHandle,
+        app: &DesktopHost,
         token: &str,
         outcome: ClipboardDragOutcome,
         error: Option<String>,
@@ -494,10 +540,10 @@ impl ClipboardDragService {
         let service = self.clone();
         let app = app.clone();
         let token = token.to_string();
-        tauri::async_runtime::spawn(async move {
+        crate::application_runtime::spawn(async move {
             let cleanup = service.clone();
             let cleanup_token = token.clone();
-            let _ = tauri::async_runtime::spawn_blocking(move || {
+            let _ = crate::application_runtime::spawn_blocking(move || {
                 let _gate = cleanup.cache_gate.lock().unwrap_or_else(|e| e.into_inner());
                 // Keep the active lease protected until its retention has been
                 // extended from completion, even for a very long-running drag.
@@ -516,15 +562,18 @@ impl ClipboardDragService {
                 }
                 ACTIVE.store(false, Ordering::Release);
             }).await;
-            let _ = app.emit_to(
-                crate::windowing::CLIPBOARD_WINDOW_LABEL,
-                DRAG_ENDED,
-                ClipboardDragEnded {
-                    token,
-                    outcome,
-                    error,
-                },
-            );
+            if let Some(window) =
+                crate::native_ui::window(&app, crate::windowing::CLIPBOARD_WINDOW_LABEL)
+            {
+                let _ = window.emit(
+                    DRAG_ENDED,
+                    ClipboardDragEnded {
+                        token,
+                        outcome,
+                        error,
+                    },
+                );
+            }
             // The native adapter has already unwound its final callback. This
             // dispatch originates off the UI thread, after file lease cleanup.
             let handle = app.clone();
@@ -558,18 +607,18 @@ impl ClipboardDragService {
             std::mem::take(&mut sessions.prepared)
         };
         if !prepared.is_empty() {
-            tauri::async_runtime::spawn_blocking(move || drop(prepared));
+            crate::application_runtime::spawn_blocking(move || drop(prepared));
         }
     }
 }
 
-pub fn invalidate(app: &AppHandle) {
+pub fn invalidate(app: &DesktopHost) {
     if let Some(service) = app.try_state::<Arc<ClipboardDragService>>() {
         service.invalidate();
     }
 }
 
-pub fn shutdown(app: &AppHandle) {
+pub fn shutdown(app: &DesktopHost) {
     if let Some(service) = app.try_state::<Arc<ClipboardDragService>>() {
         service.invalidate();
         service.stop.cancel();
@@ -649,7 +698,7 @@ fn assemble(
         {
             return Err("invalid clipboard text selection".into());
         }
-        // The trusted local WebView supplies the browser selection, just like
+        // The local picker supplies the rendered selection, just like
         // paste-selected-text. Rendered Markdown/HTML may join noncontiguous
         // source ranges, so substring validation would reject valid selections.
         let valid = matches!(
@@ -846,6 +895,26 @@ fn image_preview(png: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn drag_recovery_requires_sustained_release_of_the_same_session() {
+        let start = tokio::time::Instant::now();
+        assert!(
+            missing_drag_completion(|| {
+                let ms = start.elapsed().as_millis();
+                Some(ms < 2000 || (2600..3200).contains(&ms))
+            })
+            .await
+        );
+        assert!(start.elapsed() >= Duration::from_millis(4200));
+        let start = tokio::time::Instant::now();
+        assert!(
+            !missing_drag_completion(|| {
+                (start.elapsed() < Duration::from_millis(600)).then_some(false)
+            })
+            .await
+        );
+    }
 
     #[test]
     fn completed_drag_keeps_an_available_unlocked_clipboard_window_visible() {

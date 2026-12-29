@@ -1,10 +1,12 @@
 import { defineConfig } from "vite";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
+import { sveltePhosphorOptimize } from "phosphor-svelte/vite";
 import { resolve } from "node:path";
 
 export default defineConfig({
   root: resolve(import.meta.dirname),
-  plugins: [svelte()],
+  plugins: [svelte(), sveltePhosphorOptimize()],
+  optimizeDeps: { exclude: ["phosphor-svelte"] },
   clearScreen: false,
   server: {
     host: "0.0.0.0",

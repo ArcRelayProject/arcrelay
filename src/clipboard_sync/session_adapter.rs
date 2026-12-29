@@ -118,13 +118,4 @@ impl RemoteFileSession for ClipboardSyncManager {
         )
         .await
     }
-    #[cfg(target_os = "windows")]
-    async fn stream_remote_file(
-        &self,
-        peer_id: &str,
-        share_id: String,
-        relative_path: String,
-    ) -> Result<RemoteFileStreamReceiver, String> {
-        ClipboardSyncManager::stream_remote_file(self, peer_id, share_id, relative_path).await
-    }
 }

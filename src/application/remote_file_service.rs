@@ -1,8 +1,9 @@
 use crate::backend::DesktopState;
+use crate::host::DesktopHost;
 use crate::remote_files::LocalSharedDirectory;
 use arcrelay_files::FileError;
 use arcrelay_protocol::remote_files::{
-    RemoteFileDirectoryPage, RemoteFileEntry, RemoteFileKind, RemoteFileRequest, RemoteFileShare,
+    RemoteFileDirectoryPage, RemoteFileEntry, RemoteFileRequest, RemoteFileShare,
     RemoteFileSortDirection, RemoteFileSortKey, DEFAULT_REMOTE_DIRECTORY_PAGE_SIZE,
 };
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -12,23 +13,12 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use tauri::{AppHandle, Emitter, Manager};
-use tauri_plugin_dialog::DialogExt;
 
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
-#[cfg(target_os = "macos")]
-#[path = "../commands/remote_file_drag_macos.rs"]
-mod remote_file_drag_macos;
-
-#[cfg(target_os = "windows")]
-#[path = "../commands/remote_file_drag_windows.rs"]
-mod remote_file_drag_windows;
-
-#[cfg(target_os = "linux")]
-#[path = "../commands/remote_file_drag_linux.rs"]
-mod remote_file_drag_linux;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+use arcrelay_protocol::remote_files::RemoteFileKind;
 
 const MAX_EDITABLE_REMOTE_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const REMOTE_EDIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
@@ -197,7 +187,7 @@ pub struct RemoteFileState {
     pub local_shares: Vec<LocalSharedDirectory>,
 }
 
-fn remote_file_transfers(app: &AppHandle) -> &Mutex<HashMap<String, RemoteFileTransferSession>> {
+fn remote_file_transfers(app: &DesktopHost) -> &Mutex<HashMap<String, RemoteFileTransferSession>> {
     &app.state::<DesktopState>()
         .inner()
         .remote_file_service
@@ -213,7 +203,7 @@ fn now_timestamp_ms() -> i64 {
 }
 
 fn register_remote_file_transfer(
-    app: &AppHandle,
+    app: &DesktopHost,
     direction: &str,
     name: String,
     peer_id: String,
@@ -263,7 +253,7 @@ fn register_remote_file_transfer(
 }
 
 async fn cancellable_remote_work<T>(
-    app: &AppHandle,
+    app: &DesktopHost,
     session_id: &str,
     work: impl std::future::Future<Output = Result<T, String>>,
 ) -> Result<T, String> {
@@ -280,7 +270,7 @@ async fn cancellable_remote_work<T>(
 }
 
 fn remote_file_progress_callback(
-    app: AppHandle,
+    app: DesktopHost,
     session_id: String,
 ) -> crate::application::remote_file_session::RemoteFileProgressCallback {
     Arc::new(move |progress| {
@@ -307,7 +297,7 @@ fn remote_file_progress_callback(
     })
 }
 
-fn finish_remote_file_transfer(app: &AppHandle, session_id: &str, result: Result<(), String>) {
+fn finish_remote_file_transfer(app: &DesktopHost, session_id: &str, result: Result<(), String>) {
     app.state::<DesktopState>()
         .remote_file_service
         .work
@@ -344,7 +334,7 @@ fn finish_remote_file_transfer(app: &AppHandle, session_id: &str, result: Result
     }
 }
 
-fn show_remote_file_system_notification(app: &AppHandle, session: &RemoteFileTransferSession) {
+fn show_remote_file_system_notification(app: &DesktopHost, session: &RemoteFileTransferSession) {
     let state = app.state::<DesktopState>();
     let language = state.settings.snapshot().language;
     let completed = session.status == "completed";
@@ -389,7 +379,7 @@ fn show_remote_file_system_notification(app: &AppHandle, session: &RemoteFileTra
 }
 
 pub async fn list_remote_file_transfers(
-    app: AppHandle,
+    app: DesktopHost,
 ) -> Result<Vec<RemoteFileTransferSession>, String> {
     let mut sessions = remote_file_transfers(&app)
         .lock()
@@ -531,7 +521,7 @@ pub async fn delete_remote_entry(
 }
 
 pub async fn pick_remote_upload(
-    app: AppHandle,
+    _app: DesktopHost,
     state: &DesktopState,
     peer_id: String,
     share_id: String,
@@ -539,22 +529,22 @@ pub async fn pick_remote_upload(
     folder: bool,
 ) -> Result<usize, String> {
     let paths: Vec<std::path::PathBuf> = if folder {
-        app.dialog()
-            .file()
+        rfd::AsyncFileDialog::new()
             .set_title("选择要上传的文件夹")
-            .blocking_pick_folder()
+            .pick_folder()
+            .await
             .into_iter()
-            .map(|folder| folder.into_path().map_err(|error| error.to_string()))
-            .collect::<Result<Vec<_>, _>>()?
+            .map(|file| file.path().to_path_buf())
+            .collect()
     } else {
-        app.dialog()
-            .file()
+        rfd::AsyncFileDialog::new()
             .set_title("选择要上传的文件")
-            .blocking_pick_files()
+            .pick_files()
+            .await
             .unwrap_or_default()
             .into_iter()
-            .map(|file| file.into_path().map_err(|error| error.to_string()))
-            .collect::<Result<Vec<_>, _>>()?
+            .map(|file| file.path().to_path_buf())
+            .collect()
     };
     if paths.is_empty() {
         return Ok(0);
@@ -584,7 +574,7 @@ pub async fn upload_remote_paths(
 }
 
 fn launch_remote_upload(
-    app: AppHandle,
+    app: DesktopHost,
     manager: Arc<dyn crate::application::remote_file_session::RemoteFileSession>,
     peer_id: String,
     share_id: String,
@@ -615,7 +605,7 @@ fn launch_remote_upload(
         .remote_file_service
         .work
         .token(&session_id)?;
-    tauri::async_runtime::spawn(async move {
+    crate::application_runtime::spawn(async move {
         let result = tokio::select! {
           biased;
           _ = cancellation.cancelled() => Err("remote file transfer cancelled".into()),
@@ -635,7 +625,7 @@ fn launch_remote_upload(
 }
 
 pub async fn start_remote_upload(
-    app: AppHandle,
+    app: DesktopHost,
     state: &DesktopState,
     peer_id: String,
     share_id: String,
@@ -674,7 +664,7 @@ pub async fn start_remote_upload(
 }
 
 pub async fn start_remote_upload_paths(
-    app: AppHandle,
+    app: DesktopHost,
     state: &DesktopState,
     peer_id: String,
     share_id: String,
@@ -696,7 +686,7 @@ pub async fn start_remote_upload_paths(
 }
 
 pub async fn start_remote_download_entries(
-    app: AppHandle,
+    app: DesktopHost,
     state: &DesktopState,
     peer_id: String,
     share_id: String,
@@ -762,7 +752,7 @@ pub async fn start_remote_download_entries(
         let destination_task = destination.clone();
         let progress = remote_file_progress_callback(app.clone(), session_id.clone());
         let cancellation = state.remote_file_service.work.token(&session_id)?;
-        tauri::async_runtime::spawn(async move {
+        crate::application_runtime::spawn(async move {
             let result = tokio::select! {
               biased;
               _ = cancellation.cancelled() => Err("remote file transfer cancelled".into()),
@@ -783,21 +773,20 @@ pub async fn start_remote_download_entries(
 }
 
 pub async fn download_remote_entry(
-    app: AppHandle,
+    _app: DesktopHost,
     state: &DesktopState,
     peer_id: String,
     share_id: String,
     relative_path: String,
 ) -> Result<Option<String>, String> {
-    let Some(destination) = app
-        .dialog()
-        .file()
+    let Some(destination) = rfd::AsyncFileDialog::new()
         .set_title("选择下载位置")
-        .blocking_pick_folder()
+        .pick_folder()
+        .await
     else {
         return Ok(None);
     };
-    let destination = destination.into_path().map_err(|error| error.to_string())?;
+    let destination = destination.path().to_path_buf();
     let path = state
         .remote_file_sessions()
         .download_remote_file(&peer_id, share_id, relative_path, destination)
@@ -806,7 +795,7 @@ pub async fn download_remote_entry(
 }
 
 pub async fn download_remote_entries(
-    app: AppHandle,
+    _app: DesktopHost,
     state: &DesktopState,
     peer_id: String,
     share_id: String,
@@ -815,15 +804,14 @@ pub async fn download_remote_entries(
     if relative_paths.is_empty() {
         return Ok(Some(Vec::new()));
     }
-    let Some(destination) = app
-        .dialog()
-        .file()
+    let Some(destination) = rfd::AsyncFileDialog::new()
         .set_title("选择下载位置")
-        .blocking_pick_folder()
+        .pick_folder()
+        .await
     else {
         return Ok(None);
     };
-    let destination = destination.into_path().map_err(|error| error.to_string())?;
+    let destination = destination.path().to_path_buf();
     let mut paths = Vec::with_capacity(relative_paths.len());
     for relative_path in relative_paths {
         let path = state
@@ -841,7 +829,7 @@ pub async fn download_remote_entries(
 }
 
 pub async fn prepare_remote_drag(
-    app: AppHandle,
+    app: DesktopHost,
     state: &DesktopState,
     peer_id: String,
     share_id: String,
@@ -899,71 +887,8 @@ pub async fn prepare_remote_drag(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn start_remote_file_promise_drag(
-    app: AppHandle,
-    window: tauri::WebviewWindow,
-    state: &DesktopState,
-    peer_id: String,
-    share_id: String,
-    relative_path: String,
-    kind: RemoteFileKind,
-    size: u64,
-) -> Result<(), String> {
-    #[cfg(not(target_os = "windows"))]
-    let _ = size;
-
-    #[cfg(target_os = "macos")]
-    {
-        clean_stale_remote_drag_files_once();
-        let icon_path = create_remote_drag_promise_preview(kind).await?;
-        remote_file_drag_macos::start_remote_file_promise_drag(
-            app,
-            window,
-            state.remote_file_sessions(),
-            peer_id,
-            share_id,
-            relative_path,
-            kind,
-            icon_path,
-        )
-        .await
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        remote_file_drag_windows::start_remote_file_promise_drag(
-            app,
-            window,
-            state.remote_file_sessions(),
-            peer_id,
-            share_id,
-            relative_path,
-            kind,
-            size,
-        )
-        .await
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        clean_stale_remote_drag_files_once();
-        let icon_path = create_remote_drag_promise_preview(kind).await?;
-        remote_file_drag_linux::start_remote_file_promise_drag(
-            app,
-            window,
-            state.remote_file_sessions(),
-            peer_id,
-            share_id,
-            relative_path,
-            icon_path,
-        )
-        .await
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 pub async fn get_remote_file_thumbnail(
-    app: AppHandle,
+    _app: DesktopHost,
     state: &DesktopState,
     peer_id: String,
     share_id: String,
@@ -981,9 +906,7 @@ pub async fn get_remote_file_thumbnail(
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    let directory = app
-        .path()
-        .app_cache_dir()
+    let directory = crate::host::cache_dir()
         .map_err(|error| error.to_string())?
         .join("remote-file-thumbnails");
     let destination = directory.join(format!("{file_name}.png"));
@@ -1031,7 +954,7 @@ pub async fn get_remote_file_thumbnail(
             .await
             .map_err(|error| error.to_string())?;
         let cache_path = destination.clone();
-        tauri::async_runtime::spawn_blocking(move || {
+        crate::application_runtime::spawn_blocking(move || {
             crate::infrastructure::durable_file::replace(&cache_path, &bytes)
                 .map_err(|e| e.to_string())?;
             prune_thumbnail_cache(&cache_path);
@@ -1056,20 +979,6 @@ async fn create_remote_drag_preview(source: PathBuf) -> Result<PathBuf, String> 
     let destination = directory.join(format!("{}.png", uuid::Uuid::new_v4()));
     let output = destination.clone();
     tokio::task::spawn_blocking(move || build_remote_drag_preview(&source, &output))
-        .await
-        .map_err(|error| error.to_string())??;
-    Ok(destination)
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-async fn create_remote_drag_promise_preview(kind: RemoteFileKind) -> Result<PathBuf, String> {
-    let directory = remote_drag_preview_directory();
-    tokio::fs::create_dir_all(&directory)
-        .await
-        .map_err(|error| error.to_string())?;
-    let destination = directory.join(format!("promise-{}.png", uuid::Uuid::new_v4()));
-    let output = destination.clone();
-    tokio::task::spawn_blocking(move || build_remote_drag_promise_preview(kind, &output))
         .await
         .map_err(|error| error.to_string())??;
     Ok(destination)
@@ -1117,7 +1026,7 @@ fn build_remote_drag_preview(source: &Path, destination: &Path) -> Result<(), St
         .map_err(|error| error.to_string())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 fn build_remote_drag_promise_preview(
     kind: RemoteFileKind,
     destination: &Path,
@@ -1166,7 +1075,7 @@ fn draw_file_preview(image: &mut image::RgbaImage) {
 }
 
 pub async fn open_remote_entry(
-    app: AppHandle,
+    app: DesktopHost,
     state: &DesktopState,
     peer_id: String,
     share_id: String,
@@ -1326,7 +1235,7 @@ pub async fn open_remote_entry(
     })
 }
 
-fn remote_open_sessions(app: &AppHandle) -> &Mutex<HashMap<String, RemoteOpenSession>> {
+fn remote_open_sessions(app: &DesktopHost) -> &Mutex<HashMap<String, RemoteOpenSession>> {
     &app.state::<DesktopState>()
         .inner()
         .remote_file_service
@@ -1413,7 +1322,7 @@ async fn hash_file(path: &Path) -> Result<[u8; 32], String> {
 
 #[allow(clippy::too_many_arguments)]
 async fn monitor_remote_text_edit(
-    app: AppHandle,
+    app: DesktopHost,
     manager: Arc<dyn crate::application::remote_file_session::RemoteFileSession>,
     peer_id: String,
     share_id: String,
@@ -1611,7 +1520,7 @@ async fn monitor_remote_text_edit(
 }
 
 fn emit_remote_edit_event(
-    app: &AppHandle,
+    app: &DesktopHost,
     status: &'static str,
     message: String,
     relative_path: &str,
@@ -1653,20 +1562,17 @@ async fn open_with_default_application(path: &Path) -> Result<(), String> {
 }
 
 pub async fn add_remote_file_share(
-    app: AppHandle,
+    _app: DesktopHost,
     state: &DesktopState,
 ) -> Result<Option<LocalSharedDirectory>, FileError> {
-    let Some(directory) = app
-        .dialog()
-        .file()
+    let Some(directory) = rfd::AsyncFileDialog::new()
         .set_title("选择要共享给已配对设备的文件夹")
-        .blocking_pick_folder()
+        .pick_folder()
+        .await
     else {
         return Ok(None);
     };
-    let directory = directory
-        .into_path()
-        .map_err(|error| FileError::Invalid(error.to_string()))?;
+    let directory = directory.path().to_path_buf();
     state.remote_files.add_share(&directory).map(Some)
 }
 

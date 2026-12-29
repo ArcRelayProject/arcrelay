@@ -11,7 +11,7 @@ import { defaultSoundPreferences } from "./soundDefaults";
 let mockSoundMuteUntil: number | null = null;
 import { mcpMockBridge } from "./bridge.mcp.mock";
 import { loadBrowserLanguage, saveBrowserLanguage } from "./browserLanguage";
-import { type UnlistenFn } from "@tauri-apps/api/event";
+type UnlistenFn = () => void;
 import type {
   ActionPreset,
   AppSettings,
@@ -58,7 +58,7 @@ import {
   type RemoteFileSortKey,
 } from "./remoteFileSort";
 import { visualPreviewEnabled, visualPreviewLanguage, visualPreviewTheme } from "./visualPreview";
-const inTauri = () => "__TAURI_INTERNALS__" in window;
+
 const stateListeners = new Set<(state: BootstrapState) => void>();
 const outputListeners = new Set<(event: ActionOutputEvent) => void>();
 const privacyListeners = new Set<(state: PrivacySnapshot) => void>();
@@ -285,7 +285,7 @@ export const bridge = {
   ): Promise<UnlistenFn> {
     return () => {};
   },
-  isTauri: inTauri,
+  isDesktop: () => false,
   async getInputRuntimeSnapshot(): Promise<InputRuntimeSnapshot> {
     return browserInputRuntimeSnapshot();
   },

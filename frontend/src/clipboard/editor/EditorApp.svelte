@@ -13,7 +13,7 @@
   import { modal } from "./modal";
   import TextEditor from "./TextEditor.svelte";
   import ImageEditor from "./ImageEditor.svelte";
-  import { editorBridge, native } from "./bridge";
+  import { editorBridge } from "./bridge";
   import type { ClipboardEditorSnapshot, ClipboardEditorDraft } from "../../ipc/generated";
   let snapshot: ClipboardEditorSnapshot | null = null;
   let imageEditor: ImageEditor;
@@ -125,7 +125,7 @@
       preference = settings.theme;
       applyTheme();
     };
-    if (native()) {
+    {
       void loadAppSettings()
         .then(updateSettings)
         .catch(() => {});
@@ -135,17 +135,8 @@
       });
     }
     scheme.addEventListener("change", applyTheme);
-    let cleanup: (() => void) | undefined;
+
     let disposed = false;
-    if (native())
-      void import("@tauri-apps/api/window").then(async ({ getCurrentWindow }) => {
-        const unlisten = await getCurrentWindow().onCloseRequested((event) => {
-          event.preventDefault();
-          requestClose();
-        });
-        if (disposed) unlisten();
-        else cleanup = unlisten;
-      });
     const check = async () => {
       try {
         await editorBridge.access();
@@ -159,7 +150,7 @@
     }, 1000);
     return () => {
       disposed = true;
-      cleanup?.();
+
       settingsCleanup?.();
       scheme.removeEventListener("change", applyTheme);
       clearInterval(timer);

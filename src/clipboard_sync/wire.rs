@@ -15,8 +15,24 @@ pub(super) fn negotiated_clipboard_version(
         .ok_or_else(|| "remote peer does not support clipboard synchronization".into())
 }
 
+/// Control is shared with cross-screen pairing and remote files. A missing
+/// clipboard feature is valid, but an invalid selection is still rejected.
+pub(super) fn selected_clipboard_version(
+    scope: ControlProductScope,
+    features: &[proto::FeatureVersion],
+) -> Result<Option<u32>, String> {
+    if !scope.allows(CapabilityId::ClipboardSync)
+        || !features
+            .iter()
+            .any(|feature| feature.feature == proto::Feature::ClipboardSync as i32)
+    {
+        return Ok(None);
+    }
+    negotiated_clipboard_version(features).map(Some)
+}
+
 #[allow(deprecated)]
-pub(super) fn control_hello() -> proto::ClientControlFrame {
+pub(super) fn control_hello(scope: ControlProductScope) -> proto::ClientControlFrame {
     let features = [
         proto::Feature::Subscriptions,
         proto::Feature::Clipboard,
@@ -25,6 +41,14 @@ pub(super) fn control_hello() -> proto::ClientControlFrame {
         proto::Feature::RemoteFiles,
     ]
     .into_iter()
+    .filter(|feature| match feature {
+        proto::Feature::Subscriptions => true,
+        proto::Feature::Clipboard | proto::Feature::ClipboardSync | proto::Feature::Blobs => {
+            scope.allows(CapabilityId::ClipboardSync)
+        }
+        proto::Feature::RemoteFiles => scope.allows(CapabilityId::RemoteFilesRead),
+        _ => false,
+    })
     .map(|feature| proto::FeatureVersion {
         feature: feature as i32,
         min_version: if feature == proto::Feature::RemoteFiles {
@@ -212,7 +236,7 @@ pub(super) fn hosts_desktop_control_service(platform: &str) -> bool {
     )
 }
 
-pub(super) fn desktop_pairing_grants() -> Vec<PairingGrantRequest> {
+pub(super) fn desktop_pairing_grants(scope: ControlProductScope) -> Vec<PairingGrantRequest> {
     [
         CapabilityId::ClipboardRead,
         CapabilityId::ClipboardWrite,
@@ -224,6 +248,15 @@ pub(super) fn desktop_pairing_grants() -> Vec<PairingGrantRequest> {
         CapabilityId::PrintSubmit,
     ]
     .into_iter()
+    .filter(|capability| scope.allows(*capability))
+    // Desktop-to-desktop replication needs only the sync grant. Keep the
+    // suite's existing offers for older peers and remote history controls.
+    .filter(|capability| {
+        !matches!(
+            capability,
+            CapabilityId::ClipboardRead | CapabilityId::ClipboardWrite
+        ) || scope.allows(CapabilityId::SystemRead)
+    })
     .flat_map(|capability| {
         [
             PairingGrantRequest::outbound(capability),

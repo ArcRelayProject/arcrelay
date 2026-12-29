@@ -2,7 +2,7 @@ use super::*;
 
 #[arcrelay_desktop_ipc::command]
 pub async fn respond_pairing(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, DesktopState>,
     accepted: bool,
     approved_grant_ids: Option<Vec<String>>,
@@ -22,7 +22,17 @@ pub async fn respond_pairing(
 pub async fn discover_desktop_devices(
     state: State<'_, DesktopState>,
 ) -> Result<Vec<NearbyDesktopView>, String> {
+    if !crate::product::network_enabled() {
+        return Ok(Vec::new());
+    }
     state.clipboard_sync.discover_desktops().await
+}
+
+fn require_network() -> Result<(), String> {
+    if !crate::product::network_enabled() {
+        return Err("device connections are disabled in this session".into());
+    }
+    Ok(())
 }
 
 #[arcrelay_desktop_ipc::command]
@@ -30,6 +40,7 @@ pub async fn connect_desktop_device(
     state: State<'_, DesktopState>,
     device_id: String,
 ) -> Result<String, String> {
+    require_network()?;
     state.clipboard_sync.connect_desktop(&device_id).await
 }
 
@@ -39,6 +50,7 @@ pub async fn connect_desktop_address(
     host: String,
     port: Option<u16>,
 ) -> Result<String, String> {
+    require_network()?;
     state
         .clipboard_sync
         .connect_desktop_address(&host, port)
@@ -50,6 +62,7 @@ pub async fn forget_paired_device(
     state: State<'_, DesktopState>,
     device_id: String,
 ) -> Result<(), String> {
+    require_network()?;
     state
         .command_tx
         .send(BackendCommand::ForgetPairedDevice(device_id))
@@ -62,6 +75,7 @@ pub async fn disconnect_device(
     state: State<'_, DesktopState>,
     device_id: String,
 ) -> Result<(), String> {
+    require_network()?;
     state
         .command_tx
         .send(BackendCommand::DisconnectDevice(device_id))
@@ -75,6 +89,7 @@ pub async fn set_device_auto_connect(
     device_id: String,
     enabled: bool,
 ) -> Result<(), String> {
+    require_network()?;
     let (response_tx, response_rx) = tokio::sync::oneshot::channel();
     state
         .command_tx
@@ -91,28 +106,28 @@ pub async fn set_device_auto_connect(
 }
 
 #[arcrelay_desktop_ipc::command]
-pub async fn open_input_permission_settings(app: AppHandle) -> Result<(), String> {
+pub async fn open_input_permission_settings(app: DesktopHost) -> Result<(), String> {
     crate::windowing::ensure_permission_guide_window(&app).map_err(|error| error.to_string())
 }
 
 #[arcrelay_desktop_ipc::command]
-pub async fn close_input_permission_guide(app: AppHandle) -> Result<(), String> {
+pub async fn close_input_permission_guide(app: DesktopHost) -> Result<(), String> {
     crate::windowing::close_permission_guide_window(&app).map_err(|error| error.to_string())
 }
 
 #[arcrelay_desktop_ipc::command]
-pub async fn permission_guide_ready(app: AppHandle) -> Result<(), String> {
+pub async fn permission_guide_ready(app: DesktopHost) -> Result<(), String> {
     crate::windowing::permission_guide_window_ready(&app).map_err(|error| error.to_string())
 }
 
 #[arcrelay_desktop_ipc::command]
-pub async fn start_permission_guide_window_drag(app: AppHandle) -> Result<(), String> {
+pub async fn start_permission_guide_window_drag(app: DesktopHost) -> Result<(), String> {
     crate::windowing::start_permission_guide_window_drag(&app).map_err(|error| error.to_string())
 }
 
 #[arcrelay_desktop_ipc::command]
 pub async fn open_accessibility_system_settings(
-    app: AppHandle,
+    app: DesktopHost,
     state: State<'_, DesktopState>,
 ) -> Result<(), String> {
     state
@@ -181,7 +196,7 @@ pub async fn get_application_drag_icon_path() -> Result<String, String> {
 }
 
 #[arcrelay_desktop_ipc::command]
-pub async fn quit_app(app: AppHandle) {
+pub async fn quit_app(app: DesktopHost) {
     let state = app.state::<DesktopState>().inner().clone();
     state.shutdown_and_exit(app).await;
 }

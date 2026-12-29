@@ -49,7 +49,7 @@
     }
   }
   onMount(() => {
-    if (!supported || !bridge.isTauri()) return;
+    if (!supported || !bridge.isDesktop()) return;
     void refresh();
     const timer = setInterval(() => {
       if (!busy) void refresh();
@@ -90,7 +90,7 @@
         : zh
           ? `添加到 ${fileManager}`
           : `Add to ${fileManager}`}
-      disabled={busy || !peerId || !shareId || !bridge.isTauri() || Boolean(loadError)}
+      disabled={busy || !peerId || !shareId || !bridge.isDesktop() || Boolean(loadError)}
       on:click={() => act(selected?.registered ? () => bridge.openSystemFolder(selected.id) : add)}
     >
       <FolderOpen size={17} /><span
@@ -120,7 +120,7 @@
             class="finder-menu-item"
             onSelect={() => {
               settingsOpen = true;
-              if (bridge.isTauri()) void refresh();
+              if (bridge.isDesktop()) void refresh();
             }}>{zh ? `${fileManager} 接入设置` : `${fileManager} settings`}</DropdownMenu.Item
           >
         </DropdownMenu.Content>
@@ -262,7 +262,7 @@
                   >
                 </div>
                 <button
-                  disabled={busy || !bridge.isTauri()}
+                  disabled={busy || !bridge.isDesktop()}
                   on:click={() => act(() => bridge.addSystemFolder(peerId, share.id))}
                   >{zh ? `添加到 ${fileManager}` : `Add to ${fileManager}`}</button
                 >

@@ -5,14 +5,11 @@ export function toggleSelectedId(selectedIds: number[], id: number) {
 }
 
 export function appendSelectedIds(selectedIds: number[], ids: number[]) {
-  const next = [...selectedIds];
-  for (const id of ids) {
-    if (!next.includes(id)) next.push(id);
-  }
-  return next;
+  return Array.from(new Set([...selectedIds, ...ids]));
 }
 
-export function selectionOrder(selectedIds: number[], id: number) {
-  const index = selectedIds.indexOf(id);
-  return index < 0 ? null : index + 1;
+export function selectionOrders(selectedIds: readonly number[]) {
+  const orders = new Map<number, number>();
+  selectedIds.forEach((id, index) => orders.set(id, index + 1));
+  return orders;
 }

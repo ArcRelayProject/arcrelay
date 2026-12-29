@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use crate::host::{DesktopHost, State};
 use arcrelay_automation::PresenceEvent;
 use arcrelay_gaze::{
     layout_signature, CalibrationProfile, Calibrator, GazeTracker, PresencePose, PresenceProfile,
@@ -17,10 +18,6 @@ use base64::Engine as _;
 use futures_util::StreamExt;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use tauri::{
-    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, State, WebviewUrl,
-    WebviewWindowBuilder,
-};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{watch, Mutex, OnceCell};
 
@@ -209,14 +206,14 @@ pub struct GazeService {
     tracker: RwLock<Option<Arc<GazeTracker>>>,
     tracker_loading: Mutex<()>,
     session: Mutex<Option<TrackerSession>>,
-    forwarding: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
-    preview_forwarding: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    forwarding: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    preview_forwarding: Mutex<Option<tokio::task::JoinHandle<()>>>,
     calibration: Mutex<Option<CalibrationRun>>,
     profile: Mutex<Option<CalibrationProfile>>,
     presence_profile: Mutex<Option<PresenceProfile>>,
     presence_access: Arc<crate::presence_access::PresenceAccessController>,
     last_presence_state: Mutex<Option<PresenceState>>,
-    app: OnceCell<AppHandle>,
+    app: OnceCell<DesktopHost>,
     snapshots: watch::Sender<TrackerSnapshot>,
     preview_enabled: AtomicBool,
     revision: AtomicU64,
@@ -232,6 +229,7 @@ impl GazeService {
             .filter(|profile| profile.version >= 4 && !profile.head_regions.is_empty());
         let presence_profile_path = input.paths().root.join("presence-profile.json");
         let presence_profile = load_presence_profile_from_path(&presence_profile_path);
+        presence_access.update(presence_profile.is_some(), PresenceState::Uncertain);
         let model_directory = input
             .paths()
             .root
@@ -351,7 +349,11 @@ impl GazeService {
             })
     }
 
-    pub async fn start(self: &Arc<Self>, app: AppHandle, camera_id: String) -> Result<(), String> {
+    pub async fn start(
+        self: &Arc<Self>,
+        app: DesktopHost,
+        camera_id: String,
+    ) -> Result<(), String> {
         tracing::info!(%camera_id, "gaze tracking start requested");
         let _ = self.app.set(app.clone());
         self.stop().await?;
@@ -392,7 +394,7 @@ impl GazeService {
         let presence_tracker = tracker.clone();
         let preview_service = self.clone();
         let preview_app = app.clone();
-        let preview_forwarding = tauri::async_runtime::spawn(async move {
+        let preview_forwarding = crate::application_runtime::spawn(async move {
             let mut last_emitted = Instant::now()
                 .checked_sub(PREVIEW_INTERVAL)
                 .unwrap_or_else(Instant::now);
@@ -424,7 +426,7 @@ impl GazeService {
             }
         });
         *self.preview_forwarding.lock().await = Some(preview_forwarding);
-        let forwarding = tauri::async_runtime::spawn(async move {
+        let forwarding = crate::application_runtime::spawn(async move {
             let mut last_ui_emit = Instant::now()
                 .checked_sub(PREVIEW_INTERVAL)
                 .unwrap_or_else(Instant::now);
@@ -525,7 +527,7 @@ impl GazeService {
 
     pub async fn install_models(
         self: &Arc<Self>,
-        app: AppHandle,
+        app: DesktopHost,
     ) -> Result<GazeStatusView, String> {
         let _download = self.model_download.lock().await;
         let model_pack_is_ready = self.model_pack.lock().await.state == "ready";
@@ -582,13 +584,13 @@ impl GazeService {
 
     async fn download_and_install_models(
         &self,
-        app: &AppHandle,
+        app: &DesktopHost,
         download_path: &Path,
         temporary_directory: &Path,
     ) -> Result<(), String> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder()
-            .user_agent(format!("ArcRelay/{}", env!("CARGO_PKG_VERSION")))
+            .user_agent(format!("ArcRelay/{}", crate::host::VERSION))
             .build()
             .map_err(|error| format!("failed to create gaze model downloader: {error}"))?;
         let response = client
@@ -662,7 +664,10 @@ impl GazeService {
         Ok(())
     }
 
-    pub async fn remove_models(self: &Arc<Self>, app: AppHandle) -> Result<GazeStatusView, String> {
+    pub async fn remove_models(
+        self: &Arc<Self>,
+        app: DesktopHost,
+    ) -> Result<GazeStatusView, String> {
         let _download = self.model_download.lock().await;
         self.stop().await?;
         *self.tracker.write().expect("gaze tracker lock poisoned") = None;
@@ -676,7 +681,7 @@ impl GazeService {
         Ok(self.status().await)
     }
 
-    async fn emit_status(&self, app: &AppHandle) {
+    async fn emit_status(&self, app: &DesktopHost) {
         let _ = app.emit(GAZE_EVENT, self.status().await);
     }
 
@@ -976,7 +981,7 @@ impl GazeService {
         Ok(self.status().await)
     }
 
-    async fn apply_presence(&self, app: &AppHandle, snapshot: &TrackerSnapshot) {
+    async fn apply_presence(&self, app: &DesktopHost, snapshot: &TrackerSnapshot) {
         let enrolled =
             snapshot.presence.profile_enrolled || self.presence_profile.lock().await.is_some();
         if !enrolled {
@@ -1091,7 +1096,10 @@ fn extract_and_activate_model_bundle(
         if entry.is_dir() {
             return Err("gaze model archive must not contain directories".into());
         }
-        let name = entry.name().to_owned();
+        let name = entry
+            .name()
+            .map_err(|error| format!("failed to decode gaze model archive entry name: {error}"))?
+            .into_owned();
         let enclosed_path = entry
             .enclosed_name()
             .ok_or_else(|| "gaze model archive contains an invalid path".to_string())?;
@@ -1492,23 +1500,25 @@ mod profile_tests {
     }
 }
 
-fn close_gaze_calibration_windows_inner(app: &AppHandle) {
-    for (label, window) in app.webview_windows() {
+fn close_gaze_calibration_windows_inner(app: &DesktopHost) {
+    for label in crate::native_ui::visible_labels(app) {
         if label.starts_with(GAZE_CALIBRATION_WINDOW_PREFIX) {
-            let _ = window.close();
+            if let Some(w) = crate::native_ui::window(app, &label) {
+                let _ = w.destroy();
+            }
         }
     }
 }
 
-fn gaze_calibration_windows_exist(app: &AppHandle) -> bool {
-    app.webview_windows()
-        .keys()
+fn gaze_calibration_windows_exist(app: &DesktopHost) -> bool {
+    crate::native_ui::visible_labels(app)
+        .iter()
         .any(|label| label.starts_with(GAZE_CALIBRATION_WINDOW_PREFIX))
 }
 
-#[tauri::command]
+#[arcrelay_desktop_ipc::command]
 pub fn open_gaze_calibration_windows(
-    app: AppHandle,
+    app: DesktopHost,
 ) -> Result<Vec<GazeCalibrationScreenView>, String> {
     close_gaze_calibration_windows_inner(&app);
     let mut monitors = app
@@ -1525,30 +1535,14 @@ pub fn open_gaze_calibration_windows(
             .cloned()
             .unwrap_or_else(|| format!("屏幕 {}", index + 1));
         let label = format!("{GAZE_CALIBRATION_WINDOW_PREFIX}{index}");
-        let url = WebviewUrl::App(format!("gaze-calibration.html?screen={index}").into());
-        let window = WebviewWindowBuilder::new(&app, &label, url)
-            .title("ArcRelay 眼动标定")
-            .inner_size(800.0, 600.0)
-            .decorations(false)
-            .resizable(false)
-            .always_on_top(true)
-            .skip_taskbar(true)
-            .visible(false)
-            .build()
-            .map_err(|error| format!("failed to create calibration overlay for {name}: {error}"))?;
-        window
-            .set_position(Position::Physical(PhysicalPosition::new(
-                position.x, position.y,
-            )))
-            .map_err(|error| {
-                format!("failed to position calibration overlay for {name}: {error}")
-            })?;
-        window
-            .set_size(Size::Physical(PhysicalSize::new(size.width, size.height)))
-            .map_err(|error| format!("failed to resize calibration overlay for {name}: {error}"))?;
-        window
-            .show()
-            .map_err(|error| format!("failed to show calibration overlay for {name}: {error}"))?;
+        crate::native_ui::show(
+            &app,
+            &label,
+            serde_json::json!({
+                "physicalOrigin":[position.x,position.y],"physicalSize":[size.width,size.height]
+            }),
+        )
+        .map_err(|error| format!("failed to show calibration overlay for {name}: {error}"))?;
         screens.push(GazeCalibrationScreenView {
             index,
             name,
@@ -1560,32 +1554,33 @@ pub fn open_gaze_calibration_windows(
         });
     }
 
-    if let Some(window) = app.get_webview_window(&format!("{GAZE_CALIBRATION_WINDOW_PREFIX}0")) {
+    if let Some(window) =
+        crate::native_ui::window(&app, &format!("{GAZE_CALIBRATION_WINDOW_PREFIX}0"))
+    {
         let _ = window.set_focus();
     }
     Ok(screens)
 }
 
-#[tauri::command]
-pub fn focus_gaze_calibration_screen(app: AppHandle, index: usize) -> Result<(), String> {
-    app.get_webview_window(&format!("{GAZE_CALIBRATION_WINDOW_PREFIX}{index}"))
+#[arcrelay_desktop_ipc::command]
+pub fn focus_gaze_calibration_screen(app: DesktopHost, index: usize) -> Result<(), String> {
+    crate::native_ui::window(&app, &format!("{GAZE_CALIBRATION_WINDOW_PREFIX}{index}"))
         .ok_or_else(|| format!("calibration display {} is unavailable", index + 1))?
         .set_focus()
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
-pub fn close_gaze_calibration_windows(app: AppHandle) -> Result<(), String> {
+#[arcrelay_desktop_ipc::command]
+pub fn close_gaze_calibration_windows(app: DesktopHost) -> Result<(), String> {
     close_gaze_calibration_windows_inner(&app);
-    if let Some(main) = app.get_webview_window("main") {
-        let _ = main.show();
+    if let Some(main) = crate::native_ui::window(&app, "main") {
         let _ = main.set_focus();
     }
     Ok(())
 }
 
 pub fn apply_gaze_calibration_overlay_event(
-    app: &AppHandle,
+    app: &DesktopHost,
     event: &GazeCalibrationOverlayEvent,
 ) -> Result<(), String> {
     if event.stage == "close" {
@@ -1600,7 +1595,7 @@ pub fn apply_gaze_calibration_overlay_event(
     }
     let opened_windows = !gaze_calibration_windows_exist(app);
     if opened_windows {
-        open_gaze_calibration_windows(app.clone())?;
+        open_gaze_calibration_windows(app.clone()).map_err(|e| e.to_string())?;
     }
     let focus_index = if event.stage == "transition" {
         event.next_screen_index.unwrap_or(event.screen_index)
@@ -1626,11 +1621,11 @@ pub fn apply_gaze_calibration_overlay_event(
     app.emit("gaze-calibration-flow", &payload)
         .map_err(|error| error.to_string())?;
 
-    // A freshly-created webview can miss the event emitted in the same run-loop
+    // A newly created window can miss the event emitted in the same run-loop
     // turn. Replay the first frame once after its frontend listener is mounted.
     if opened_windows {
         let app = app.clone();
-        tauri::async_runtime::spawn(async move {
+        crate::application_runtime::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(180)).await;
             let _ = app.emit("gaze-calibration-flow", payload);
         });
@@ -1638,7 +1633,7 @@ pub fn apply_gaze_calibration_overlay_event(
     Ok(())
 }
 
-#[tauri::command]
+#[arcrelay_desktop_ipc::command]
 pub async fn send_gaze_calibration_overlay(
     service: State<'_, Arc<GazeService>>,
     event: GazeCalibrationOverlayEvent,
@@ -1650,9 +1645,9 @@ pub async fn send_gaze_calibration_overlay(
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+#[arcrelay_desktop_ipc::command]
 pub async fn request_gaze_calibration_cancel(
-    app: AppHandle,
+    app: DesktopHost,
     service: State<'_, Arc<GazeService>>,
     session_id: String,
     source_device_id: String,
@@ -1680,37 +1675,37 @@ pub async fn request_gaze_calibration_cancel(
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+#[arcrelay_desktop_ipc::command]
 pub async fn list_gaze_cameras(
     service: State<'_, Arc<GazeService>>,
 ) -> Result<Vec<GazeCameraView>, String> {
     service.cameras().await
 }
 
-#[tauri::command]
+#[arcrelay_desktop_ipc::command]
 pub async fn get_gaze_status(
     service: State<'_, Arc<GazeService>>,
 ) -> Result<GazeStatusView, String> {
     Ok(service.status().await)
 }
 
-#[tauri::command]
+#[arcrelay_desktop_ipc::command]
 pub async fn install_gaze_models(
-    app: AppHandle,
+    app: DesktopHost,
     service: State<'_, Arc<GazeService>>,
 ) -> Result<GazeStatusView, String> {
     service.inner().install_models(app).await
 }
 
-#[tauri::command]
+#[arcrelay_desktop_ipc::command]
 pub async fn remove_gaze_models(
-    app: AppHandle,
+    app: DesktopHost,
     service: State<'_, Arc<GazeService>>,
 ) -> Result<GazeStatusView, String> {
     service.inner().remove_models(app).await
 }
 
-#[tauri::command]
+#[arcrelay_desktop_ipc::command]
 pub fn set_gaze_preview_enabled(
     service: State<'_, Arc<GazeService>>,
     enabled: bool,
@@ -1719,9 +1714,9 @@ pub fn set_gaze_preview_enabled(
     Ok(())
 }
 
-#[tauri::command]
+#[arcrelay_desktop_ipc::command]
 pub async fn start_gaze_tracking(
-    app: AppHandle,
+    app: DesktopHost,
     service: State<'_, Arc<GazeService>>,
     camera_id: String,
 ) -> Result<GazeStatusView, String> {
@@ -1729,7 +1724,7 @@ pub async fn start_gaze_tracking(
     Ok(service.status().await)
 }
 
-#[tauri::command]
+#[arcrelay_desktop_ipc::command]
 pub async fn stop_gaze_tracking(
     service: State<'_, Arc<GazeService>>,
 ) -> Result<GazeStatusView, String> {
@@ -1737,7 +1732,7 @@ pub async fn stop_gaze_tracking(
     Ok(service.status().await)
 }
 
-#[tauri::command]
+#[arcrelay_desktop_ipc::command]
 pub async fn begin_gaze_calibration(
     service: State<'_, Arc<GazeService>>,
     camera_id: String,
@@ -1747,7 +1742,7 @@ pub async fn begin_gaze_calibration(
     Ok(service.status().await)
 }
 
-#[tauri::command]
+#[arcrelay_desktop_ipc::command]
 pub async fn capture_gaze_calibration_sample(
     service: State<'_, Arc<GazeService>>,
     desk_x_um: i64,
@@ -1758,28 +1753,28 @@ pub async fn capture_gaze_calibration_sample(
         .await
 }
 
-#[tauri::command]
+#[arcrelay_desktop_ipc::command]
 pub async fn finish_gaze_calibration(
     service: State<'_, Arc<GazeService>>,
 ) -> Result<GazeStatusView, String> {
     service.finish_calibration().await
 }
 
-#[tauri::command]
+#[arcrelay_desktop_ipc::command]
 pub async fn clear_gaze_calibration(
     service: State<'_, Arc<GazeService>>,
 ) -> Result<GazeStatusView, String> {
     service.clear_calibration().await
 }
 
-#[tauri::command]
+#[arcrelay_desktop_ipc::command]
 pub async fn cancel_gaze_calibration(
     service: State<'_, Arc<GazeService>>,
 ) -> Result<GazeStatusView, String> {
     Ok(service.cancel_calibration().await)
 }
 
-#[tauri::command]
+#[arcrelay_desktop_ipc::command]
 pub async fn begin_presence_enrollment(
     service: State<'_, Arc<GazeService>>,
     display_name: String,
@@ -1787,21 +1782,21 @@ pub async fn begin_presence_enrollment(
     service.begin_presence_enrollment(display_name).await
 }
 
-#[tauri::command]
+#[arcrelay_desktop_ipc::command]
 pub async fn cancel_presence_enrollment(
     service: State<'_, Arc<GazeService>>,
 ) -> Result<GazeStatusView, String> {
     Ok(service.cancel_presence_enrollment().await)
 }
 
-#[tauri::command]
+#[arcrelay_desktop_ipc::command]
 pub async fn clear_presence_profile(
     service: State<'_, Arc<GazeService>>,
 ) -> Result<GazeStatusView, String> {
     service.clear_presence_profile().await
 }
 
-#[tauri::command]
+#[arcrelay_desktop_ipc::command]
 pub fn open_camera_permission_settings() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let (program, argument) = (

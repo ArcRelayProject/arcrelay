@@ -154,6 +154,105 @@ fn master_mute_privacy_and_automation_override_are_applied_before_queueing() {
 }
 
 #[test]
+fn previews_bypass_privacy_but_respect_explicit_mute_and_volume() {
+    use arcrelay_rune_ui::protocol::sound;
+    let service = SoundService::new(SoundPreferences::default(), Arc::new(|| true));
+    let preview = || {
+        service.enqueue(
+            SoundEvent::ActionSucceeded,
+            None,
+            Some(oneshot::channel().0),
+        )
+    };
+    assert_eq!(
+        service
+            .enqueue(SoundEvent::ActionSucceeded, None, None)
+            .unwrap_err(),
+        sound::PRIVACY
+    );
+    let mut prefs = SoundPreferences {
+        action_succeeded: false,
+        ..Default::default()
+    };
+    service.configure(prefs.clone());
+    service.mute(Some(Duration::from_secs(3600)));
+    assert_eq!(preview().unwrap_err(), sound::TEMPORARY);
+    service.mute(None);
+    prefs.volume = 0;
+    service.configure(prefs.clone());
+    assert_eq!(preview().unwrap_err(), sound::ZERO_VOLUME);
+    prefs.enabled = false;
+    service.configure(prefs.clone());
+    assert_eq!(preview().unwrap_err(), sound::DISABLED);
+    prefs.enabled = true;
+    prefs.volume = 30;
+    service.configure(prefs);
+    assert!(service
+        .enqueue(SoundEvent::ActionSucceeded, None, None)
+        .is_err());
+    let (tx, rx) = mpsc::channel();
+    service
+        .start_with(move || FakeAudio {
+            plays: tx,
+            probes: Arc::new(AtomicUsize::new(0)),
+            fail: false,
+        })
+        .unwrap();
+    preview().unwrap();
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        SoundEvent::ActionSucceeded
+    );
+}
+
+#[test]
+fn privacy_does_not_cut_off_a_playing_preview_or_unmute_automatic_cues() {
+    struct PreviewAudio(mpsc::Sender<&'static str>, bool);
+    impl AudioBackend for PreviewAudio {
+        fn play(&mut self, _: SoundEvent, _: u8) -> Result<(), String> {
+            self.1 = true;
+            Ok(())
+        }
+        fn busy(&self) -> bool {
+            let _ = self.0.send("playing");
+            true
+        }
+        fn stop(&mut self) {
+            self.1 = false;
+        }
+        fn release(&mut self) {
+            if self.1 {
+                let _ = self.0.send("released");
+            }
+            self.stop();
+        }
+    }
+    let service = SoundService::new(SoundPreferences::default(), Arc::new(|| true));
+    let (tx, rx) = mpsc::channel();
+    service.start_with(move || PreviewAudio(tx, false)).unwrap();
+    let (reply, done) = oneshot::channel();
+    service
+        .enqueue(SoundEvent::ActionSucceeded, None, Some(reply))
+        .unwrap();
+    done.blocking_recv().unwrap().unwrap();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), "playing");
+    assert_eq!(
+        service
+            .enqueue(SoundEvent::TransferRequest, None, None)
+            .unwrap_err(),
+        arcrelay_rune_ui::protocol::sound::PRIVACY
+    );
+    service.mute(Some(Duration::from_secs(3600)));
+    let deadline = Instant::now() + Duration::from_millis(800);
+    while rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .unwrap()
+        != "released"
+    {}
+    service.stop();
+}
+
+#[test]
 fn burst_is_bounded_and_request_wins_over_clipboard_and_success() {
     let service = service();
     for _ in 0..1000 {

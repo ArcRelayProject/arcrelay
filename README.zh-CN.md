@@ -65,7 +65,7 @@ ArcRelay 让日常设备协同贴近操作系统，也让数据尽量留在你�
 - 设备连接使用 QUIC 和 TLS 1.3 保护传输内容。
 - 配对过程记录设备身份和逐项能力授权，不会一次开放全部功能。
 - 共享文件夹、远程输入、打印和 Agent 接入分别控制。
-- 更新包发布前使用 Tauri updater 私钥签名，客户端安装前验证签名。
+- 更新包发布前使用 Minisign 私钥签名，客户端安装前验证签名。
 - 官方 macOS 安装包使用 Developer ID Application 签名并经过 Apple 公证。
 - 安全问题可按照 [SECURITY.md](SECURITY.md) 私密报告。
 
@@ -97,13 +97,13 @@ ArcRelay 官方移动端单独分发，其源代码不包含在本仓库中。
 
 ## 从源码构建
 
-需要 Rust stable、Node.js 22，以及 Tauri 2 对应平台的开发依赖。
+需要 `rust-toolchain.toml` 指定的 Rust 工具链、Node.js 22，以及 Rune 对应平台的开发依赖。
 
 ```bash
 git clone https://github.com/ArcRelayProject/arcrelay.git
 cd arcrelay
 npm ci
-npm run tauri -- dev
+cargo run --locked -p arcrelay-desktop
 ```
 
 提交代码前运行：
@@ -112,6 +112,7 @@ npm run tauri -- dev
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
+cargo test --locked -p arcrelay-rune-ui --lib
 npm run check
 npm run lint
 npm run format:check
@@ -126,7 +127,7 @@ npm run version:check
 
 ## 项目结构与贡献
 
-本仓库包含 Tauri 主机、Svelte 界面、桌面原生集成和发布自动化。共享协议和领域 crate 位于 [ArcRelayProject](https://github.com/ArcRelayProject) 组织下，并固定到经过审核的提交。公开集成清单位于 [`arcrelay-workspace`](https://github.com/ArcRelayProject/arcrelay-workspace)。
+桌面窗口使用 [Rune](https://github.com/anomalyco/rune)，剪贴板 HTML 由 [Blitz](https://github.com/DioxusLabs/blitz) 渲染。无窗口的 Rust 宿主管理系统托盘、快捷键、通知和更新。Svelte 源码保留用于浏览器文件访问和界面对照测试。详见[原生桌面检查说明](docs/rune-desktop.md)。共享协议和领域 crate 位于 [ArcRelayProject](https://github.com/ArcRelayProject) 组织下，并固定到经过审核的提交。公开集成清单位于 [`arcrelay-workspace`](https://github.com/ArcRelayProject/arcrelay-workspace)。
 
 欢迎提交 Issue 和范围清晰的 Pull Request。贡献前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)；代码贡献需要签署个人或企业 CLA。
 

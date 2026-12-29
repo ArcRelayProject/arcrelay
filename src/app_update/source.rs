@@ -14,7 +14,9 @@ impl AppUpdateSource {
         #[cfg(target_os = "windows")]
         {
             // Store builds remain Store-only even if launched without package identity.
-            if option_env!("ARCRELAY_WINDOWS_MSIX_PACKAGE") == Some("1") {
+            if crate::product::is_suite()
+                && option_env!("ARCRELAY_WINDOWS_MSIX_PACKAGE") == Some("1")
+            {
                 return Ok(Self::MicrosoftStore);
             }
             windows_source()
@@ -124,7 +126,9 @@ mod tests {
         #[cfg(target_os = "windows")]
         assert_eq!(
             source,
-            if option_env!("ARCRELAY_WINDOWS_MSIX_PACKAGE") == Some("1") {
+            if crate::product::is_suite()
+                && option_env!("ARCRELAY_WINDOWS_MSIX_PACKAGE") == Some("1")
+            {
                 AppUpdateSource::MicrosoftStore
             } else {
                 AppUpdateSource::Github

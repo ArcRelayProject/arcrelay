@@ -1,0 +1,70 @@
+{
+  "productName": "ArcRelay",
+  "version": "0.3.0",
+  "identifier": "com.arcrelay.desktop",
+  "bundle": {
+    "homepage": "https://arcrelay.app",
+    "shortDescription": "Local-first collaboration across your devices",
+    "copyright": "Copyright © 2026 Shenzhen Changning Technology Co., Ltd.",
+    "resources": {
+      "frontend/src/assets/fonts/OFL.txt": "licenses/NotoSansSC-OFL.txt",
+      "icons/icon-macos-1024.png": "icons/icon-macos-1024.png",
+      "icons/icon-drag-preview.png": "icons/icon-drag-preview.png",
+      "binaries/windows-share": "system-share/windows",
+      "native/windows-share/register-sparse-package.ps1": "system-share/windows/register-sparse-package.ps1",
+      "native/windows-share/unregister-sparse-package.ps1": "system-share/windows/unregister-sparse-package.ps1"
+    },
+    "windows": {
+      "nsis": {
+        "template": "installer/nsis/installer.nsi",
+        "headerImage": "installer/assets/header.bmp",
+        "sidebarImage": "installer/assets/sidebar.bmp",
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "installMode": "currentUser",
+        "installerHooks": "installer/nsis/hooks.nsh",
+        "customLanguageFiles": {
+          "English": "installer/nsis/languages/English.nsh",
+          "SimpChinese": "installer/nsis/languages/SimpChinese.nsh",
+          "German": "installer/nsis/languages/German.nsh",
+          "French": "installer/nsis/languages/French.nsh",
+          "Spanish": "installer/nsis/languages/Spanish.nsh",
+          "PortugueseBR": "installer/nsis/languages/PortugueseBR.nsh",
+          "Japanese": "installer/nsis/languages/Japanese.nsh",
+          "Korean": "installer/nsis/languages/Korean.nsh"
+        },
+        "languages": [
+          "English",
+          "SimpChinese",
+          "German",
+          "French",
+          "Spanish",
+          "PortugueseBR",
+          "Japanese",
+          "Korean"
+        ]
+      }
+    },
+    "macOS": {
+      "files": {
+        "PlugIns/ArcRelayShare.appex": "binaries/macos-share/ArcRelayShare.appex",
+        "PlugIns/ArcRelayFiles.appex": "binaries/macos-share/ArcRelayFiles.appex"
+      },
+      "dmg": {
+        "background": "installer/assets/dmg-background.png",
+        "windowSize": {
+          "width": 720,
+          "height": 480
+        },
+        "appPosition": {
+          "x": 190,
+          "y": 304
+        },
+        "applicationFolderPosition": {
+          "x": 530,
+          "y": 304
+        }
+      }
+    }
+  }
+}

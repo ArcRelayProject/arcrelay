@@ -117,6 +117,7 @@ pub(crate) struct PipelineTimings {
     pub router_queue: TimingHistogram,
     pub capture_handler: TimingHistogram,
     pub capture_total: TimingHistogram,
+    pub coalesced_motion: std::sync::atomic::AtomicU64,
     pub receive_queue: TimingHistogram,
     pub receive_handler: TimingHistogram,
     pub receive_total: TimingHistogram,

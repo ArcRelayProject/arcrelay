@@ -2,20 +2,6 @@ use super::*;
 use crate::commands::ContinuousPasteProgress;
 use crate::settings::ThemePreference;
 
-#[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "macos")]
-mod macos;
-#[cfg(target_os = "windows")]
-mod windows;
-
-#[cfg(target_os = "linux")]
-use linux as platform;
-#[cfg(target_os = "macos")]
-use macos as platform;
-#[cfg(target_os = "windows")]
-use windows as platform;
-
 pub const CONTINUOUS_PASTE_HUD_LABEL: &str = "continuous-paste-hud";
 pub(super) const HUD_WIDTH: f64 = 320.0;
 pub(super) const HUD_HEIGHT: f64 = 92.0;
@@ -23,12 +9,12 @@ const HUD_EDGE_MARGIN: f64 = 24.0;
 
 static HUD_VISIBILITY_REVISION: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Clone)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct HudModel {
     pub title: String,
     pub position: String,
     pub preview: String,
-    #[cfg_attr(target_os = "windows", allow(dead_code))]
     pub stop_label: String,
     pub current: usize,
     pub total: usize,
@@ -36,7 +22,7 @@ pub(super) struct HudModel {
     pub theme: ThemePreference,
 }
 
-fn model(app: &AppHandle, progress: &ContinuousPasteProgress) -> HudModel {
+fn model(app: &DesktopHost, progress: &ContinuousPasteProgress) -> HudModel {
     let settings = app.state::<DesktopState>().settings.snapshot();
     let language = settings.language;
     let complete = !progress.active && progress.total > 0;
@@ -93,116 +79,59 @@ fn model(app: &AppHandle, progress: &ContinuousPasteProgress) -> HudModel {
 }
 
 pub fn show_continuous_paste_hud(
-    app: &AppHandle,
+    app: &DesktopHost,
     progress: &ContinuousPasteProgress,
 ) -> Result<(), String> {
     HUD_VISIBILITY_REVISION.fetch_add(1, Ordering::SeqCst);
-    let model = model(app, progress);
-    dispatch_native_ui(app, "show continuous paste HUD", move |app| {
-        let window = ensure_window(&app)?;
-        platform::update(&window, &model)?;
-        position_hud(&app, &window);
-        platform::show(&window)
-    })
+    let frame = position_hud(app);
+    crate::native_ui::show(
+        app,
+        CONTINUOUS_PASTE_HUD_LABEL,
+        serde_json::json!({
+            "frame": frame, "focus":false, "model":model(app,progress)
+        }),
+    )
+    .map_err(|e| e.to_string())
 }
 
 pub fn update_continuous_paste_hud(
-    app: &AppHandle,
+    app: &DesktopHost,
     progress: &ContinuousPasteProgress,
 ) -> Result<(), String> {
-    let model = model(app, progress);
-    dispatch_native_ui(app, "update continuous paste HUD", move |app| {
-        let window = ensure_window(&app)?;
-        platform::update(&window, &model)
-    })
+    if let Some(window) = crate::native_ui::window(app, CONTINUOUS_PASTE_HUD_LABEL) {
+        window
+            .emit("continuous-paste-changed", model(app, progress))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
-pub fn hide_continuous_paste_hud(app: &AppHandle) -> Result<(), String> {
+pub fn hide_continuous_paste_hud(app: &DesktopHost) -> Result<(), String> {
     HUD_VISIBILITY_REVISION.fetch_add(1, Ordering::SeqCst);
-    dispatch_native_ui(app, "hide continuous paste HUD", move |app| {
-        if let Some(window) = app.get_window(CONTINUOUS_PASTE_HUD_LABEL) {
-            platform::hide(&window)?;
-        }
-        Ok(())
-    })
+    crate::native_ui::hide(app, CONTINUOUS_PASTE_HUD_LABEL).map_err(|e| e.to_string())
 }
 
-fn ensure_window(app: &AppHandle) -> Result<tauri::Window, String> {
-    if let Some(window) = app.get_window(CONTINUOUS_PASTE_HUD_LABEL) {
-        return Ok(window);
-    }
-    let builder = tauri::window::WindowBuilder::new(app, CONTINUOUS_PASTE_HUD_LABEL)
-        .title("ArcRelay Continuous Paste")
-        .inner_size(HUD_WIDTH, HUD_HEIGHT)
-        .resizable(false)
-        .maximizable(false)
-        .minimizable(false)
-        .closable(false)
-        .decorations(false)
-        .shadow(true)
-        .always_on_top(true)
-        .visible_on_all_workspaces(true)
-        .skip_taskbar(true)
-        .focused(false)
-        .focusable(false);
-    #[cfg(target_os = "windows")]
-    let builder = builder.transparent(false);
-    #[cfg(not(target_os = "windows"))]
-    let builder = builder.transparent(true);
-    let window = builder
-        .visible(false)
-        .build()
-        .map_err(|error| error.to_string())?;
-    platform::install(app, &window)?;
-    Ok(window)
-}
-
-fn dispatch_native_ui<T: Send + 'static>(
-    app: &AppHandle,
-    operation: &'static str,
-    task: impl FnOnce(AppHandle) -> Result<T, String> + Send + 'static,
-) -> Result<T, String> {
-    #[cfg(target_os = "macos")]
-    if objc2::MainThreadMarker::new().is_some() {
-        return task(app.clone());
-    }
-
-    let app = app.clone();
-    let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
-    app.clone()
-        .run_on_main_thread(move || {
-            let _ = result_tx.send(task(app));
-        })
-        .map_err(|error| error.to_string())?;
-    result_rx
-        .recv_timeout(std::time::Duration::from_secs(5))
-        .map_err(|error| format!("{operation} main-thread dispatch timed out: {error}"))?
-}
-
-fn position_hud(app: &AppHandle, window: &tauri::Window) {
-    let cursor = app.cursor_position().ok();
-    let monitor = cursor
+fn position_hud(app: &DesktopHost) -> Option<[f64; 4]> {
+    let monitor = app
+        .cursor_position()
+        .ok()
         .and_then(|cursor| app.monitor_from_point(cursor.x, cursor.y).ok().flatten())
-        .or_else(|| app.primary_monitor().ok().flatten());
-    let Some(monitor) = monitor else {
-        let _ = window.center();
-        return;
-    };
+        .or_else(|| app.primary_monitor().ok().flatten())?;
     let area = monitor.work_area();
     let scale = monitor.scale_factor();
-    let width = HUD_WIDTH * scale;
-    let margin = HUD_EDGE_MARGIN * scale;
-    let x = f64::from(area.position.x) + f64::from(area.size.width) - width - margin;
-    let y = f64::from(area.position.y) + margin;
-    let _ = window.set_position(Position::Physical(PhysicalPosition::new(
-        x.round() as i32,
-        y.round() as i32,
-    )));
+    let right = (f64::from(area.position.x) + f64::from(area.size.width)) / scale;
+    let top = f64::from(area.position.y) / scale;
+    Some([
+        right - HUD_WIDTH - HUD_EDGE_MARGIN,
+        top + HUD_EDGE_MARGIN,
+        HUD_WIDTH,
+        HUD_HEIGHT,
+    ])
 }
 
-pub fn schedule_continuous_paste_hud_hide(app: AppHandle) {
+pub fn schedule_continuous_paste_hud_hide(app: DesktopHost) {
     let revision = HUD_VISIBILITY_REVISION.load(Ordering::SeqCst);
-    tauri::async_runtime::spawn(async move {
+    crate::application_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
         if HUD_VISIBILITY_REVISION.load(Ordering::SeqCst) != revision
             || crate::commands::clipboard_continuous_paste_active()

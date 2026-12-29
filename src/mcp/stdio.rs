@@ -1,5 +1,5 @@
 //! Bundled stdio → local HTTP adapter for desktop MCP clients. This mode exits
-//! before Tauri, logging, single-instance forwarding or backend initialization.
+//! before the host, logging, single-instance forwarding or backend initialization.
 use serde_json::{json, Value};
 use std::path::Path;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};

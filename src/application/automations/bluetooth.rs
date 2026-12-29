@@ -92,10 +92,13 @@ struct State {
     paused_rules: HashMap<String, u64>,
 }
 #[derive(Clone, Default)]
-pub struct BluetoothService(Arc<Mutex<State>>);
+pub struct BluetoothService {
+    state: Arc<Mutex<State>>,
+    demand: Arc<tokio::sync::Notify>,
+}
 impl BluetoothService {
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
     fn wanted(&self) -> bool {
         let s = self.lock();
@@ -119,6 +122,7 @@ impl BluetoothService {
         let now = now_ms();
         let mut s = self.lock();
         s.preview_until = now + 15_000;
+        self.demand.notify_one();
         if let Some(id) = paused_rule.filter(|id| id.len() <= 128) {
             s.paused_rules.insert(id.into(), now + 15_000);
         }
@@ -188,6 +192,7 @@ impl BluetoothService {
         let now = now_ms();
         let mut s = self.lock();
         s.preview_until = now + 15_000;
+        self.demand.notify_one();
         s.previews
             .retain(|_, p| now.saturating_sub(p.touched) < 30_000);
         if s.previews.len() >= 16 && !s.previews.contains_key(&id) {
@@ -218,6 +223,7 @@ impl BluetoothService {
         let epoch = {
             let mut s = self.lock();
             s.preview_until = start + 30_000;
+            self.demand.notify_one();
             s.epoch
         };
         tokio::time::sleep(Duration::from_secs(10)).await;
@@ -297,40 +303,59 @@ impl BluetoothService {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut monitors: HashMap<String, (u64, u64, BluetoothDetector)> = HashMap::new();
             let mut last_tick = now_ms();
+            let mut config = engine.subscribe_configuration();
+            let mut refresh = true;
+            let mut rules = Vec::new();
             loop {
-                interval.tick().await;
+                tokio::select! {
+                    _ = interval.tick(), if refresh || !rules.is_empty() => {}
+                    changed = config.changed() => {
+                        if changed.is_err() { break; }
+                        refresh = true;
+                        interval.reset();
+                    }
+                }
+                if refresh {
+                    let definitions = match engine.list().await {
+                        Ok(d) => d,
+                        Err(e) => {
+                            tracing::warn!(%e,"Bluetooth configuration unavailable");
+                            continue;
+                        }
+                    };
+                    // Time deliberately spent asleep without rules is not
+                    // a scanner stall. Preserve an active calibration/preview.
+                    if rules.is_empty() {
+                        last_tick = now_ms();
+                    }
+                    rules = definitions
+                        .into_iter()
+                        .filter(|d| d.enabled)
+                        .filter_map(|d| {
+                            let AutomationTrigger::Bluetooth { config } = d.trigger else {
+                                return None;
+                            };
+                            Some((d.id, d.revision, config))
+                        })
+                        .collect();
+                    refresh = false;
+                    service.set_enabled(!rules.is_empty());
+                    monitors.retain(|id, _| rules.iter().any(|(rule, _, _)| rule == id));
+                }
                 let now = now_ms();
                 if now < last_tick || now.saturating_sub(last_tick) > BLUETOOTH_STALE_MS {
                     service.reset();
                     monitors.clear();
                 }
                 last_tick = now;
-                let definitions = match engine.list().await {
-                    Ok(d) => d,
-                    Err(e) => {
-                        tracing::warn!(%e,"Bluetooth configuration unavailable");
-                        continue;
-                    }
-                };
-                let rules: Vec<_> = definitions
-                    .into_iter()
-                    .filter(|d| {
-                        d.enabled && matches!(d.trigger, AutomationTrigger::Bluetooth { .. })
-                    })
-                    .collect();
-                service.lock().enabled = !rules.is_empty();
-                monitors.retain(|id, _| rules.iter().any(|d| &d.id == id));
-                for d in rules {
-                    let AutomationTrigger::Bluetooth { config } = &d.trigger else {
-                        continue;
-                    };
+                for (id, revision, config) in &rules {
                     if service
                         .lock()
                         .paused_rules
-                        .get(&d.id)
+                        .get(id)
                         .is_some_and(|until| *until > now)
                     {
-                        monitors.remove(&d.id);
+                        monitors.remove(id);
                         continue;
                     }
                     let (healthy, epoch, reading) = {
@@ -344,10 +369,10 @@ impl BluetoothService {
                         )
                     };
                     let m = monitors
-                        .entry(d.id.clone())
-                        .or_insert_with(|| (d.revision, epoch, BluetoothDetector::default()));
-                    if m.0 != d.revision || m.1 != epoch {
-                        *m = (d.revision, epoch, BluetoothDetector::default());
+                        .entry(id.clone())
+                        .or_insert_with(|| (*revision, epoch, BluetoothDetector::default()));
+                    if m.0 != *revision || m.1 != epoch {
+                        *m = (*revision, epoch, BluetoothDetector::default());
                     }
                     let detected = m.2.update(config, now, reading, healthy);
                     if detected.fired {
@@ -363,8 +388,8 @@ impl BluetoothService {
                                 reading.map(|r| r.rssi.to_string()).unwrap_or_default(),
                             ),
                             ("event.bluetooth.reason".into(), detected.state),
-                            ("event.bluetooth.ruleId".into(), d.id),
-                            ("event.bluetooth.revision".into(), d.revision.to_string()),
+                            ("event.bluetooth.ruleId".into(), id.clone()),
+                            ("event.bluetooth.revision".into(), revision.to_string()),
                         ]);
                         if let Err(e) = engine.dispatch(event).await {
                             tracing::warn!(%e,"Bluetooth automation dispatch failed");
@@ -374,13 +399,38 @@ impl BluetoothService {
             }
         });
     }
+    fn set_enabled(&self, enabled: bool) {
+        self.lock().enabled = enabled;
+        if enabled {
+            self.demand.notify_one();
+        }
+    }
+
+    async fn wait_for_demand(&self) {
+        loop {
+            {
+                let mut state = self.lock();
+                if state.enabled || state.preview_until > now_ms() {
+                    return;
+                }
+                if state.status != "idle" {
+                    state.epoch += 1;
+                    state.status = "idle".into();
+                    state.error = None;
+                    state.devices = HashMap::new();
+                    state.previews = HashMap::new();
+                    state.paused_rules = HashMap::new();
+                }
+            }
+            // A single scan worker consumes the permit, even if demand was
+            // signalled between checking state and registering the waiter.
+            self.demand.notified().await;
+        }
+    }
+
     async fn scan_loop(&self) {
         loop {
-            if !self.wanted() {
-                self.status("idle", None);
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                continue;
-            }
+            self.wait_for_demand().await;
             self.status("starting", None);
             let result = tokio::time::timeout(Duration::from_secs(12), async {
                 let manager = Manager::new().await.map_err(|e| e.to_string())?;
@@ -483,6 +533,29 @@ mod tests {
         service.record("id".into(), Some("phone".into()), Some(-60));
         assert_eq!(service.snapshot(None).devices.len(), 1);
     }
+    #[tokio::test(start_paused = true)]
+    async fn idle_releases_samples_and_resumes_on_preview_or_rule() {
+        for preview in [true, false] {
+            let service = BluetoothService::default();
+            service.status("scanning", None);
+            service.record("phone".into(), None, Some(-60));
+            let worker = service.clone();
+            let waiter = tokio::spawn(async move { worker.wait_for_demand().await });
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_secs(300)).await;
+            assert!(!waiter.is_finished());
+            assert_eq!(service.lock().devices.capacity(), 0);
+            if preview {
+                service.snapshot(None);
+            } else {
+                service.set_enabled(true);
+            }
+            tokio::task::yield_now().await;
+            assert!(waiter.is_finished());
+            waiter.await.unwrap();
+        }
+    }
+
     #[test]
     fn expired_cached_rssi_keeps_original_timestamp() {
         let mut device = Device::default();

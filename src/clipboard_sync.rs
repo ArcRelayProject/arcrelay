@@ -16,7 +16,9 @@ use arcrelay_protocol::remote_files::{
     RemoteFileResult, RemoteFileSortDirection, RemoteFileSortKey,
     DEFAULT_REMOTE_DIRECTORY_PAGE_SIZE,
 };
-use arcrelay_protocol::server::{serve_remote_file_stream, ConnectionRegistry, ServerEvent};
+use arcrelay_protocol::server::{
+    serve_remote_file_stream, ConnectionRegistry, ControlProductScope, ServerEvent,
+};
 use arcrelay_wire::proto;
 use arcrelay_wire::{
     MAX_BLOB_CHUNK_SIZE, MAX_CONTROL_FRAME_SIZE, MAX_PRINT_DOCUMENT_CHUNK_SIZE,
@@ -40,6 +42,7 @@ const MAX_RICH_TEXT_BLOB_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct ClipboardSyncManager {
+    scope: ControlProductScope,
     remote_transfer_slots: Arc<tokio::sync::Semaphore>,
     remote_transfer_waiters: Arc<tokio::sync::Semaphore>,
     clipboard: Arc<ClipboardApplicationService>,
@@ -69,8 +72,6 @@ pub struct NearbyDesktopView {
     pub connecting: bool,
 }
 
-#[cfg(target_os = "windows")]
-pub use crate::application::remote_file_session::RemoteFileStreamReceiver;
 pub use crate::application::remote_file_session::{
     RemoteFileDeviceView, RemoteFileProgressCallback, RemoteFileTransferProgress,
 };
@@ -103,16 +104,6 @@ enum ConnectionCommand {
         destination: PathBuf,
         progress: Option<RemoteFileProgressCallback>,
         response: oneshot::Sender<Result<PathBuf, String>>,
-    },
-    #[cfg(target_os = "windows")]
-    DownloadStream {
-        share_id: String,
-        relative_path: String,
-        chunks: mpsc::Sender<Result<Vec<u8>, String>>,
-        permits: (
-            tokio::sync::OwnedSemaphorePermit,
-            tokio::sync::OwnedSemaphorePermit,
-        ),
     },
     Upload {
         share_id: String,

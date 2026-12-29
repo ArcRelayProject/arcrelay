@@ -157,3 +157,75 @@ test("activity events update their row without rereading or rechecking automatio
   expect(after.automationCapabilities).toBe(before.automationCapabilities + 1);
   expect(after.checkAutomations).toBe(before.checkAutomations);
 });
+
+test("the action page defers settings and privacy until first navigation", async ({ page }) => {
+  const modules = new Set<string>();
+  page.on("request", (request) => modules.add(new URL(request.url()).pathname));
+  await page.goto("/?visual=1&lang=zhCn&theme=light");
+  await expect(page.locator(".actions-content")).toBeVisible();
+  const settings = "/src/features/settings/SettingsView.svelte";
+  const privacy = "/src/features/privacy/PrivacyFeature.svelte";
+  expect(modules.has(settings)).toBe(false);
+  expect(modules.has(privacy)).toBe(false);
+  await page.getByRole("button", { name: "设置", exact: true }).click();
+  await expect(page.locator(".settings-page")).toBeVisible();
+  expect(modules.has(settings)).toBe(true);
+  expect(modules.has(privacy)).toBe(false);
+  await page.getByRole("button", { name: "投屏隐私", exact: true }).click();
+  await expect(page.locator(".privacy-inspector")).toBeVisible();
+  expect(modules.has(privacy)).toBe(true);
+});
+
+test("a pending update check does not block the first usable page", async ({ page }) => {
+  await page.route("**/src/bridge.mock.ts", async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({
+      response,
+      body: `${await response.text()}
+        bridge.getAppUpdateStatus = () => new Promise(() => {});
+      `,
+    });
+  });
+  await page.goto("/?visual=1&lang=zhCn&theme=light");
+  await expect(page.locator(".actions-content")).toBeVisible();
+});
+
+if (process.env.ARCRELAY_PERF) {
+  test("measure fresh action windows", async ({ browser, browserName, baseURL }) => {
+    test.setTimeout(120_000);
+    // Warm the dev server once. Each measurement still has a fresh context.
+    for (let round = 0; round <= 7; round++) {
+      const page = await browser.newPage({ baseURL, locale: "zh-CN" });
+      try {
+        await page.addInitScript(() => {
+          const observer = new MutationObserver(() => {
+            if (!document.querySelector(".actions-content")) return;
+            observer.disconnect();
+            performance.mark("actions-dom");
+            requestAnimationFrame(() =>
+              requestAnimationFrame(() => performance.mark("actions-frame")),
+            );
+          });
+          observer.observe(document, { childList: true, subtree: true });
+        });
+        await page.goto("/?visual=1&lang=zhCn");
+        await expect(page.locator(".actions-content")).toBeVisible();
+        await page.waitForFunction(() => performance.getEntriesByName("actions-frame").length > 0);
+        if (round === 0) continue;
+        const timings = await page.evaluate(() => ({
+          domMs: performance.getEntriesByName("actions-dom")[0].startTime,
+          frameMs: performance.getEntriesByName("actions-frame")[0].startTime,
+        }));
+        let heapBytes: number | undefined;
+        if (browserName === "chromium") {
+          const session = await page.context().newCDPSession(page);
+          await session.send("HeapProfiler.collectGarbage");
+          heapBytes = (await session.send("Runtime.getHeapUsage")).usedSize;
+        }
+        console.log(JSON.stringify({ browserName, round, ...timings, heapBytes }));
+      } finally {
+        await page.close();
+      }
+    }
+  });
+}

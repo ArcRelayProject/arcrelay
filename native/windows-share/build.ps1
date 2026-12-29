@@ -33,7 +33,7 @@ if (-not $CheckOnly) {
     }
 }
 
-$target = if ($env:TAURI_ENV_TARGET_TRIPLE) { $env:TAURI_ENV_TARGET_TRIPLE } else { $env:TARGET }
+$target = if ($env:ARCRELAY_TARGET) { $env:ARCRELAY_TARGET } else { $env:TARGET }
 $rid = if ($target -like "aarch64-*") { "win-arm64" } else { "win-x64" }
 $packageArchitecture = if ($rid -eq "win-arm64") { "arm64" } else { "x64" }
 $publisher = if ($env:ARCRELAY_WINDOWS_PUBLISHER) { $env:ARCRELAY_WINDOWS_PUBLISHER } else { "CN=ArcRelay" }
@@ -76,7 +76,7 @@ if ($PayloadOnly) {
     return
 }
 
-$applicationVersion = (Get-Content (Join-Path $projectRoot "tauri.conf.json") -Raw | ConvertFrom-Json).version
+$applicationVersion = (Get-Content (Join-Path $projectRoot "desktop.json") -Raw | ConvertFrom-Json).version
 $versionParts = @($applicationVersion.Split('.'))
 while ($versionParts.Count -lt 4) { $versionParts += "0" }
 $packageVersion = ($versionParts[0..3] -join '.')

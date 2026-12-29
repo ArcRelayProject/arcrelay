@@ -139,12 +139,7 @@ impl Store {
         if sequence == index.sequence && count == index.enumerated.len() {
             return None;
         }
-        let changes: Vec<_> = index
-            .changes
-            .iter()
-            .filter(|change| change.sequence > sequence)
-            .cloned()
-            .collect();
+        let changes = index.changes_after(sequence).to_vec();
         let gap = sequence < index.sequence
             && changes
                 .first()

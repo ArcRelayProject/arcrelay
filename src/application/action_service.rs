@@ -181,7 +181,9 @@ impl ActionService {
         runtime: Arc<ArcRelayService>,
         screenshot: Arc<ScreenshotService>,
     ) -> Result<Self, String> {
-        let mut actions = if store.actions_exist() {
+        let mut actions = if !crate::product::is_suite() {
+            Vec::new()
+        } else if store.actions_exist() {
             store.load_actions()?
         } else {
             let actions = preset_catalog::default_actions();

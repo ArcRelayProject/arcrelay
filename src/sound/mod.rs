@@ -43,13 +43,32 @@ struct State {
     stopped: bool,
 }
 impl State {
-    fn allowed(&self, event: SoundEvent, preview: bool, privacy: bool, now: Instant) -> bool {
-        !self.stopped
-            && self.preferences.enabled
-            && self.preferences.volume > 0
-            && (preview || event.enabled(&self.preferences))
-            && !(self.preferences.mute_during_privacy && privacy)
-            && !self.muted_until.is_some_and(|(until, _)| now < until)
+    fn check_playback(
+        &self,
+        event: SoundEvent,
+        preview: bool,
+        privacy: bool,
+        now: Instant,
+    ) -> Result<(), &'static str> {
+        if self.stopped {
+            return Err("sound worker stopped");
+        }
+        if let Some(reason) = arcrelay_rune_ui::protocol::sound::mute_reason(
+            self.preferences.enabled,
+            self.preferences.volume.into(),
+            self.muted_until.is_some_and(|(until, _)| now < until),
+        ) {
+            return Err(reason);
+        }
+        // Screen privacy silences automatic feedback only. Explicit previews
+        // still respect the master switch, volume and one-hour mute.
+        if !preview && privacy && self.preferences.mute_during_privacy {
+            return Err(arcrelay_rune_ui::protocol::sound::PRIVACY);
+        }
+        if !preview && !event.enabled(&self.preferences) {
+            return Err("sound event disabled");
+        }
+        Ok(())
     }
     fn clear(&mut self) {
         for slot in &mut self.pending {
@@ -120,18 +139,15 @@ impl SoundService {
         let now = Instant::now();
         let privacy = (self.shared.privacy_active)();
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.allowed(event, preview.is_some(), privacy, now)
-            || automation_id.is_some_and(|id| {
-                state
-                    .preferences
-                    .muted_automation_ids
-                    .iter()
-                    .any(|muted| muted == id)
-            })
-        {
-            return Err(
-                "sound is disabled, temporarily muted, or silenced by screen privacy".into(),
-            );
+        state.check_playback(event, preview.is_some(), privacy, now)?;
+        if automation_id.is_some_and(|id| {
+            state
+                .preferences
+                .muted_automation_ids
+                .iter()
+                .any(|muted| muted == id)
+        }) {
+            return Err("automation sound muted".into());
         }
         let index = event as usize;
         if preview.is_none()
@@ -307,6 +323,7 @@ impl AudioBackend for NativeAudio {
 fn worker(shared: Arc<Shared>, mut audio: impl AudioBackend) {
     let mut generation = 0;
     let mut active_priority = 0;
+    let mut active_preview = false;
     let mut device_deadline: Option<Instant> = None;
     let mut retry_after: Option<Instant> = None;
     loop {
@@ -317,11 +334,11 @@ fn worker(shared: Arc<Shared>, mut audio: impl AudioBackend) {
                 break;
             }
             let release = generation != state.generation
-                || (state.preferences.mute_during_privacy && privacy);
+                || (!active_preview && state.preferences.mute_during_privacy && privacy);
             generation = state.generation;
             let cue = state.pending.iter_mut().rev().find_map(Option::take);
-            let allowed = cue.as_ref().is_some_and(|cue| {
-                state.allowed(cue.event, cue.preview.is_some(), privacy, Instant::now())
+            let allowed = cue.as_ref().map_or(Ok(()), |cue| {
+                state.check_playback(cue.event, cue.preview.is_some(), privacy, Instant::now())
             });
             if cue.is_some() {
                 state.clear();
@@ -341,8 +358,12 @@ fn worker(shared: Arc<Shared>, mut audio: impl AudioBackend) {
         }
         if let Some(cue) = cue {
             let now = Instant::now();
-            if !allowed || now.duration_since(cue.created) > CUE_TTL {
-                cue.finish(Err("sound expired or was muted".into()));
+            if let Err(reason) = allowed {
+                cue.finish(Err(reason.into()));
+                continue;
+            }
+            if now.duration_since(cue.created) > CUE_TTL {
+                cue.finish(Err("sound expired".into()));
                 continue;
             }
             if audio.busy() && cue.preview.is_none() && cue.event.priority() < active_priority {
@@ -356,6 +377,7 @@ fn worker(shared: Arc<Shared>, mut audio: impl AudioBackend) {
             active_priority = cue.event.priority();
             match audio.play(cue.event, volume) {
                 Ok(()) => {
+                    active_preview = cue.preview.is_some();
                     retry_after = None;
                     device_deadline = Some(Instant::now() + DEVICE_IDLE);
                     cue.finish(Ok(()));

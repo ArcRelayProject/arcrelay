@@ -5,56 +5,28 @@
 use super::clipboard_windows_policy::{
     navigation_key, ClipboardNavigationKey, ClipboardSession, ForegroundTarget,
 };
+use crate::host::DesktopHost;
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
-use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
+#[cfg(test)]
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 static SESSION: OnceLock<Mutex<ClipboardSession>> = OnceLock::new();
 static HOOKS: Mutex<Option<u32>> = Mutex::new(None);
-static WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
-static UI_THREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static WINDOW: AtomicIsize = AtomicIsize::new(0);
+static PREVIEW: AtomicIsize = AtomicIsize::new(0);
+#[cfg(test)]
 const SUBCLASS_ID: usize = 0x41524343;
 
-pub fn initialize() {
-    UI_THREAD.store(
-        unsafe { windows::Win32::System::Threading::GetCurrentThreadId() },
-        std::sync::atomic::Ordering::Release,
-    );
-}
-
-pub fn dispatch_ui<T: Send + 'static>(
-    app: &AppHandle,
-    task: impl FnOnce(AppHandle) -> tauri::Result<T> + Send + 'static,
-) -> tauri::Result<T> {
-    if UI_THREAD.load(std::sync::atomic::Ordering::Acquire)
-        == unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }
-    {
-        return task(app.clone());
-    }
-    let (tx, rx) = mpsc::sync_channel(1);
-    let handle = app.clone();
-    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let check = cancelled.clone();
-    app.run_on_main_thread(move || {
-        if !check.load(std::sync::atomic::Ordering::Acquire) {
-            let _ = tx.send(task(handle));
-        }
-    })?;
-    rx.recv_timeout(std::time::Duration::from_secs(3))
-        .map_err(|error| {
-            cancelled.store(true, std::sync::atomic::Ordering::Release);
-            tauri::Error::Io(std::io::Error::other(error.to_string()))
-        })?
-}
-
+#[cfg(test)]
 unsafe extern "system" fn window_subclass(
     window: HWND,
     message: u32,
@@ -127,7 +99,8 @@ pub fn foreground_target() -> Option<ForegroundTarget> {
         }
         let mut process = 0;
         let thread = GetWindowThreadProcessId(window, Some(&mut process));
-        if process == 0 || process == std::process::id() {
+        if process == 0 || process == std::process::id() || crate::native_ui::is_ui_process(process)
+        {
             return None;
         }
         let mut info = GUITHREADINFO {
@@ -183,38 +156,28 @@ pub fn modifiers_released() -> bool {
         .all(|key| unsafe { GetAsyncKeyState(key.0 as i32) } as u16 & 0x8000 == 0)
 }
 
-pub fn configure(window: &WebviewWindow) -> tauri::Result<()> {
-    WINDOW.store(
-        window.hwnd()?.0 as isize,
-        std::sync::atomic::Ordering::Release,
-    );
-    if !unsafe {
-        SetWindowSubclass(window.hwnd()?, Some(window_subclass), SUBCLASS_ID, 0).as_bool()
-    } {
-        return Err(tauri::Error::Io(std::io::Error::other(
-            "clipboard mouse activation guard could not be installed",
-        )));
+fn ui_window(window: HWND) -> bool {
+    let mut pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(window, Some(&mut pid));
     }
-    native_focusable(window.hwnd()?, false)
-        .map_err(|error| tauri::Error::Io(std::io::Error::other(error)))
+    crate::native_ui::is_ui_process(pid)
 }
 
-pub fn raise(window: &WebviewWindow) -> tauri::Result<()> {
-    unsafe {
-        SetWindowPos(
-            window.hwnd()?,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-        )
-        .map_err(|error| tauri::Error::Io(std::io::Error::other(error.to_string())))?;
+pub fn register_handle(raw: isize) -> Result<(), String> {
+    if !ui_window(hwnd(raw)) {
+        return Err("clipboard handle is not owned by the Rune process".into());
     }
+    WINDOW.store(raw, Ordering::Release);
     Ok(())
 }
 
+pub fn register_preview(raw: Option<isize>) {
+    let valid = raw.filter(|&raw| ui_window(hwnd(raw)));
+    PREVIEW.store(valid.unwrap_or_default(), Ordering::Release);
+}
+
+#[cfg(test)]
 fn show_native(window: HWND) -> Result<(), String> {
     unsafe {
         SetWindowPos(
@@ -232,33 +195,21 @@ fn show_native(window: HWND) -> Result<(), String> {
     Ok(())
 }
 
-pub fn show(app: &AppHandle, window: &WebviewWindow) -> tauri::Result<()> {
-    start_hooks(app).map_err(|error| tauri::Error::Io(std::io::Error::other(error)))?;
-    configure(window)?;
+pub fn begin_native_session(app: &DesktopHost) -> crate::host::Result<()> {
+    start_hooks(app).map_err(|error| crate::host::Error::Io(std::io::Error::other(error)))?;
     session()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .show(foreground_target());
-    let native = window.hwnd()?;
-    show_native(native).map_err(|error| tauri::Error::Io(std::io::Error::other(error)))?;
-    Ok(())
-}
-
-pub fn hidden(window: &WebviewWindow) -> tauri::Result<()> {
-    session()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .hide();
-    native_focusable(window.hwnd()?, false)
-        .map_err(|error| tauri::Error::Io(std::io::Error::other(error)))?;
-    // Native show deliberately bypasses Tao's activating show path, so hide
-    // must not rely on Tao's cached VISIBLE flag either.
-    let _ = unsafe { ShowWindow(window.hwnd()?, SW_HIDE) };
     Ok(())
 }
 
 pub fn destroyed() {
-    WINDOW.store(0, std::sync::atomic::Ordering::Release);
+    PREVIEW.store(0, Ordering::Release);
+    let raw = WINDOW.load(Ordering::Acquire);
+    if raw != 0 {
+        let _ = native_focusable(hwnd(raw), false);
+    }
     let mut state = session().lock().unwrap_or_else(|error| error.into_inner());
     state.hide();
     state.ready = false;
@@ -284,11 +235,17 @@ pub fn activate() -> u64 {
     state.generation
 }
 
-pub fn set_editing(app: &AppHandle, editing: bool) -> Result<u64, String> {
-    let window = app
-        .get_webview_window(super::CLIPBOARD_WINDOW_LABEL)
-        .ok_or("clipboard window is unavailable")?;
-    let native = window.hwnd().map_err(|error| error.to_string())?;
+pub fn set_editing(_app: &DesktopHost, editing: bool) -> Result<u64, String> {
+    let native = hwnd(WINDOW.load(Ordering::Acquire));
+    if native.0.is_null() {
+        if !editing {
+            return Ok(session()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .generation);
+        }
+        return Err("clipboard window is unavailable".into());
+    }
     let (previous, generation) = {
         let mut state = session().lock().unwrap_or_else(|error| error.into_inner());
         if !state.visible {
@@ -321,9 +278,6 @@ pub fn set_editing(app: &AppHandle, editing: bool) -> Result<u64, String> {
             state.pause();
             return Err("Windows rejected activation for clipboard editing; click the search field to retry".into());
         }
-        // Focus the WebView itself, not Tao's cached (natively shown) window.
-        let webview: &tauri::Webview = window.as_ref();
-        webview.set_focus().map_err(|error| error.to_string())?;
     } else if unsafe { GetForegroundWindow() == native } {
         if let Some(previous) = previous.filter(|target| valid(*target)) {
             if !unsafe { SetForegroundWindow(hwnd(previous.window)).as_bool() } {
@@ -334,23 +288,21 @@ pub fn set_editing(app: &AppHandle, editing: bool) -> Result<u64, String> {
     Ok(generation)
 }
 
-pub fn prepare_paste(app: &AppHandle) -> Result<(), String> {
+pub fn prepare_paste(app: &DesktopHost) -> Result<(), String> {
     set_editing(app, false)?;
     session()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .pause();
-    let _ = app.emit_to(
-        super::CLIPBOARD_WINDOW_LABEL,
-        "clipboard-navigation-paused",
-        (),
-    );
+    if let Some(w) = crate::native_ui::window(app, super::CLIPBOARD_WINDOW_LABEL) {
+        let _ = w.emit("clipboard-navigation-paused", ());
+    }
     Ok(())
 }
 
 pub async fn on_main<T: Send + 'static>(
-    app: &AppHandle,
-    task: impl FnOnce(AppHandle) -> Result<T, String> + Send + 'static,
+    app: &DesktopHost,
+    task: impl FnOnce(DesktopHost) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let handle = app.clone();
@@ -455,6 +407,28 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     CallNextHookEx(None, code, wparam, lparam)
 }
 
+fn outside_clipboard(picker: HWND, preview: HWND, point: POINT) -> bool {
+    // Read live screen rectangles so moving, resizing and switching sides
+    // need no IPC in the hook. The gap between the windows stays external.
+    let hit = |window: HWND| {
+        let mut rect = RECT::default();
+        if window.0.is_null()
+            || !unsafe { IsWindowVisible(window) }.as_bool()
+            || unsafe { GetWindowRect(window, &mut rect) }.is_err()
+        {
+            return None;
+        }
+        Some(
+            point.x >= rect.left
+                && point.x < rect.right
+                && point.y >= rect.top
+                && point.y < rect.bottom,
+        )
+    };
+    // Don't dismiss a picker whose native window is still being created.
+    hit(picker) == Some(false) && hit(preview) != Some(true)
+}
+
 unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32
         && matches!(
@@ -462,17 +436,11 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN
         )
     {
-        let native = hwnd(WINDOW.load(std::sync::atomic::Ordering::Acquire));
-        let mut rect = windows::Win32::Foundation::RECT::default();
-        if !native.0.is_null() && GetWindowRect(native, &mut rect).is_ok() {
-            let point = (*(lparam.0 as *const MSLLHOOKSTRUCT)).pt;
-            if point.x < rect.left
-                || point.x >= rect.right
-                || point.y < rect.top
-                || point.y >= rect.bottom
-            {
-                pause_from_hook();
-            }
+        let picker = hwnd(WINDOW.load(Ordering::Acquire));
+        let preview = hwnd(PREVIEW.load(Ordering::Acquire));
+        let point = (*(lparam.0 as *const MSLLHOOKSTRUCT)).pt;
+        if outside_clipboard(picker, preview, point) {
+            pause_from_hook();
         }
     }
     CallNextHookEx(None, code, wparam, lparam)
@@ -487,10 +455,9 @@ unsafe extern "system" fn foreground_hook(
     _: u32,
     _: u32,
 ) {
-    let mut process = 0;
-    GetWindowThreadProcessId(window, Some(&mut process));
-    if process == std::process::id()
-        && window.0 as isize == WINDOW.load(std::sync::atomic::Ordering::Acquire)
+    if (window == hwnd(WINDOW.load(Ordering::Acquire))
+        || window == hwnd(PREVIEW.load(Ordering::Acquire)))
+        && ui_window(window)
     {
         return;
     }
@@ -506,7 +473,7 @@ unsafe extern "system" fn foreground_hook(
     }
 }
 
-fn start_hooks(app: &AppHandle) -> Result<(), String> {
+fn start_hooks(app: &DesktopHost) -> Result<(), String> {
     let mut active = HOOKS.lock().unwrap_or_else(|error| error.into_inner());
     if active.is_some() {
         return Ok(());
@@ -525,11 +492,11 @@ fn start_hooks(app: &AppHandle) -> Result<(), String> {
                         if current.generation == key.generation
                             && current.captures(foreground_target())
                         {
-                            let _ = app.emit_to(
-                                super::CLIPBOARD_WINDOW_LABEL,
-                                "clipboard-navigation-key",
-                                key,
-                            );
+                            if let Some(w) =
+                                crate::native_ui::window(&app, super::CLIPBOARD_WINDOW_LABEL)
+                            {
+                                let _ = w.emit("clipboard-navigation-key", key);
+                            }
                         }
                     }
                     HookEvent::Pause(generation) => {
@@ -549,11 +516,11 @@ fn start_hooks(app: &AppHandle) -> Result<(), String> {
                             .lock()
                             .unwrap_or_else(|error| error.into_inner())
                             .pause();
-                        let _ = app.emit_to(
-                            super::CLIPBOARD_WINDOW_LABEL,
-                            "clipboard-navigation-paused",
-                            (),
-                        );
+                        if let Some(w) =
+                            crate::native_ui::window(&app, super::CLIPBOARD_WINDOW_LABEL)
+                        {
+                            let _ = w.emit("clipboard-navigation-paused", ());
+                        }
                         if !super::clipboard_window_pinned() {
                             let _ = super::hide_clipboard_window(&app);
                         }
@@ -626,7 +593,7 @@ pub fn target_application() -> Option<super::clipboard::ClipboardTargetApplicati
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
     // Identity sampling must not reactivate navigation or retarget its key hook.
-    // set_editing already remembers the recipient before activating the WebView.
+    // set_editing already remembers the recipient before activating the picker.
     let target = capture_paste_target().ok()?;
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, target.process).ok()?;
@@ -655,15 +622,22 @@ pub fn target_application() -> Option<super::clipboard::ClipboardTargetApplicati
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn native_show_reopen_and_style_changes_preserve_foreground_without_tokio() {
+    struct TestWindow(HWND);
+
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            let _ = unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    fn test_window(x: i32) -> TestWindow {
         unsafe {
             let window = CreateWindowExW(
                 WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
                 windows::core::w!("STATIC"),
                 windows::core::w!("ArcRelay nonactivating focus test"),
                 WS_POPUP,
-                0,
+                x,
                 0,
                 32,
                 32,
@@ -673,13 +647,34 @@ mod tests {
                 None,
             )
             .expect("create native focus test window");
-            struct Cleanup(HWND);
-            impl Drop for Cleanup {
-                fn drop(&mut self) {
-                    let _ = unsafe { DestroyWindow(self.0) };
-                }
-            }
-            let _cleanup = Cleanup(window);
+            TestWindow(window)
+        }
+    }
+
+    #[test]
+    fn outside_click_tracks_both_visible_windows_without_tokio() {
+        let picker = test_window(0);
+        let preview = test_window(96);
+        let outside = |x| outside_clipboard(picker.0, preview.0, POINT { x, y: 8 });
+        assert!(!outside(64)); // Picker is not ready yet.
+        show_native(picker.0).unwrap();
+        assert!(!outside(8));
+        assert!(outside(104));
+        show_native(preview.0).unwrap();
+        assert!(!outside(104));
+        assert!(outside(64));
+        assert!(outside(160));
+        unsafe {
+            let _ = ShowWindow(preview.0, SW_HIDE);
+        }
+        assert!(outside(104));
+    }
+
+    #[test]
+    fn native_show_reopen_and_style_changes_preserve_foreground_without_tokio() {
+        let picker = test_window(0);
+        let window = picker.0;
+        unsafe {
             assert!(SetWindowSubclass(window, Some(window_subclass), SUBCLASS_ID, 0).as_bool());
             let foreground = GetForegroundWindow();
             for _ in 0..2 {

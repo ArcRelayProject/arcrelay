@@ -2,14 +2,14 @@ use super::*;
 use crate::clipboard_drag::{
     ClipboardDragMode, ClipboardDragPrepared, ClipboardDragSelection, ClipboardDragService,
 };
+use crate::native_ui::NativeWindow;
 use std::sync::Arc;
-use tauri::WebviewWindow;
 
 #[arcrelay_desktop_ipc::command]
 pub async fn clipboard_prepare_drag(
     state: State<'_, DesktopState>,
     service: State<'_, Arc<ClipboardDragService>>,
-    window: WebviewWindow,
+    window: NativeWindow,
     ids: Vec<u64>,
     mode: ClipboardDragMode,
     selection: Option<ClipboardDragSelection>,
@@ -21,7 +21,7 @@ pub async fn clipboard_prepare_drag(
 pub async fn clipboard_start_drag(
     state: State<'_, DesktopState>,
     service: State<'_, Arc<ClipboardDragService>>,
-    window: WebviewWindow,
+    window: NativeWindow,
     token: String,
 ) -> Result<(), String> {
     service.start(&state, &window, token).await
@@ -30,7 +30,7 @@ pub async fn clipboard_start_drag(
 #[arcrelay_desktop_ipc::command]
 pub async fn clipboard_cancel_drag(
     service: State<'_, Arc<ClipboardDragService>>,
-    window: WebviewWindow,
+    window: NativeWindow,
     token: String,
 ) -> Result<(), String> {
     service.cancel(&window, &token)

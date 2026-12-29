@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::host::State;
 use serde::{Deserialize, Serialize};
-use tauri::State;
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -602,7 +602,7 @@ pub async fn start_gesture_debug_capture(
         );
     }
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::application_runtime::spawn_blocking(move || {
         state.start_capture(suppress, &label)?;
         Ok(state.snapshot())
     })
@@ -615,7 +615,7 @@ pub async fn stop_gesture_debug(
     state: State<'_, Arc<GestureDebugState>>,
 ) -> Result<GestureDebugSnapshot, String> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::application_runtime::spawn_blocking(move || {
         state.stop();
         state.snapshot()
     })
@@ -645,7 +645,7 @@ pub async fn trigger_gesture_debug(
     }
     state.claim_injection(&request)?;
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::application_runtime::spawn_blocking(move || {
         if let Err(error) = state.inject(&request) {
             state.shared.message(&error);
             return Err(error);

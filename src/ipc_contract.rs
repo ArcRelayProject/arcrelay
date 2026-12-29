@@ -140,14 +140,7 @@ fn ipc_contract_matches_rust() {
     registry.event::<()>("clipboard-navigation-paused");
     registry.event::<bool>("clipboard-window-pin-changed");
     registry.event::<String>("clipboard-continuous-paste-error");
-    let main = include_str!("main.rs");
-    let registered: std::collections::BTreeSet<_> = main
-        .split("generate_handler![")
-        .nth(1)
-        .unwrap()
-        .split("])")
-        .next()
-        .unwrap()
+    let registered: std::collections::BTreeSet<_> = include_str!("native_commands.txt")
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
