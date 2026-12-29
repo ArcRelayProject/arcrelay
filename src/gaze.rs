@@ -1096,7 +1096,10 @@ fn extract_and_activate_model_bundle(
         if entry.is_dir() {
             return Err("gaze model archive must not contain directories".into());
         }
-        let name = entry.name().to_owned();
+        let name = entry
+            .name()
+            .map_err(|error| format!("failed to decode gaze model archive entry name: {error}"))?
+            .into_owned();
         let enclosed_path = entry
             .enclosed_name()
             .ok_or_else(|| "gaze model archive contains an invalid path".to_string())?;
