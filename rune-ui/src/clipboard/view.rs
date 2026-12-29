@@ -2,7 +2,7 @@ mod preview_toolbar;
 
 use super::{
     Action, Completion, Filter, Item, Kind, LIST_KEY, MenuPage, SEARCH_KEY, ScrollRequest, State,
-    TimelineRequest, code_like, collection_view, icons::icon, toggle,
+    TimelineRequest, code_like, collection_view, icons::icon, layout, toggle,
 };
 use crate::motion::MotionExt;
 use chrono::{Local, TimeZone};
@@ -537,24 +537,6 @@ fn header(s: &State, p: Palette) -> El {
                     s.focus_search(Some(tx), false);
                 }),
         )
-        .child(el().size(30.0, 34.0).center().child(brand()))
-}
-
-fn brand() -> El {
-    thread_local! {
-        static BRAND: std::cell::OnceCell<rune::Pixels> = const { std::cell::OnceCell::new() };
-    }
-    BRAND.with(|brand| {
-        let image = brand.get_or_init(|| {
-            let image = image::load_from_memory(include_bytes!("../../../icons/128x128.png"))
-                .expect("bundled ArcRelay logo is valid PNG")
-                .into_rgba8();
-            rune::Pixels::from_rgba(image.width(), image.height(), image.into_raw())
-        });
-        el().size(23.0, 23.0)
-            .pixels_fit(image, SurfaceFit::Fit)
-            .label("ArcRelay")
-    })
 }
 
 fn filters(s: &State, p: Palette) -> El {
@@ -808,7 +790,12 @@ fn history(s: &State, p: Palette, env: rune::Env) -> El {
     let layout = s.layout();
     let viewport = s.list_height();
     let quick = layout.quick(s.scroll, viewport);
-    let mut contents = col().w_full().px(10.0).pt(8.0).pb(12.0).gap(8.0);
+    let mut contents = col()
+        .w_full()
+        .px(10.0)
+        .pt(8.0)
+        .pb(12.0)
+        .gap(layout::CARD_GAP);
     let mut view = col()
         .key(LIST_KEY)
         .transition(rune::Transition::none())
@@ -834,7 +821,7 @@ fn history(s: &State, p: Palette, env: rune::Env) -> El {
         let spacer = |start, end| {
             el().key(format!("clipboard-unmounted-{}", layout.item(s, start).id))
                 .w_full()
-                .h(layout.top(end) - layout.top(start) - 8.)
+                .h(layout.top(end) - layout.top(start) - layout::CARD_GAP)
         };
         let mut next = 0;
         for i in before.into_iter().chain(range).chain(after) {
@@ -962,7 +949,8 @@ fn history_row(s: &State, p: Palette, item: &Item, rank: Option<usize>) -> El {
     let selected = s.selected == Some(id);
     let selected_order = s.multi.iter().position(|current| *current == id);
     let multi = !s.multi.is_empty();
-    let content_height = s.row_height(item) - 44.0;
+    let card_height = s.row_height(item) - layout::CARD_GAP;
+    let content_height = card_height - layout::CARD_FRAME_HEIGHT;
     let border = if selected || selected_order.is_some() {
         p.accent.alpha(0.83)
     } else {
@@ -1005,23 +993,23 @@ fn history_row(s: &State, p: Palette, item: &Item, rank: Option<usize>) -> El {
     };
     let mut meta = row()
         .w_full()
-        .h(34.0)
-        .px(10.0)
+        .h(layout::META_HEIGHT)
+        .px(14.0)
         .center_y()
-        .gap(8.0)
+        .gap(6.0)
         .fill(meta_fill)
         .border_sides([1.0, 0.0, 0.0, 0.0], p.border);
     if multi {
-        meta = meta.child(el().w(28.0));
+        meta = meta.child(el().w(26.0));
     } else {
         meta = meta.child(
-            el().size(24.0, 22.0)
-                .radius(6.0)
+            el().size(21.0, 18.0)
+                .radius(5.0)
                 .center()
                 .fill(if rank.is_some() { p.sunken } else { meta_fill })
                 .child(label(
                     rank.map(|n| n.to_string()).unwrap_or_default(),
-                    12.0,
+                    11.0,
                     400.0,
                     p.secondary,
                 )),
@@ -1039,13 +1027,12 @@ fn history_row(s: &State, p: Palette, item: &Item, rank: Option<usize>) -> El {
             item.source_app
                 .as_deref()
                 .unwrap_or_else(|| s.tr("此电脑", "This Computer")),
-            13.0,
+            12.0,
             520.0,
-            p.text,
+            p.secondary,
         )
         .max_w(155.0)
-        .max_lines(1)
-        .min_w(0.0),
+        .truncate(),
     );
     if s.origins.contains_key(&id) {
         meta = meta.child(chip(
@@ -1059,6 +1046,7 @@ fn history_row(s: &State, p: Palette, item: &Item, rank: Option<usize>) -> El {
             icon_button(p, "edit", s.tr("编辑", "Edit"), 21.0, 15.0, move |s| {
                 s.edit(id, false)
             })
+            .key(format!("clipboard-edit-{id}"))
             .disabled(!item.available),
         );
     }
@@ -1106,10 +1094,10 @@ fn history_row(s: &State, p: Palette, item: &Item, rank: Option<usize>) -> El {
         col()
             .key(format!("clipboard-row-{id}"))
             .w_full()
-            .h(content_height + 36.0)
+            .h(card_height)
             .radius(10.0)
             .clip_rounded(10.0)
-            .border(1.0, border)
+            .border(layout::CARD_BORDER, border)
             .border_layout()
             .fill(p.raised)
             .hover_border(if selected { border } else { p.strong_border })
@@ -1157,7 +1145,7 @@ fn history_row(s: &State, p: Palette, item: &Item, rank: Option<usize>) -> El {
     col()
         .key(format!("clipboard-card-{id}"))
         .w_full()
-        .h(content_height + 36.0)
+        .h(card_height)
         .radius(10.0)
         .fill(p.raised)
         .shadow(
@@ -1185,6 +1173,12 @@ fn row_content(s: &State, p: Palette, item: &Item, height: f32) -> El {
             ));
     }
     let assets = s.row_assets.get(&item.id);
+    let preview_text = |size, ink| {
+        label(&item.preview, size, 400.0, ink)
+            .grow(1.0)
+            .min_w(0.0)
+            .wrap_anywhere()
+    };
     match item.kind {
         Kind::Image => {
             if let Some(image) = assets.and_then(|value| value.image.as_ref()) {
@@ -1232,9 +1226,7 @@ fn row_content(s: &State, p: Palette, item: &Item, height: f32) -> El {
                     .h(html.height.min(70.0))
                     .pixels_fit(&html.pixels, SurfaceFit::Stretch)
             } else {
-                label(&item.preview, 14.0, 400.0, p.text)
-                    .wrap()
-                    .max_lines(3)
+                preview_text(14.0, p.text).max_lines(3)
             };
             row().grow(1.0).min_w(0.0).px(14.0).py(10.0).child(body)
         }
@@ -1245,9 +1237,8 @@ fn row_content(s: &State, p: Palette, item: &Item, height: f32) -> El {
             .py(10.0)
             .fill(color("#262931"))
             .child(
-                label(&item.preview, 12.0, 400.0, color("#e7e9ef"))
+                preview_text(12.0, color("#e7e9ef"))
                     .font(TextStyle::new(12.0, 400.0).family(MONO_FONT))
-                    .wrap()
                     .max_lines(3),
             ),
         Kind::Text => {
@@ -1257,30 +1248,28 @@ fn row_content(s: &State, p: Palette, item: &Item, height: f32) -> El {
             if link {
                 view = view.child(icon("link", 19.0, p.accent_strong));
             }
-            view.child(
-                label(
-                    &item.preview,
-                    14.0,
-                    400.0,
-                    if link { p.accent_strong } else { p.text },
-                )
-                .grow(1.0)
-                .wrap()
-                .max_lines(2),
-            )
+            let ink = if link { p.accent_strong } else { p.text };
+            // A wide glyph or the selection gutter can make a short preview overflow.
+            let lines = if height > layout::SINGLE_LINE_HEIGHT {
+                2
+            } else {
+                1
+            };
+            view.child(preview_text(14.0, ink).max_lines(lines))
         }
     }
 }
 
 fn chip(caption: impl Into<String>, ink: Color, fill: Color) -> El {
     row()
+        .shrink()
         .h(18.0)
         .px(6.0)
         .radius(9.0)
         .center()
         .fill(fill)
         .border(1.0, ink.alpha(0.38))
-        .child(label(caption, 10.0, 600.0, ink).max_w(84.0).max_lines(1))
+        .child(label(caption, 10.0, 600.0, ink).max_w(84.0).truncate())
 }
 
 fn size_label(s: &State, item: &Item) -> String {

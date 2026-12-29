@@ -4,6 +4,12 @@ use super::{Filter, Item, State};
 use std::collections::HashMap;
 use std::ops::Range;
 
+pub(super) const CARD_GAP: f32 = 8.0;
+pub(super) const CARD_BORDER: f32 = 1.0;
+pub(super) const META_HEIGHT: f32 = 26.0;
+pub(super) const CARD_FRAME_HEIGHT: f32 = META_HEIGHT + 2.0 * CARD_BORDER;
+pub(super) const SINGLE_LINE_HEIGHT: f32 = 40.0;
+
 #[derive(Default)]
 pub(super) struct Layout {
     rows: Vec<Row>,
@@ -82,14 +88,13 @@ impl Layout {
         self.intersecting(scroll - height * 0.5, scroll + height * 1.5)
     }
 
-    // Every card has the same eight-point gap. A partially clipped card is
-    // numbered only once at least half of its body can be seen.
+    // Number a partially clipped card only once at least half of it is visible.
     pub(super) fn quick(&self, scroll: f32, height: f32) -> Range<usize> {
         let bottom = scroll + height;
         let mut range = self.intersecting(scroll, bottom);
         let visible = |i| {
             let top = self.top(i);
-            let end = self.top(i + 1) - 8.;
+            let end = self.top(i + 1) - CARD_GAP;
             end.min(bottom) - top.max(scroll) >= (end - top).min(height) * 0.5
         };
         while !range.is_empty() && !visible(range.start) {

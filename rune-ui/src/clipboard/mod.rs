@@ -1136,11 +1136,15 @@ impl State {
                         .chars()
                         .map(|ch| if ch.is_ascii() { 7.0 } else { 14.0 })
                         .sum();
-                    if approximate > usable { 59.0 } else { 40.0 }
+                    if approximate > usable {
+                        59.0
+                    } else {
+                        layout::SINGLE_LINE_HEIGHT
+                    }
                 }
             }
         };
-        content + 44.0
+        content + layout::CARD_FRAME_HEIGHT + layout::CARD_GAP
     }
 
     fn viewport_changed(&mut self, width: f32, height: f32, scale: f32, system_dark: bool) -> bool {
@@ -1176,7 +1180,7 @@ impl State {
         let height = self.list_height();
         let span = height.max(320.);
         let layout = self.layout();
-        let end = layout.top(layout.len()) - 8.;
+        let end = layout.top(layout.len()) - layout::CARD_GAP;
         let ranks = layout.quick(previous, height) != layout.quick(self.scroll, height);
         let moved = layout.mounted(previous, height) != layout.mounted(self.scroll, height);
         if ranks || moved || layout.buffered(previous, span) != layout.buffered(self.scroll, span) {
@@ -3712,6 +3716,56 @@ mod native_tests {
         let mut runtime = Runtime::new(state, view, (540.0, 820.0), Env::new(false, 1.0));
         runtime.frame(0.0);
         (runtime, rx)
+    }
+
+    #[test]
+    fn long_previews_wrap_inside_the_card_even_in_multi_selection() {
+        let mut state = State {
+            visible: true,
+            ..State::default()
+        };
+        let cases = [
+            (Kind::Text, "/Documents/", 180, 2),
+            (Kind::Text, "https://example.org/", 180, 2),
+            (Kind::Text, "git switch ", 180, 3),
+            (Kind::Html, "HTML ", 180, 3),
+            // Estimated as a single line, but too wide to fit without truncation.
+            (Kind::Text, "", 44, 1),
+        ];
+        for (kind, prefix, length, _) in cases {
+            state.items.push(Item {
+                id: state.items.len() as u64 + 1,
+                kind,
+                preview: format!("{prefix}{}", "W".repeat(length)),
+                available: true,
+                ..Item::default()
+            });
+        }
+        let mut rt = Runtime::new(state, view, (420., 794.), Env::new(false, 2.));
+        for multi in [false, true] {
+            if multi {
+                rt.update(|s, _| s.capture_multi_selection());
+            }
+            rt.frame(0.);
+            let elements = rt.elements();
+            for (item, (_, _, _, lines)) in rt.state.items.iter().zip(cases) {
+                let key = format!("clipboard-row-{}", item.id);
+                let card = elements
+                    .iter()
+                    .find(|e| e.key.as_ref() == Some(&key))
+                    .unwrap();
+                let text = elements
+                    .iter()
+                    .find(|e| e.text.as_ref() == Some(&item.preview))
+                    .unwrap();
+                let [width, height] = text.text_size.unwrap();
+                assert!(text.text_cut, "{key}");
+                let line_height = text.text_style.as_ref().unwrap().line_height;
+                assert_eq!((height / line_height).round() as usize, lines, "{key}");
+                assert!(text.rect[0] + width <= card.rect[0] + card.rect[2] - 14.);
+                assert!(text.rect[1] + height <= card.rect[1] + card.rect[3] - layout::META_HEIGHT);
+            }
+        }
     }
 
     #[test]
