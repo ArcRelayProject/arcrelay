@@ -66,11 +66,14 @@ pub async fn update(
     patch: AppSettingsPatch,
 ) -> Result<AppSettings, String> {
     let _mutation = crate::action_shortcuts::MUTATION.lock().await;
+    if !state.clipboard.is_active() && patch.changes_clipboard() {
+        return Err("clipboard settings are managed by another application".into());
+    }
     let previous = state.settings.snapshot();
     let next = patch.apply(previous.clone());
     crate::settings::validate(&next)?;
     if next == previous {
-        return Ok(next);
+        return Ok(next.for_ui());
     }
     if next.enhanced_screenshot_enabled && !previous.enhanced_screenshot_enabled {
         state.screenshot.ensure_available()?;
@@ -103,14 +106,14 @@ pub async fn update(
     ) {
         steps.push(Step::Screenshot);
     }
-    if previous.clipboard_enabled != next.clipboard_enabled {
+    if state.clipboard.is_active() && previous.clipboard_enabled != next.clipboard_enabled {
         steps.push(Step::Clipboard);
     }
     let name_changed = previous.device_name != next.device_name;
     if name_changed {
         steps.push(Step::DeviceName);
     }
-    if previous.web_files != next.web_files || name_changed {
+    if crate::product::is_suite() && (previous.web_files != next.web_files || name_changed) {
         steps.push(Step::WebGateway);
     }
 
@@ -156,10 +159,12 @@ pub async fn update(
     if let Err(error) = crate::presence_access::reconcile_clipboard_runtime(app, state).await {
         tracing::warn!(%error, "could not reconcile clipboard presence policy");
     }
-    state
-        .screenshot
-        .set_enabled(next.enhanced_screenshot_enabled);
-    if previous.clipboard_enabled != next.clipboard_enabled {
+    if crate::product::is_suite() {
+        state
+            .screenshot
+            .set_enabled(next.enhanced_screenshot_enabled);
+    }
+    if state.clipboard.is_active() && previous.clipboard_enabled != next.clipboard_enabled {
         if let Err(error) = crate::windowing::sync_clipboard_window(app, next.clipboard_enabled) {
             tracing::warn!(
                 enabled = next.clipboard_enabled,
@@ -178,7 +183,7 @@ pub async fn update(
             tracing::warn!(%error, "could not refresh device sessions");
         }
     }
-    if let Some(network) = state.network.get() {
+    if let Some(network) = state.network.get().filter(|_| crate::product::is_suite()) {
         let status = state.web_gateway.status().await;
         if status.running {
             if let Err(error) = network
@@ -194,6 +199,7 @@ pub async fn update(
     if let Err(error) = crate::windowing::refresh_tray_menu(app) {
         tracing::warn!(%error, "could not refresh tray menu");
     }
+    let next = next.for_ui();
     let _ = app.emit("app-settings-changed", &next);
     Ok(next)
 }

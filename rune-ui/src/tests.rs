@@ -147,6 +147,54 @@ fn main_scene(page: &str, theme: &str) -> main_window::State {
 
 #[cfg(feature = "headless")]
 fn captured_main(page: &str, theme: &str, fixture: &std::path::Path) -> main_window::State {
+    if let Some(product) = page.strip_prefix("standalone-") {
+        let mut state = main_window::State::default();
+        let input = product == "input";
+        state.bind_host(Host {
+            product: if input {
+                super::Product::Input
+            } else {
+                super::Product::Clipboard
+            },
+            label: "main".into(),
+            ..Default::default()
+        });
+        state.shown(Value::Null);
+        state.reply(
+            "settings".into(),
+            Ok(json!({
+                "theme":theme, "language":"zhCn",
+                "inputActive":input, "clipboardActive":!input,
+                "clipboardShortcut":"CmdOrCtrl+Shift+V",
+                "clipboardEnabled":true, "clipboardSyncEnabled":false,
+                "clipboardNetworkEnabled":false, "clipboardSortBy":"updatedAt"
+            })),
+        );
+        state.reply(
+            "desktop".into(),
+            Ok(json!({
+                "revision":1, "localDeviceName":"Studio", "serverRunning":input,
+                "connectedDevices":if input { vec![json!({"id":"pc","name":"PC"})] } else { vec![] }
+            })),
+        );
+        if input {
+            state.reply("input".into(), Ok(json!({
+                "revision":1, "serviceInstanceId":"mac",
+                "nearbyPeers":[{"serviceInstanceId":"pc", "displayName":"Office PC"}],
+                "configuration":{"inputSharingEnabled":true, "layout":{"displays":{
+                    "a":{"displayId":"a","deviceId":"mac","deskRectUm":{"x":0,"y":40000,"width":400000,"height":250000}},
+                    "b":{"displayId":"b","deviceId":"pc","deskRectUm":{"x":400000,"y":0,"width":500000,"height":290000}}
+                }}}
+            })));
+        } else {
+            state.reply("capture:retention-load".into(), Ok(json!(30)));
+            state.reply(
+                "capture:sensitive".into(),
+                Ok(json!({"enabled":true,"customKeywords":[]})),
+            );
+        }
+        return state;
+    }
     let history = page == "automations-history";
     let mut rule_editor = page
         .strip_prefix("automations-")
@@ -293,6 +341,8 @@ fn capture_native_scenes() {
         for surface in [
             "clipboard",
             "clipboard-selection",
+            "standalone-clipboard",
+            "standalone-input",
             "actions",
             "notifications",
             "automations",

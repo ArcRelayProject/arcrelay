@@ -13,6 +13,16 @@ pub fn run(mut events: EventLoop<Event>, host: DesktopHost) {
         TARGET.set(target, || match event {
             NativeEvent::NewEvents(StartCause::Init) => {
                 *flow = ControlFlow::Wait;
+                if !crate::product::is_suite() {
+                    let id = crate::product::bundle_id();
+                    assert_ne!(id, super::IDENTIFIER);
+                    assert!(super::config_dir()
+                        .expect("configuration path")
+                        .ends_with(id));
+                    assert!(super::cache_dir().expect("cache path").ends_with(id));
+                    crate::windowing::smoke_standalone_tray().expect("native product tray");
+                    println!("{} ({id}) tray and paths passed", crate::product::name());
+                }
                 let app = host.clone();
                 worker = Some(std::thread::spawn(move || {
                     let result =

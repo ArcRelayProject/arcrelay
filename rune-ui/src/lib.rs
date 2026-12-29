@@ -10,8 +10,69 @@ use protocol::Request;
 use serde_json::Value;
 use std::sync::mpsc::Sender;
 
+/// Supplied by the launcher that owns the UI pipe, never by a navigation message.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+enum Product {
+    #[default]
+    Suite,
+    Clipboard,
+    Input,
+}
+
+impl Product {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Suite => "ArcRelay",
+            Self::Clipboard => "ArcRelay Clipboard",
+            Self::Input => "ArcRelay Input",
+        }
+    }
+
+    fn allows_window(self, label: &str) -> bool {
+        match self {
+            Self::Suite => true,
+            _ if matches!(label, "main" | "permission-guide") => true,
+            Self::Clipboard => {
+                matches!(label, "clipboard" | "continuous-paste-hud")
+                    || label.starts_with("clipboard-editor-")
+            }
+            Self::Input => false,
+        }
+    }
+}
+
+/// Start the native UI child for a specific desktop application.
+pub fn run_product(product: &str, version: &str) {
+    run_product_with_icon(product, version, None);
+}
+
+// Each UI child belongs to one executable for its entire lifetime. Resolve its
+// bundled icon before Rune creates any thread-local image caches.
+static PRODUCT_ICON: std::sync::OnceLock<&'static [u8]> = std::sync::OnceLock::new();
+
+fn product_icon(fallback: &'static [u8]) -> &'static [u8] {
+    PRODUCT_ICON.get().copied().unwrap_or(fallback)
+}
+
+pub fn run_product_with_icon(product: &str, version: &str, png: Option<&'static [u8]>) {
+    if let Some(png) = png {
+        PRODUCT_ICON
+            .set(png)
+            .expect("desktop icon already selected");
+    }
+    let product = match product {
+        "suite" => Product::Suite,
+        "clipboard" => Product::Clipboard,
+        "input" => Product::Input,
+        _ => panic!("unknown desktop product"),
+    };
+    runtime::run(product, version.to_owned())
+}
+
 #[derive(Default, Clone)]
 pub struct Host {
+    product: Product,
+    version: String,
     label: String,
     presentation: std::rc::Rc<std::cell::Cell<u64>>,
     native: std::rc::Rc<std::cell::RefCell<Option<rune::WindowHandle>>>,
@@ -98,7 +159,9 @@ pub mod clipboard;
 pub mod main_window;
 mod promises;
 mod runtime;
-pub use runtime::run;
+pub fn run() {
+    run_product("suite", env!("CARGO_PKG_VERSION"));
+}
 
 impl std::fmt::Debug for Host {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

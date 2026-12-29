@@ -227,7 +227,7 @@ fn image_drag_hands_off_and_finishes_in_the_preview_window() {
     state.host.requests = Some(send);
     let mut app =
         AppSpec::new("Picker", (420., 560.), State::default, |_, _| rune::el()).with_state(state);
-    let preview = app.shared_window(preview_window(12, size.into()));
+    let preview = app.shared_window(preview_window(crate::Product::Suite, 12, size.into()));
     let key = preview.key().to_owned();
     let mut picker = app.headless_runtime((420., 560.), rune::Env::default());
     picker.state.side.handle = Some(preview);

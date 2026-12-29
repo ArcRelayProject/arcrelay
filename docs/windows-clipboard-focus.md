@@ -45,7 +45,7 @@ Run `npm run check`, `npm run test:clipboard` and:
 
 ```sh
 npx playwright test --config playwright.visual.config.ts clipboard-interactions.spec.ts clipboard-windows.spec.ts
-cargo test -p arcrelay-desktop --bin arcrelay-desktop windowing::clipboard
+cargo test -p arcrelay-desktop --lib windowing::clipboard
 ```
 
 The Windows CI job compiles the actual desktop target and runs native show,

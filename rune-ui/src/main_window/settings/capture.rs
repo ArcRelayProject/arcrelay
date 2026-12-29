@@ -300,26 +300,76 @@ fn dependent_toggle(
     setting_row(t, label, s.tr(description), symbol, control)
 }
 
+impl State {
+    pub(in crate::main_window) fn change_clipboard_sync(&mut self, enabled: bool) {
+        if !self.clipboard_active() {
+            return;
+        }
+        if enabled && self.host.product == Product::Clipboard {
+            self.ask(
+                self.bilingual("开启局域网同步？", "Enable local network sync?"),
+                self.bilingual(
+                    "已授权设备可同步已有的文本、图片和集合，包括已保存的敏感内容和动态验证码密钥。文件路径仅保留在本机。",
+                    "Authorized devices can sync existing text, images and collections, including saved sensitive content and one-time password keys. File paths stay local.",
+                ),
+                |s| s.patch(json!({"clipboardSyncEnabled":true})),
+            );
+        } else {
+            self.patch(json!({"clipboardSyncEnabled":enabled}));
+        }
+    }
+}
+
 pub(super) fn clipboard(s: &State, t: Theme) -> El {
     let settings = s.datum("settings");
     let history = flag(settings, "clipboardEnabled");
     let sync = flag(settings, "clipboardSyncEnabled");
     let merging = s.datum("capture:merge-busy").as_bool() == Some(true);
-    col().gap(27.0).pt(2.0)
-        .child(title(s, t, "剪贴板", "保存、使用与跨设备同步"))
-        .child(group(t, s.tr("保存与访问"), [
-            boolean(s,t,"clipboardEnabled","保存剪贴板历史","保存复制过的文本、图片和文件，方便稍后再次使用。"),
+    let mut access = vec![boolean(
+        s,
+        t,
+        "clipboardEnabled",
+        "保存剪贴板历史",
+        "保存复制过的文本、图片和文件，方便稍后再次使用。",
+    )];
+    if s.host.product == Product::Suite {
+        access.extend([
             dependent_toggle(s,t,"clipboardLockWhenOwnerUnconfirmed","非本人在场时锁定剪贴板",
                 "眼动检测运行时，暂停历史记录和跨设备同步，并禁止查看、复制或粘贴，直到重新确认本机用户。","LockKey",history),
             dependent_toggle(s,t,"clipboardReceiveFiles","接收文件后自动加入剪贴板",
                 "附近设备传来的文件接收完成后，保存到剪贴板历史，并可直接粘贴到支持文件的应用。","ClipboardText",history),
-            text_setting(s,t,"打开剪贴板的快捷键","点击输入框后，直接按下新的组合键。","clipboard-shortcut","clipboardShortcut")
-                .disabled(!history).opacity(if history { 1.0 } else { 0.5 }).min_h(69.0),
-            retention(s,t),
-        ]))
+        ]);
+    }
+    access.extend([
+        text_setting(
+            s,
+            t,
+            "打开剪贴板的快捷键",
+            "点击输入框后，直接按下新的组合键。",
+            "clipboard-shortcut",
+            "clipboardShortcut",
+        )
+        .disabled(!history)
+        .opacity(if history { 1.0 } else { 0.5 })
+        .min_h(69.0),
+        retention(s, t),
+    ]);
+    let mut body = col()
+        .gap(27.0)
+        .pt(2.0)
+        .child(title(s, t, "剪贴板", "保存、使用与跨设备同步"));
+    if s.restart_pending() {
+        body = body.child(focused::restart_prompt(s, t));
+    }
+    body.child(group(t, s.tr("保存与访问"), access))
         .child(group(t, s.tr("敏感内容"), [sensitive_summary(s,t)]))
         .child(group(t, s.tr("跨设备同步"), [
-            boolean(s,t,"clipboardSyncEnabled","在设备间同步剪贴板","在已配对的电脑之间同步复制的文本和图片。"),
+            setting_row(t,s.tr("在设备间同步剪贴板"),
+                if s.host.product == Product::Clipboard {
+                    s.bilingual("同步已有历史和集合。更改局域网服务后需要重启。","Sync history and collections. Restart to change the network service.").into()
+                } else { s.tr("在已配对的电脑之间同步复制的文本和图片。") },
+                "LinkSimpleHorizontal",
+                switch(t,s.tr("在设备间同步剪贴板"),sync,move |s| s.change_clipboard_sync(!sync)).key("clipboard-sync-switch")) ,
             dependent_toggle(s,t,"clipboardSyncUpdateSystemClipboard","自动复制收到的内容","其他设备复制后，可直接在这台电脑粘贴。","ClipboardText",sync),
             dependent_toggle(s,t,"clipboardSyncEditsAndDeletes","同步修改与删除","让已同步记录在各台设备保持一致。","PencilSimple",sync),
             dependent_toggle(s,t,"clipboardSyncFavorites","同步收藏","在其他设备保留相同的收藏状态。","Star",sync),
@@ -335,7 +385,7 @@ pub(super) fn clipboard(s: &State, t: Theme) -> El {
         ]))
         .child(group(t, s.tr("记录维护"), [
             action_row(t, (s.tr("同步并校对"), s.tr("双向校对文本、图片和标签，核验共享记录数量与版本。本机文件历史单独保留。")),
-                "ClockCounterClockwise", s.tr(if merging { "正在同步并校对…" } else { "同步" }),sync && !merging,|s| {
+                "ClockCounterClockwise", s.tr(if merging { "正在同步并校对…" } else { "同步" }),sync && !merging && !s.restart_pending(),|s| {
                     s.store("capture:merge-busy",json!(true));
                     s.call("capture:merge","clipboard_merge_devices",Value::Null);
                 }),

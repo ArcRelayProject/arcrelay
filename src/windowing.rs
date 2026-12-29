@@ -131,7 +131,7 @@ pub fn main_window_destroyed(_app: &DesktopHost) {
 pub fn setup_main_window(app: &DesktopHost) -> crate::host::Result<()> {
     let settings = app.state::<DesktopState>().settings.snapshot();
     if !settings.launch_silently {
-        return ensure_main_window(app);
+        return open_product_window(app);
     }
 
     // Leave the main window uncreated until the user opens it from the tray.
@@ -139,6 +139,36 @@ pub fn setup_main_window(app: &DesktopHost) -> crate::host::Result<()> {
     #[cfg(target_os = "macos")]
     set_main_dock_visibility(app, false);
     Ok(())
+}
+
+/// Used for an explicit launch or tray click. Pairing prompts and settings
+/// still open the full product window through `ensure_main_window`.
+pub fn open_product_window(app: &DesktopHost) -> crate::host::Result<()> {
+    // A non-owner must be able to open its own management window even
+    // if the selected provider has quit. Only explicit capability requests
+    // (for example "Open Clipboard" from the tray) forward to the owner.
+    if crate::product::is_clipboard() && crate::product::clipboard_active() {
+        let settings = app.state::<DesktopState>().settings.snapshot();
+        if !settings.clipboard_enabled {
+            return open_clipboard_settings(app).map_err(|e| std::io::Error::other(e).into());
+        }
+        #[cfg(target_os = "macos")]
+        if !main_window_exists() {
+            set_main_dock_visibility(app, false);
+        }
+        return show_clipboard_window(app);
+    }
+    if crate::product::is_input() && crate::product::input_active() {
+        return open_input_window(app).map_err(|e| std::io::Error::other(e).into());
+    }
+    ensure_main_window(app)
+}
+
+pub fn open_input_window(app: &DesktopHost) -> Result<(), String> {
+    if !crate::product::input_active() {
+        return crate::product::activate_input();
+    }
+    tray::navigate(app, "input")
 }
 
 pub fn ensure_main_window(app: &DesktopHost) -> crate::host::Result<()> {

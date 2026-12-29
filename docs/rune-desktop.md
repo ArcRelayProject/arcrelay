@@ -24,7 +24,7 @@ From the integration workspace, use the pinned toolchain and run the following c
 ```sh
 cargo fmt --all -- --check
 cargo check --workspace --all-targets --locked
-cargo test --locked -p arcrelay-desktop --bin arcrelay-desktop
+cargo test --locked -p arcrelay-desktop --lib
 cargo test --locked -p arcrelay-rune-ui --lib --features headless
 ```
 

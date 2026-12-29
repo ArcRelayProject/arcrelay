@@ -4,6 +4,7 @@ pub(crate) use actions::fixture;
 mod automations;
 mod calibration;
 mod files;
+mod focused;
 mod gesture_debug;
 mod icons;
 mod input;
@@ -12,7 +13,7 @@ mod transfer;
 mod transitions;
 mod ui;
 
-use crate::Host;
+use crate::{Host, Product};
 use rune::{Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, row};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -123,7 +124,9 @@ impl State {
         self.open = true;
         self.call("desktop", "get_bootstrap_state", Value::Null);
         self.call("settings", "get_app_settings", Value::Null);
-        self.call("modules", "get_runtime_modules", Value::Null);
+        if self.host.product == Product::Suite {
+            self.call("modules", "get_runtime_modules", Value::Null);
+        }
         if !self.destination(&payload) {
             self.refresh();
         }
@@ -134,6 +137,9 @@ impl State {
             automations::criteria::resume(self);
         }
         self.call("navigation", "take_pending_tray_navigation", Value::Null);
+        if self.host.product != Product::Suite {
+            return;
+        }
         self.call(
             "pending-transfer",
             "take_pending_transfer_request",
@@ -180,7 +186,11 @@ impl State {
         let where_to = payload
             .as_str()
             .or_else(|| payload.get("page").and_then(Value::as_str));
+        if self.host.product != Product::Suite {
+            return self.product_destination(where_to);
+        }
         match where_to {
+            Some("settings:about") => self.show_preferences("general"),
             Some("actions") => self.navigate(Page::Actions),
             Some("notifications") => self.navigate(Page::Notifications),
             Some("workflows" | "automations") => self.navigate(Page::Automations),
@@ -226,6 +236,9 @@ impl State {
     }
 
     fn navigate(&mut self, page: Page) {
+        if !self.can_open(page) {
+            return;
+        }
         if self.page == Page::Input && page != self.page && self.input_draft.is_object() {
             self.ask(
                 self.tr("放弃未保存的更改？"),
@@ -299,6 +312,9 @@ impl State {
                 self.call("quiet", "observe_print_jobs", json!({"enabled":true}));
             }
             Page::Input => {
+                if !self.input_active() {
+                    return;
+                }
                 self.call("input", "get_input_runtime_snapshot", Value::Null);
                 if self.input_tab == "gestures" {
                     self.show_gestures();
@@ -477,7 +493,7 @@ impl State {
                 return self.open && self.page == Page::Transfer;
             }
             "transfer-progress" => return self.transfer_progress(payload),
-            "open-transfer-request" => {
+            "open-transfer-request" if self.host.product == Product::Suite => {
                 self.navigate(Page::Transfer);
                 let id = payload
                     .as_str()
@@ -487,7 +503,9 @@ impl State {
                     self.open_transfer_task(&id);
                 }
             }
-            "open-system-share-request" => self.stage_system_share(payload),
+            "open-system-share-request" if self.host.product == Product::Suite => {
+                self.stage_system_share(payload)
+            }
             "print-job-activity" => self.apply_print_jobs(payload),
             "print-job-activity-error" if self.page == Page::Printers => {
                 self.feedback(str_at(&payload, "message"), true)
@@ -569,6 +587,12 @@ impl State {
     }
 
     fn apply_reply(&mut self, tag: String, result: Result<Value, String>) {
+        if tag == "manual-update" {
+            self.data.remove("checking-update");
+        }
+        if tag == "install_app_update" && result.is_err() {
+            self.data.remove("update-progress");
+        }
         if matches!(tag.as_str(), "activities" | "automation-history:refresh") {
             return self.activities_reply(&tag, result);
         }
@@ -669,6 +693,15 @@ impl State {
         };
         match tag.as_str() {
             "quiet" => {}
+            "manual-update" => {
+                if !value["update"].is_object() && value["source"] != "microsoftStore" {
+                    self.inform(
+                        self.tr("当前已是最新版本")
+                            .replace("ArcRelay", self.host.product.name()),
+                    );
+                }
+                self.store("update", value);
+            }
             "desktop" => self.apply_desktop(value),
             "settings" => self.apply_settings(value),
             "navigation" => {
@@ -947,6 +980,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Page::Transfer => transfer::view(s, t),
         Page::Files => files::view(s, t),
         Page::Printers => files::printers(s, t),
+        Page::Input if !s.input_active() => focused::owner(s, t, Product::Input),
         Page::Input => input::view(s, t),
         Page::Settings => settings::view(s, t),
     };
@@ -1039,9 +1073,12 @@ fn titlebar(s: &State, t: Theme, maximized: bool) -> El {
         );
     let mut controls = row().w_full().h(37.0).justify_end().center_y();
     if !cfg!(target_os = "macos") {
-        leading = leading
-            .child(logo(16.0))
-            .child(label_text("ArcRelay", 12.0, 650.0, t.secondary));
+        leading = leading.child(logo(16.0)).child(label_text(
+            s.host.product.name(),
+            12.0,
+            650.0,
+            t.secondary,
+        ));
         for (symbol, label) in [
             ("Minus", "最小化"),
             (
@@ -1086,6 +1123,9 @@ fn titlebar(s: &State, t: Theme, maximized: bool) -> El {
 }
 
 fn sidebar(s: &State, t: Theme) -> El {
+    if s.host.product != Product::Suite {
+        return focused::sidebar(s, t);
+    }
     let height = if t.short {
         44.
     } else if t.compact {

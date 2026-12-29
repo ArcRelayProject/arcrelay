@@ -1638,6 +1638,9 @@ pub async fn clipboard_send_files(
     id: u64,
     peer_id: String,
 ) -> Result<String, String> {
+    if !crate::product::is_suite() {
+        return Err("nearby file transfer requires ArcRelay".into());
+    }
     crate::presence_access::require_clipboard_access(&state)?;
     let paths = state
         .clipboard

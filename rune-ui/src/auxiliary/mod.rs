@@ -482,7 +482,10 @@ thread_local! {
 
 fn app_icon(size: f32) -> El {
     el().size(size, size).shrink_by(0.0).pixels_fit(
-        &asset(include_bytes!("../../../icons/128x128.png"), &APP_ICON),
+        &asset(
+            crate::product_icon(include_bytes!("../../../icons/128x128.png")),
+            &APP_ICON,
+        ),
         SurfaceFit::Fit,
     )
 }
@@ -490,7 +493,7 @@ fn app_icon(size: f32) -> El {
 pub(crate) fn guide_icon(size: f32) -> El {
     el().size(size, size).shrink_by(0.0).pixels_fit(
         &asset(
-            include_bytes!("../../../icons/icon-macos-1024.png"),
+            crate::product_icon(include_bytes!("../../../icons/icon-macos-1024.png")),
             &GUIDE_ICON,
         ),
         SurfaceFit::Fit,

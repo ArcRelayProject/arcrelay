@@ -7,7 +7,7 @@ pub(super) fn deliver(title: String, body: String, action: Option<Action>) -> Re
     let identifier = if cfg!(debug_assertions) {
         "com.apple.Terminal"
     } else {
-        crate::host::IDENTIFIER
+        crate::product::bundle_id()
     };
     let _ = mac_notification_sys::set_application(identifier);
     if let Some((label, click)) = action {
@@ -81,7 +81,7 @@ pub(super) fn deliver(title: String, body: String, action: Option<Action>) -> Re
             ToastNotificationManager::CreateToastNotifier()?
         } else {
             ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(
-                crate::host::IDENTIFIER,
+                crate::product::bundle_id(),
             ))?
         };
         notifier.Show(&toast)
@@ -113,7 +113,16 @@ pub(super) fn deliver(title: String, body: String, action: Option<Action>) -> Re
             let id: u32 = proxy
                 .call(
                     "Notify",
-                    &("ArcRelay", 0u32, "", &title, &body, actions, hints, -1i32),
+                    &(
+                        crate::product::name(),
+                        0u32,
+                        "",
+                        &title,
+                        &body,
+                        actions,
+                        hints,
+                        -1i32,
+                    ),
                 )
                 .await?;
             let _ = tx.send(Ok(()));

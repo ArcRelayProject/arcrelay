@@ -7,10 +7,11 @@ use std::{
     time::Duration,
 };
 use tao::event_loop::{EventLoopProxy, EventLoopWindowTarget};
+mod clipboard_migration;
 pub(crate) mod instance;
 mod monitors;
+pub(crate) mod ownership;
 pub(crate) mod shortcuts;
-#[cfg(any(debug_assertions, target_os = "windows"))]
 pub(crate) mod smoke;
 pub const VERSION: &str = match option_env!("ARCRELAY_BUILD_VERSION") {
     Some(version) => version,
@@ -38,12 +39,12 @@ pub enum Error {
 }
 pub fn cache_dir() -> io::Result<PathBuf> {
     dirs::cache_dir()
-        .map(|p| p.join(IDENTIFIER))
+        .map(|p| p.join(crate::product::bundle_id()))
         .ok_or_else(|| io::Error::other("missing cache directory"))
 }
 pub fn config_dir() -> io::Result<PathBuf> {
     dirs::config_dir()
-        .map(|p| p.join(IDENTIFIER))
+        .map(|p| p.join(crate::product::bundle_id()))
         .ok_or_else(|| io::Error::other("missing configuration directory"))
 }
 
@@ -163,5 +164,6 @@ mod tests {
         assert!(cell.set(Default::default()).is_ok());
         assert!(cell.set(Default::default()).is_err());
         assert!(config_dir().unwrap().ends_with(IDENTIFIER));
+        assert!(cache_dir().unwrap().ends_with(IDENTIFIER));
     }
 }

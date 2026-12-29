@@ -63,7 +63,18 @@ impl State {
         if self.field_text("sound-volume").is_empty() {
             self.field("sound-volume", volume);
         }
+        let input_active = self.input_active();
+        let clipboard_active = self.clipboard_active();
         self.store("settings", next);
+        if self.open
+            && ((self.page == Page::Input && self.input_active() && !input_active)
+                || (self.page == Page::Settings
+                    && self.settings_tab == "clipboard"
+                    && self.clipboard_active()
+                    && !clipboard_active))
+        {
+            self.refresh();
+        }
     }
 
     pub(super) fn refresh_settings(&self) {
@@ -78,6 +89,9 @@ impl State {
                 self.call("system-folders", "list_system_folders", Value::Null);
             }
             "clipboard" => {
+                if !self.clipboard_active() {
+                    return;
+                }
                 self.call(
                     "capture:sensitive",
                     "get_clipboard_sensitive_settings",
@@ -343,7 +357,14 @@ fn text_setting(
         let caption = if capturing {
             s.tr("请按下快捷键")
         } else {
-            str_at(s.datum("settings"), setting_key).to_owned()
+            str_at(s.datum("settings"), setting_key).replace(
+                "CmdOrCtrl",
+                if cfg!(target_os = "macos") {
+                    "⌘"
+                } else {
+                    "Ctrl"
+                },
+            )
         };
         return setting_row(
             t,
@@ -405,12 +426,25 @@ pub(super) fn view(s: &State, t: Theme) -> El {
     let content = match active {
         "general" => general(s, t),
         "files" => file_settings(s, t),
+        "clipboard" if !s.clipboard_active() => focused::owner(s, t, Product::Clipboard),
         "clipboard" => clipboard(s, t),
         "screenshot" => screenshot(s, t),
         "notifications" => notifications(s, t),
         "agent" => agent(s, t),
         _ => connection(s, t),
     };
+    if s.host.product != Product::Suite {
+        return scroller(
+            col()
+                .w_full()
+                .px(t.page_padding)
+                .pt(24.)
+                .pb(30.)
+                .child(content),
+        )
+        .key(format!("focused-settings-{active}"))
+        .fold_in();
+    }
     col()
         .min_w(0.0)
         .min_h(0.0)
@@ -487,27 +521,91 @@ pub(super) fn view(s: &State, t: Theme) -> El {
 fn general(s: &State, t: Theme) -> El {
     let update = s.datum("update");
     let store = update["source"] == "microsoftStore";
-    let version = update["currentVersion"].as_str().unwrap_or("—");
+    let version = update["currentVersion"].as_str().unwrap_or(&s.host.version);
+    let progress = s.datum("update-progress");
+    let downloading = str_at(progress, "phase") == "downloading";
+    let installing = downloading || matches!(str_at(progress, "phase"), "downloaded" | "installed");
+    let checking = s.datum("checking-update") == true;
+    let suite = s.host.product == Product::Suite;
     let offered = str_at(&update["update"], "version");
     let controls = row()
         .gap(7.0)
-        .child(button(t, s.tr("检查更新"), Button::Secondary, |s| {
-            s.call("update", "check_for_app_update", Value::Null)
-        }))
+        .child(button(t, s.tr(if checking { "正在检查…" } else { "检查更新" }), Button::Secondary, |s| {
+            s.store("checking-update", json!(true));
+            s.call("manual-update", "check_for_app_update", Value::Null)
+        }).key("check-app-update").disabled(checking || installing))
         .child(if store {
             button(t, s.tr("打开 Microsoft Store"), Button::Secondary, |s| {
                 s.retrieve("open_microsoft_store")
             })
         } else if !offered.is_empty() {
             let version = offered.to_owned();
-            button(t, s.tr("安装更新"), Button::Primary, move |s| {
-                s.ask(format!("ArcRelay {version}"), s.tr("安装更新"), |s| {
-                    s.retrieve("install_app_update")
-                })
-            })
+            let caption = s.tr(if installing { "正在安装…" } else { "安装并重启" });
+            button(t, caption, Button::Primary, move |s| {
+                s.ask(format!("{} {version}", s.host.product.name()),
+                    s.tr("更新包会先经过签名验证。安装期间 ArcRelay 将退出并重新启动，请先保存正在编辑的工作。")
+                        .replace("ArcRelay", s.host.product.name()),
+                    |s| {
+                        s.store("update-progress", json!({"phase":"downloading"}));
+                        s.retrieve("install_app_update")
+                    })
+            }).key("install-app-update").disabled(checking || installing)
         } else {
             el()
         });
+    let mut updates = card(t)
+        .child(boolean(
+            s,
+            t,
+            "autoUpdateEnabled",
+            "自动检查更新",
+            if suite {
+                "启动后及每 6 小时检查一次所选更新通道。"
+            } else {
+                s.bilingual(
+                    "启动后及每 6 小时检查一次稳定版更新。",
+                    "Check for stable releases at startup and every six hours.",
+                )
+            },
+        ))
+        .child(line(t));
+    if suite {
+        updates = updates
+            .child(
+                choices(
+                    s,
+                    t,
+                    "updateChannel",
+                    "更新通道",
+                    "",
+                    &[("stable", "稳定版"), ("test", "测试版")],
+                )
+                .disabled(store),
+            )
+            .child(line(t));
+    }
+    let detail = if downloading {
+        let downloaded = num(progress, "downloadedBytes");
+        let total = num(progress, "totalBytes");
+        if total > 0 {
+            format!(
+                "{} {:.0}%",
+                s.tr("正在下载更新…"),
+                (downloaded as f64 / total as f64 * 100.).min(100.)
+            )
+        } else {
+            s.tr("正在下载更新…")
+        }
+    } else if offered.is_empty() {
+        format!("{} {version}", s.tr("版本"))
+    } else {
+        format!("{version} → {offered}")
+    };
+    updates = updates.child(item_row(t, s.tr("应用更新"), detail, controls));
+    let notes = str_at(&update["update"], "notes");
+    if !notes.is_empty() {
+        updates = updates.child(col().px(15.).pb(12.).child(copy(t, notes)));
+    }
     let mut body = col()
         .gap(18.0)
         .child(settings_title(s, t, "通用", "个性化外观、启动与更新", el()))
@@ -552,7 +650,14 @@ fn general(s: &State, t: Theme) -> El {
                     t,
                     "launchAtStartup",
                     "登录时自动启动",
-                    "自动保持设备连接和附近传输可用。",
+                    if suite {
+                        "自动保持设备连接和附近传输可用。"
+                    } else {
+                        s.bilingual(
+                            "登录电脑后自动运行。",
+                            "Run automatically when you sign in.",
+                        )
+                    },
                 ))
                 .child(line(t))
                 .child(boolean(
@@ -563,38 +668,8 @@ fn general(s: &State, t: Theme) -> El {
                     "下次启动时仅在后台运行，可从托盘打开主页面。",
                 )),
         ))
-        .child(section(
-            t,
-            s.tr("更新"),
-            card(t)
-                .child(boolean(
-                    s,
-                    t,
-                    "autoUpdateEnabled",
-                    "自动检查更新",
-                    "启动后及每 6 小时检查一次所选更新通道。",
-                ))
-                .child(line(t))
-                .child(
-                    choices(
-                        s,
-                        t,
-                        "updateChannel",
-                        "更新通道",
-                        "",
-                        &[("stable", "稳定版"), ("test", "测试版")],
-                    )
-                    .disabled(store),
-                )
-                .child(line(t))
-                .child(item_row(
-                    t,
-                    s.tr("应用更新"),
-                    format!("{} {version}", s.tr("版本")),
-                    controls,
-                )),
-        ));
-    if cfg!(target_os = "macos") {
+        .child(section(t, s.tr("更新"), updates));
+    if suite && cfg!(target_os = "macos") {
         body = body.child(section(
             t,
             s.tr("权限"),
@@ -610,11 +685,12 @@ fn general(s: &State, t: Theme) -> El {
     }
     body.child(item_row(
         t,
-        "ArcRelay",
+        s.host.product.name(),
         format!("{} {version}", s.tr("版本")),
         button(t, s.tr("退出应用"), Button::Danger, |s| {
             s.ask(
-                s.tr("退出 ArcRelay？"),
+                s.tr("退出 ArcRelay？")
+                    .replace("ArcRelay", s.host.product.name()),
                 s.tr("退出后，本机会停止设备连接和同步。"),
                 |s| s.call("quiet", "quit_app", Value::Null),
             )
@@ -623,6 +699,37 @@ fn general(s: &State, t: Theme) -> El {
 }
 
 fn connection(s: &State, t: Theme) -> El {
+    if s.host.product == Product::Clipboard {
+        if !s.clipboard_active() {
+            return focused::owner(s, t, Product::Clipboard);
+        }
+        if s.restart_pending() {
+            return focused::restart_prompt(s, t);
+        }
+        if !flag(s.datum("settings"), "clipboardNetworkEnabled") {
+            return col()
+                .gap(16.)
+                .items_center()
+                .child(empty(
+                    t,
+                    "WifiHigh",
+                    s.tr("设备与连接"),
+                    s.bilingual(
+                        "开启跨设备同步后，即可配对同一局域网内的其他设备。",
+                        "Enable clipboard sync to pair devices on this network.",
+                    ),
+                ))
+                .child(button(
+                    t,
+                    s.tr("在设备间同步剪贴板"),
+                    Button::Primary,
+                    |s| s.change_clipboard_sync(true),
+                ));
+        }
+    }
+    if s.host.product == Product::Input && !s.input_active() {
+        return focused::owner(s, t, Product::Input);
+    }
     let name = str_at(&s.desktop, "localDeviceName");
     let local = if name.is_empty() {
         str_at(s.datum("settings"), "deviceName")
@@ -980,37 +1087,40 @@ fn connection(s: &State, t: Theme) -> El {
                 ),
         )
         .child(col().pt(7.0).pb(5.0).child(facts))
-        .child(line(t))
-        .child(
-            row()
-                .center_y()
-                .gap(13.0)
-                .child(
-                    row()
-                        .size(38.0, 38.0)
-                        .center_y()
-                        .justify_center()
-                        .radius(10.0)
-                        .child(icon("HandTap", 20.0, t.muted, false)),
-                )
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(5.0)
-                        .child(strong(t, s.tr("当前控制")))
-                        .child(label_text(current_control, 11.0, 400.0, t.muted)),
-                )
-                .child(chip(
-                    t,
-                    s.tr(if controller.is_null() {
-                        "空闲"
-                    } else {
-                        "控制中"
-                    }),
-                )),
-        )
         .child(line(t));
+    if s.host.product != Product::Clipboard {
+        detail = detail
+            .child(
+                row()
+                    .center_y()
+                    .gap(13.0)
+                    .child(
+                        row()
+                            .size(38.0, 38.0)
+                            .center_y()
+                            .justify_center()
+                            .radius(10.0)
+                            .child(icon("HandTap", 20.0, t.muted, false)),
+                    )
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(5.0)
+                            .child(strong(t, s.tr("当前控制")))
+                            .child(label_text(current_control, 11.0, 400.0, t.muted)),
+                    )
+                    .child(chip(
+                        t,
+                        s.tr(if controller.is_null() {
+                            "空闲"
+                        } else {
+                            "控制中"
+                        }),
+                    )),
+            )
+            .child(line(t));
+    }
     if let Some(peer) = peer {
         let id = id(peer);
         let connect = id.clone();
@@ -1105,20 +1215,41 @@ fn connection(s: &State, t: Theme) -> El {
                 .padding(13.0)
                 .gap(8.0)
                 .child(strong(t, s.tr("连接另一台设备")))
-                .child(copy(t, s.tr("添加设备后，可在这里管理连接与控制状态。")))
-                .child(button_icon(
+                .child(copy(
                     t,
-                    s.tr("添加设备"),
-                    Button::Primary,
-                    "Plus",
-                    open_add,
-                )),
+                    if s.host.product == Product::Clipboard {
+                        s.bilingual(
+                            "配对后可在这里管理剪贴板同步设备。",
+                            "Manage your paired clipboard devices here.",
+                        )
+                        .to_owned()
+                    } else {
+                        s.tr("添加设备后，可在这里管理连接与控制状态。")
+                    },
+                ))
+                .child(
+                    button_icon(t, s.tr("添加设备"), Button::Primary, "Plus", open_add)
+                        .disabled(!online),
+                ),
         );
     }
     let logs = s.datum("get_log_status");
     let detailed = logs["detailedUntilMs"].as_u64().is_some();
+    let mut log_actions = row().gap(7.0).child(button(
+        t,
+        s.tr("打开日志目录"),
+        Button::Secondary,
+        |s| s.retrieve("open_log_directory"),
+    ));
+    if s.input_active() {
+        log_actions =
+            log_actions.child(button(t, s.tr("导出诊断包"), Button::Secondary, |s| {
+                s.retrieve("export_diagnostic_bundle")
+            }));
+    }
     let info = format!(
-        "ArcRelay\n{}: {port}\n{}: TLS 1.3\n{}: {}",
+        "{}\n{}: {port}\n{}: TLS 1.3\n{}: {}",
+        s.host.product.name(),
         s.tr("端口"),
         s.tr("加密"),
         s.tr("状态"),
@@ -1170,17 +1301,7 @@ fn connection(s: &State, t: Theme) -> El {
                 t,
                 s.tr("运行日志"),
                 str_at(logs, "currentLogFile"),
-                row()
-                    .gap(7.0)
-                    .child(button(
-                        t,
-                        s.tr("打开日志目录"),
-                        Button::Secondary,
-                        |s| s.retrieve("open_log_directory"),
-                    ))
-                    .child(button(t, s.tr("导出诊断包"), Button::Secondary, |s| {
-                        s.retrieve("export_diagnostic_bundle")
-                    })),
+                log_actions,
             ))
             .child(toggle_row(
                 t,

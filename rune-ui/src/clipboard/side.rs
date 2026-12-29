@@ -150,10 +150,14 @@ pub(super) struct Side {
     focus: bool,
 }
 
-fn preview_window(serial: u64, size: (f32, f32)) -> SharedWindowSpec<State> {
+fn preview_window(
+    product: crate::Product,
+    serial: u64,
+    size: (f32, f32),
+) -> SharedWindowSpec<State> {
     SharedWindowSpec::new(
         format!("clipboard-preview-{serial}"),
-        "ArcRelay · Clipboard Preview",
+        format!("{} · Clipboard Preview", product.name()),
         size,
         view::side_window,
     )
@@ -255,7 +259,7 @@ impl State {
                     .no_activate(true)
             })
             .linux(|native| native.skip_taskbar(true));
-        let spec = preview_window(self.serial, (w, h));
+        let spec = preview_window(self.host.product, self.serial, (w, h));
         let spec = if cfg!(target_os = "windows") {
             // Initial logical positions resolve at the default display's DPI.
             let (origin, size) = next.physical_bounds();

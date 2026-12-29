@@ -20,7 +20,7 @@ impl State {
             self.store("input", payload);
         }
     }
-    fn choose_input_section(&mut self, tab: &'static str) {
+    pub(super) fn choose_input_section(&mut self, tab: &'static str) {
         self.data.remove("input-menu");
         if self.input_draft.is_object() && self.input_tab != tab {
             self.ask(
@@ -216,7 +216,7 @@ pub(super) fn view(s: &State, t: Theme) -> El {
             .map_or("跨屏输入", |(_, title, _)| *title))
     };
     let mut header = row().w_full().px(32.).h(82.).center_y().gap(10.);
-    if tab != "workspace" {
+    if tab != "workspace" && s.host.product == Product::Suite {
         header = header.child(icon_button(t, s.tr("返回"), "ArrowLeft", |s| {
             s.choose_input_section("workspace")
         }));
@@ -243,20 +243,22 @@ pub(super) fn view(s: &State, t: Theme) -> El {
             .padding(6.)
             .gap(2.)
             .box_shadow(panel_shadow(t));
-        for (key, label, symbol) in TABS {
-            if key == tab {
-                continue;
+        if s.host.product == Product::Suite {
+            for (key, label, symbol) in TABS {
+                if key == tab {
+                    continue;
+                }
+                options = options.child(button_icon(
+                    t,
+                    s.tr(label),
+                    Button::Quiet,
+                    symbol,
+                    move |s| s.choose_input_section(key),
+                ));
             }
-            options = options.child(button_icon(
-                t,
-                s.tr(label),
-                Button::Quiet,
-                symbol,
-                move |s| s.choose_input_section(key),
-            ));
+            options = options.child(line(t));
         }
         options = options
-            .child(line(t))
             .child(button_icon(
                 t,
                 s.tr("管理设备"),
@@ -384,7 +386,15 @@ fn overview(s: &State, t: Theme) -> El {
             t,
             "WifiHigh",
             s.tr("尚未发现附近设备"),
-            s.tr("确保两台设备在同一局域网，并且已打开 ArcRelay。"),
+            if s.host.product == Product::Input {
+                s.bilingual(
+                    "请在同一局域网的另一台电脑上打开 ArcRelay Input 或 ArcRelay。",
+                    "Open ArcRelay Input or ArcRelay on another computer on this network.",
+                )
+                .to_owned()
+            } else {
+                s.tr("确保两台设备在同一局域网，并且已打开 ArcRelay。")
+            },
         ));
     }
     body.child(section(t, s.tr("附近设备"), peers))
@@ -422,7 +432,14 @@ fn workspace(s: &State, t: Theme) -> El {
         .center_y()
         .gap(8.)
         .h(38.)
-        .child(chip(t, "⌘ ⌥ ⇧ Esc"))
+        .child(chip(
+            t,
+            if cfg!(target_os = "macos") {
+                "⌘ ⌥ ⇧ Esc"
+            } else {
+                "Ctrl + Alt + Shift + Esc"
+            },
+        ))
         .child(copy(t, s.tr("返回本机")).grow(1.));
     if s.input_draft.is_object() {
         footer = footer

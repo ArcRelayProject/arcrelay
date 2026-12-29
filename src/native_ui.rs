@@ -234,8 +234,97 @@ fn agent_preset(dir: &std::path::Path, requested: Option<&str>) -> Result<Value,
     Ok(Value::from(current))
 }
 
+// Check the capability *before* generated argument extraction. A focused
+// host never registers services belonging exclusively to a different app.
+fn supports_command(command: &str, suite: bool, clipboard: bool, input: bool) -> bool {
+    match command {
+        "activate_input_owner"
+        | "show_clipboard_window"
+        | "restart_product"
+        | "claim_product_feature"
+        | "get_bootstrap_state"
+        | "get_app_settings"
+        | "update_app_settings"
+        | "take_pending_tray_navigation"
+        | "get_log_status"
+        | "set_detailed_logging"
+        | "open_log_directory"
+        | "frontend_log"
+        | "check_for_app_update"
+        | "get_app_update_status"
+        | "open_microsoft_store"
+        | "install_app_update"
+        | "preview_sound"
+        | "get_sound_mute_until"
+        | "set_sound_temporary_mute"
+        | "reset_sound_preferences"
+        | "show_test_system_notification"
+        | "quit_app"
+        | "respond_pairing"
+        | "discover_desktop_devices"
+        | "connect_desktop_device"
+        | "connect_desktop_address"
+        | "forget_paired_device"
+        | "disconnect_device"
+        | "set_device_auto_connect"
+        | "open_input_permission_settings"
+        | "close_input_permission_guide"
+        | "permission_guide_ready"
+        | "start_permission_guide_window_drag"
+        | "open_accessibility_system_settings"
+        | "refresh_input_permission"
+        | "get_application_bundle_path"
+        | "get_application_drag_icon_path" => true,
+        "clipboard_send_files" => suite && clipboard,
+        "get_input_runtime_snapshot"
+        | "save_input_workspace"
+        | "preview_input_workspace"
+        | "arrange_input_workspace"
+        | "set_input_sharing_enabled"
+        | "take_input_control"
+        | "release_input_control"
+        | "connect_input_peer"
+        | "forget_input_peer"
+        | "test_input_edge"
+        | "export_diagnostic_bundle" => input,
+        "collection_request" | "native_drag_completed" | "native_stop_continuous_paste" => {
+            clipboard
+        }
+        name if name.contains("clipboard") => clipboard,
+        name if name.contains("gesture_debug") => input,
+        name if name.contains("gaze")
+            || name.contains("presence_")
+            || name == "open_camera_permission_settings" =>
+        {
+            suite && input
+        }
+        _ => suite,
+    }
+}
+
 async fn dispatch(window: NativeWindow, command: &str, mut args: Value) -> Result<Value, String> {
     let app = window.app_handle();
+    if !supports_command(
+        command,
+        crate::product::is_suite(),
+        crate::product::clipboard_active(),
+        crate::product::input_active(),
+    ) {
+        return Err("command unavailable in the active product".into());
+    }
+    if command == "claim_product_feature" && window.label() == "main" {
+        let feature = argument::<String>(&mut args, "feature")?;
+        let import = argument::<Option<bool>>(&mut args, "importHistory")?.unwrap_or(false);
+        let settings = app.state::<crate::backend::DesktopState>().settings.clone();
+        let _mutation = crate::action_shortcuts::MUTATION.lock().await;
+        crate::application_runtime::spawn_blocking(move || {
+            crate::host::ownership::claim(&feature, import, &settings)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        app.restart();
+        return Ok(Value::Null);
+    }
     if command == "native_agent_preset" && window.label() == "main" {
         let dir = crate::host::config_dir().map_err(|e| e.to_string())?;
         let requested = argument::<Option<String>>(&mut args, "preset")?;
@@ -539,5 +628,47 @@ mod tests {
         assert!(!argument::<u64>(&mut args, "text")
             .unwrap_err()
             .contains("sensitive"));
+    }
+}
+
+#[cfg(test)]
+mod product_tests {
+    use super::supports_command;
+    #[test]
+    fn focused_native_calls_cannot_initialize_other_products() {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        for command in [
+            "get_transfer_state",
+            "get_printer_sharing_state",
+            "run_automation",
+            "native_agent_preset",
+            "clipboard_send_files",
+            "get_gaze_status",
+        ] {
+            assert!(!supports_command(command, false, true, false), "{command}");
+            assert!(!supports_command(command, false, false, true), "{command}");
+        }
+        assert!(!supports_command(
+            "get_input_runtime_snapshot",
+            false,
+            true,
+            false
+        ));
+        assert!(supports_command(
+            "get_input_runtime_snapshot",
+            false,
+            false,
+            true
+        ));
+        assert!(!supports_command("clipboard_history", false, false, true));
+        assert!(supports_command("clipboard_history", false, true, false));
+        assert!(!supports_command("get_gaze_status", true, true, false));
+        assert!(!supports_command("collection_request", true, false, true));
+        assert!(supports_command(
+            "claim_product_feature",
+            true,
+            false,
+            false
+        ));
     }
 }

@@ -77,6 +77,8 @@ const TEXTS: &[&str] = &[
     "附近传输尚未就绪",
     "暂无进行中的附近传输",
     "附近传输：进行中 {active} · 等待确认 {waiting} · 已暂停 {paused}",
+    "进入跨屏输入",
+    "应用更新",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,10 +118,13 @@ enum Label {
     TransferUnavailable,
     TransferIdle,
     TransferSummary,
+    OpenInput,
+    Updates,
 }
 
 fn text(language: LanguagePreference, index: Label) -> String {
     crate::localization::translate(language, TEXTS[index as usize], TEXTS[index as usize])
+        .replace("ArcRelay", crate::product::name())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -142,7 +147,7 @@ impl MenuState {
             clipboard_enabled: settings.clipboard_enabled,
             clipboard_shortcut: settings.clipboard_shortcut,
             sync_enabled: settings.clipboard_sync_enabled,
-            privacy_active: state.privacy.snapshot().active,
+            privacy_active: crate::product::is_suite() && state.privacy.snapshot().active,
             mute_until: crate::sound::temporary_mute_until(),
             collaboration: app
                 .try_state::<TrayRuntime>()
@@ -166,7 +171,48 @@ impl MenuState {
     }
 }
 
+fn standalone_actions(clipboard: bool) -> [(&'static str, Label); 5] {
+    [
+        if clipboard {
+            ("clipboard", Label::Clipboard)
+        } else {
+            ("input", Label::OpenInput)
+        },
+        ("devices", Label::ManageDevices),
+        ("settings", Label::Settings),
+        ("updates", Label::Updates),
+        ("quit", Label::Quit),
+    ]
+}
+
+fn standalone_menu(state: &MenuState) -> crate::host::Result<Menu> {
+    let [open, devices, settings, updates, quit] =
+        standalone_actions(crate::product::is_clipboard()).map(|(id, label)| {
+            let shortcut = if id == "clipboard"
+                && state.clipboard_enabled
+                && crate::product::clipboard_active()
+            {
+                state.clipboard_shortcut.parse().ok()
+            } else {
+                None
+            };
+            MenuItem::with_id(id, text(state.language, label), true, shortcut)
+        });
+    Ok(Menu::with_items(&[
+        &open,
+        &PredefinedMenuItem::separator(),
+        &devices,
+        &settings,
+        &updates,
+        &PredefinedMenuItem::separator(),
+        &quit,
+    ])?)
+}
+
 fn build_menu(state: &MenuState) -> crate::host::Result<Menu> {
+    if !crate::product::is_suite() {
+        return standalone_menu(state);
+    }
     let label = |index| text(state.language, index);
     let item = |id, index| MenuItem::with_id(id, label(index), true, None);
     let show = item("show", Label::Open);
@@ -263,8 +309,12 @@ fn build_menu(state: &MenuState) -> crate::host::Result<Menu> {
     let clipboard = MenuItem::with_id(
         "clipboard",
         label(Label::Clipboard),
-        state.clipboard_enabled,
-        state.clipboard_shortcut.parse().ok(),
+        state.clipboard_enabled || !crate::product::clipboard_active(),
+        if crate::product::clipboard_active() {
+            state.clipboard_shortcut.parse().ok()
+        } else {
+            None
+        },
     );
     let send = item("send-files", Label::SendFiles);
     let receive = item("receive-directory", Label::ReceiveDirectory);
@@ -323,8 +373,13 @@ fn build_menu(state: &MenuState) -> crate::host::Result<Menu> {
         &PredefinedMenuItem::separator(),
         &devices,
         &PredefinedMenuItem::separator(),
-        &sync,
     ])?;
+    if crate::product::clipboard_active() {
+        menu.append(&sync)?;
+    }
+    if !crate::product::input_active() {
+        menu.append(&item("input", Label::OpenInput))?;
+    }
     // Linux currently has no native screen-protection backend.
     if cfg!(any(target_os = "macos", target_os = "windows")) {
         menu.append(&privacy)?;
@@ -338,6 +393,48 @@ fn build_menu(state: &MenuState) -> crate::host::Result<Menu> {
         &quit,
     ])?;
     Ok(menu)
+}
+
+fn product_icon() -> crate::host::Result<tray_icon::Icon> {
+    #[cfg(target_os = "macos")]
+    let fallback = include_bytes!("../../icons/tray-icon.png");
+    #[cfg(not(target_os = "macos"))]
+    let fallback = include_bytes!("../../icons/icon.png");
+    let image = image::load_from_memory(crate::product::tray_icon().unwrap_or(fallback))?;
+    let rgba = image.into_rgba8();
+    let (width, height) = rgba.dimensions();
+    Ok(tray_icon::Icon::from_rgba(rgba.into_raw(), width, height)?)
+}
+
+/// Build native items on the actual host main thread, without installing the
+/// tray or opening the user's settings, clipboard, or network.
+pub(crate) fn smoke_standalone_tray() -> crate::host::Result<()> {
+    let state = MenuState {
+        language: LanguagePreference::EnUs,
+        clipboard_enabled: false,
+        clipboard_shortcut: String::new(),
+        sync_enabled: false,
+        privacy_active: false,
+        mute_until: None,
+        collaboration: CollaborationState::default(),
+    };
+    let menu = build_menu(&state)?;
+    let items = menu.items();
+    let commands = items
+        .iter()
+        .filter(|item| !matches!(item, tray_icon::menu::MenuItemKind::Predefined(_)))
+        .map(|item| item.id().as_ref())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        commands,
+        standalone_actions(crate::product::is_clipboard()).map(|(id, _)| id)
+    );
+    assert!(
+        crate::product::tray_icon().is_some(),
+        "missing product icon"
+    );
+    product_icon()?;
+    Ok(())
 }
 
 pub fn setup_tray(app: &DesktopHost) -> crate::host::Result<()> {
@@ -379,29 +476,30 @@ pub fn setup_tray(app: &DesktopHost) -> crate::host::Result<()> {
                 button_state: MouseButtonState::Up,
                 ..
             }
-        ) && !super::tray_transfer::reopen(&clicks)
+        ) && !(crate::product::is_suite() && super::tray_transfer::reopen(&clicks))
         {
-            request_main_window(clicks.clone());
+            if let Err(error) = open_product_window(&clicks) {
+                tracing::warn!(%error, "Could not open product from tray");
+            }
         }
     }));
-    #[cfg(target_os = "macos")]
-    let image = include_bytes!("../../icons/tray-icon.png");
-    #[cfg(not(target_os = "macos"))]
-    let image = include_bytes!("../../icons/icon.png");
-    let rgba = image::load_from_memory(image)?.into_rgba8();
-    let icon = tray_icon::Icon::from_rgba(rgba.to_vec(), rgba.width(), rgba.height())?;
     let builder = TrayIconBuilder::new()
         .with_id("main-tray")
         .with_menu(Box::new(menu))
-        .with_icon(icon);
+        .with_icon(product_icon()?);
     #[cfg(not(target_os = "linux"))]
     let builder = builder
-        .with_tooltip("ArcRelay")
+        .with_tooltip(crate::product::name())
         .with_menu_on_left_click(false);
     #[cfg(target_os = "macos")]
-    let builder = builder.with_icon_as_template(true);
+    let builder = builder.with_icon_as_template(crate::product::tray_icon().is_none());
     let tray = builder.build()?;
     ICON.with(|slot| slot.replace(Some(tray)));
+    // Standalone menus have no live transfer summary or file drop target.
+    // Settings changes refresh the menu explicitly.
+    if !crate::product::is_suite() {
+        return Ok(());
+    }
     #[cfg(target_os = "macos")]
     if let Err(error) = super::tray_transfer::setup(app) {
         tracing::warn!(%error, "Could not enable menu bar file drop");
@@ -446,6 +544,13 @@ pub(super) fn navigate(app: &DesktopHost, destination: &str) -> Result<(), Strin
 }
 
 async fn handle_action(app: &DesktopHost, id: &str) -> Result<(), String> {
+    if !crate::product::is_suite()
+        && !standalone_actions(crate::product::is_clipboard())
+            .iter()
+            .any(|(allowed, _)| id == *allowed)
+    {
+        return Err("tray action unavailable in this product".into());
+    }
     for (prefix, capability) in [
         ("device-send:", "send"),
         ("device-files:", "files"),
@@ -474,11 +579,16 @@ async fn handle_action(app: &DesktopHost, id: &str) -> Result<(), String> {
     }
     match id {
         "show" => ensure_main_window(app).map_err(|e| e.to_string())?,
+        "clipboard" if crate::product::is_clipboard() && crate::product::clipboard_active() => {
+            open_product_window(app).map_err(|e| e.to_string())?
+        }
         "clipboard" => show_clipboard_window(app).map_err(|e| e.to_string())?,
+        "input" => open_input_window(app)?,
+        "updates" => navigate(app, "settings:about")?,
         "privacy" => {
             app.state::<DesktopState>().privacy.toggle_local();
         }
-        "clipboard-sync" => {
+        "clipboard-sync" if crate::product::clipboard_active() => {
             let state = app.state::<DesktopState>();
             let enabled = !state.settings.snapshot().clipboard_sync_enabled;
             crate::application::settings_service::update(
@@ -512,7 +622,8 @@ async fn handle_action(app: &DesktopHost, id: &str) -> Result<(), String> {
         }
         "diagnostics" => {
             let bundle = crate::commands::export_diagnostic_bundle(
-                app.state::<Arc<crate::arc_input::ArcInputRuntime>>(),
+                app.try_state::<Arc<crate::arc_input::ArcInputRuntime>>()
+                    .ok_or("input diagnostics unavailable in this process")?,
             )
             .await
             .map_err(|e| e.message)?;
@@ -653,6 +764,19 @@ fn replace_menu_contents(current: &Menu, next: Menu) -> crate::host::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_trays_are_scoped_before_any_service_starts() {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        assert_eq!(
+            standalone_actions(true).map(|(id, _)| id),
+            ["clipboard", "devices", "settings", "updates", "quit"]
+        );
+        assert_eq!(
+            standalone_actions(false).map(|(id, _)| id),
+            ["input", "devices", "settings", "updates", "quit"]
+        );
+    }
 
     #[test]
     fn pending_navigation_survives_window_startup_without_runtime() {

@@ -11,9 +11,9 @@ pub struct ProductPaths {
 }
 
 impl ProductPaths {
-    pub fn default_for_user() -> Result<Self, IdentityError> {
+    pub fn for_application(config_name: &str) -> Result<Self, IdentityError> {
         let base = dirs::data_local_dir().ok_or(IdentityError::MissingDataDirectory)?;
-        let app_root = base.join("ArcRelay");
+        let app_root = base.join(config_name);
         let mut paths = Self::from_root(app_root.join("arc-input"));
         paths.logs = app_root.join("logs").join("desktop");
         Ok(paths)

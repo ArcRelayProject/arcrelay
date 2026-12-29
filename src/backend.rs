@@ -66,25 +66,29 @@ fn compose_native_service(
     device_id: String,
     device_name: String,
     resources: Arc<arcrelay_content::ContentResources>,
+    history_enabled: bool,
 ) -> arcrelay_core::Result<ArcRelayService> {
     let input_control: Arc<dyn InputControlRepository> = Arc::new(NativeInputControl::new());
     let window_manager: Arc<dyn WindowManagerRepository> = Arc::new(NativeWindowManager::new());
-    let clipboard_repository: Arc<dyn ClipboardRepository> =
-        Arc::new(NativeClipboard::with_resources(
-            database_path,
-            window_manager.clone(),
-            device_id,
-            device_name,
-            resources,
-        )?);
+    let clipboard = if crate::product::clipboard_active() {
+        let repository: Arc<dyn ClipboardRepository> =
+            Arc::new(NativeClipboard::with_resources_and_history(
+                database_path,
+                window_manager.clone(),
+                device_id,
+                device_name,
+                resources,
+                history_enabled,
+            )?);
+        ClipboardApplicationService::new(repository, input_control.clone())
+    } else {
+        ClipboardApplicationService::inactive()
+    };
     Ok(ArcRelayService::compose(
         Arc::new(SysInfoMonitor::new()),
         Arc::new(SysInfoProcessRepo::new()),
         Arc::new(NativeMediaControl::new()),
-        Arc::new(ClipboardApplicationService::new(
-            clipboard_repository,
-            input_control.clone(),
-        )),
+        Arc::new(clipboard),
         Arc::new(NativeDeviceRepo::new()),
         window_manager,
         input_control,
@@ -244,10 +248,12 @@ struct PendingPairingResponse {
 impl RuntimeViewState {
     fn new(port: u16) -> Self {
         let mut activity = VecDeque::with_capacity(MAX_ACTIVITY_LINES);
-        activity.push_back(format!("service started on port {port}"));
-        activity.push_back("waiting for device connections".to_string());
+        if port != 0 {
+            activity.push_back(format!("service started on port {port}"));
+            activity.push_back("waiting for device connections".to_string());
+        }
         Self {
-            server_running: true,
+            server_running: port != 0,
             connected_devices: Vec::new(),
             connected_device_counts: HashMap::new(),
             input_connected_device_ids: HashSet::new(),
@@ -483,7 +489,9 @@ impl DesktopState {
     pub fn snapshot(&self) -> BootstrapState {
         let mut revision = lock_unpoison(&self.snapshot_revision);
         *revision += 1;
-        let actions = {
+        let actions = if !crate::product::is_suite() {
+            Vec::new()
+        } else {
             let mut service = lock_unpoison(&self.action_service);
             service.reap_finished_toggles();
             let items = service.actions().to_vec();
@@ -552,7 +560,11 @@ impl DesktopState {
                 runtime.activity.iter().cloned().collect(),
             )
         };
-        let unread_notification_count = self.notification_store.unread_count().unwrap_or_default();
+        let unread_notification_count = if crate::product::is_suite() {
+            self.notification_store.unread_count().unwrap_or_default()
+        } else {
+            0
+        };
         DesktopRuntimeState {
             revision,
             port: self.port,

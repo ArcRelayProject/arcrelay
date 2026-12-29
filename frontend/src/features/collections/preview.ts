@@ -7,6 +7,22 @@ import type {
 import { item } from "./model";
 import { clipboardBridge } from "../../clipboard/bridge";
 import { previewTotp } from "./previewTotp";
+
+const uiMessages = {
+  invalidApp: "无效的目标应用",
+  appChanged: "前台应用已切换，请重新打开菜单后置顶",
+  missingCollection: "集合不存在",
+  historySelection: "请选择 1 至 64 条文本记录",
+  textUnavailable: "所选记录不包含可用文本",
+  textTooLarge: "单条文本不能超过 64 KiB",
+  missingName: "请填写名称和字段名称",
+  collectionTooLarge: "集合内容超过大小限制",
+  missingItem: "内容不存在",
+  pasteUnavailable: "浏览器预览请使用复制；原生粘贴需在桌面应用验证",
+  totpExpiring: "TOTP 即将更新，请稍后再试",
+  offline: "浏览器预览未连接设备",
+  settingsUnavailable: "剪贴板设置请在桌面应用中打开",
+} as const;
 const key = "arcrelay-collection-preview-v2";
 const initial: ClipboardCollection[] = [
   ["工作账号", ["用户名", "密码", "TOTP"]],
@@ -54,12 +70,12 @@ export async function previewRequest(request: CollectionRequest): Promise<Collec
     syncFavorites: true,
   };
   if (request.type === "appPins" || request.type === "setAppPin") {
-    if (!request.app_id.trim() || request.app_id.length > 1024) throw Error("无效的目标应用");
+    if (!request.app_id.trim() || request.app_id.length > 1024) throw Error(uiMessages.invalidApp);
     if (request.type === "setAppPin") {
       const target = await clipboardBridge.targetApplication();
-      if (target?.id !== request.app_id) throw Error("前台应用已切换，请重新打开菜单后置顶");
+      if (target?.id !== request.app_id) throw Error(uiMessages.appChanged);
       if (request.pinned && !records.some((r) => r.id === request.id && !r.deleted))
-        throw Error("集合不存在");
+        throw Error(uiMessages.missingCollection);
       const ids = appPins[request.app_id] ?? [];
       appPins = {
         ...appPins,
@@ -79,7 +95,7 @@ export async function previewRequest(request: CollectionRequest): Promise<Collec
       request.ids.length > 64 ||
       new Set(request.ids).size !== request.ids.length
     )
-      throw Error("请选择 1 至 64 条文本记录");
+      throw Error(uiMessages.historySelection);
     const history = await clipboardBridge.history({
       search: "",
       kind: null,
@@ -91,10 +107,9 @@ export async function previewRequest(request: CollectionRequest): Promise<Collec
     for (const [index, id] of request.ids.entries()) {
       const entry = history.entries.find((r) => r.id === id);
       if (!entry?.available || !["text", "html"].includes(entry.kind))
-        throw Error("所选记录不包含可用文本");
+        throw Error(uiMessages.textUnavailable);
       const value = await clipboardBridge.textContent(entry);
-      if (new TextEncoder().encode(value).length > 64 * 1024)
-        throw Error("单条文本不能超过 64 KiB");
+      if (new TextEncoder().encode(value).length > 64 * 1024) throw Error(uiMessages.textTooLarge);
       response.items.push({ ...item("内容 " + (index + 1)), value });
     }
   }
@@ -115,7 +130,7 @@ export async function previewRequest(request: CollectionRequest): Promise<Collec
     )
       throw Error("COLLECTION_STALE");
     if (d.items.length > 64 || !d.name.trim() || d.items.some((i) => !i.label.trim()))
-      throw Error("请填写名称和字段名称");
+      throw Error(uiMessages.missingName);
     for (const entry of d.items) {
       if (entry.totp) await previewTotp(entry.totp, Date.now());
     }
@@ -136,13 +151,13 @@ export async function previewRequest(request: CollectionRequest): Promise<Collec
       value.items.some((i) => new TextEncoder().encode(i.value).length > 64 * 1024) ||
       new TextEncoder().encode(JSON.stringify(value)).length > 256 * 1024
     )
-      throw Error("集合内容超过大小限制");
+      throw Error(uiMessages.collectionTooLarge);
     records = [...records.filter((r) => r.id !== value.id), value];
     response.saved = value;
   }
   if (request.type === "remove" || request.type === "favorite") {
     const r = records.find((r) => r.id === request.id);
-    if (!r) throw Error("集合不存在");
+    if (!r) throw Error(uiMessages.missingCollection);
     if (request.type === "remove") {
       if (
         r.deleted ||
@@ -164,19 +179,19 @@ export async function previewRequest(request: CollectionRequest): Promise<Collec
   }
   if (request.type === "value" || request.type === "use") {
     const i = records.find((r) => r.id === request.id)?.items.find((i) => i.id === request.item);
-    if (!i) throw Error("内容不存在");
+    if (!i) throw Error(uiMessages.missingItem);
     response.value = i.totp
       ? await previewTotp(i.totp, Date.now())
       : { code: i.value, expiresAtMs: 0 };
     if (request.type === "use") {
-      if (request.paste) throw Error("浏览器预览请使用复制；原生粘贴需在桌面应用验证");
+      if (request.paste) throw Error(uiMessages.pasteUnavailable);
       if (i.totp && response.value.expiresAtMs - Date.now() < 5000)
-        throw Error("TOTP 即将更新，请稍后再试");
+        throw Error(uiMessages.totpExpiring);
       await navigator.clipboard.writeText(response.value.code);
     }
   }
-  if (request.type === "retry") throw Error("浏览器预览未连接设备");
-  if (request.type === "openSettings") throw Error("剪贴板设置请在桌面应用中打开");
+  if (request.type === "retry") throw Error(uiMessages.offline);
+  if (request.type === "openSettings") throw Error(uiMessages.settingsUnavailable);
   localStorage.setItem(key, JSON.stringify(records));
   return structuredClone(response);
 }

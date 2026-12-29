@@ -26,6 +26,13 @@ pub fn sync_clipboard_window(app: &DesktopHost, enabled: bool) -> crate::host::R
 }
 
 pub fn show_clipboard_window(app: &DesktopHost) -> crate::host::Result<()> {
+    if !crate::product::clipboard_active() {
+        if crate::product::is_input() {
+            return Ok(());
+        }
+        return crate::product::activate_clipboard()
+            .map_err(|error| std::io::Error::other(error).into());
+    }
     #[cfg(target_os = "macos")]
     return dispatch_appkit(app, "show clipboard", |app| {
         show_clipboard_window_on_main(&app)
@@ -218,7 +225,7 @@ pub fn start_clipboard_window_drag(app: &DesktopHost) -> crate::host::Result<()>
 fn clipboard_window_size_path() -> std::path::PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("ArcRelay")
+        .join(crate::product::config_name())
         .join("clipboard-window.json")
 }
 

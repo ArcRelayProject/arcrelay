@@ -173,6 +173,9 @@ commands::get_application_drag_icon_path
 commands::set_privacy_enabled
 commands::update_privacy_settings
 commands::get_app_settings
+commands::show_clipboard_window
+commands::activate_input_owner
+commands::restart_product
 commands::preview_sound
 commands::get_sound_mute_until
 commands::set_sound_temporary_mute

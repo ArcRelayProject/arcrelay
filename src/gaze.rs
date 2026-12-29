@@ -229,6 +229,7 @@ impl GazeService {
             .filter(|profile| profile.version >= 4 && !profile.head_regions.is_empty());
         let presence_profile_path = input.paths().root.join("presence-profile.json");
         let presence_profile = load_presence_profile_from_path(&presence_profile_path);
+        presence_access.update(presence_profile.is_some(), PresenceState::Uncertain);
         let model_directory = input
             .paths()
             .root

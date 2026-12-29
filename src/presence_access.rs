@@ -20,13 +20,23 @@ pub struct PresenceAccessController {
 
 impl Default for PresenceAccessController {
     fn default() -> Self {
-        Self {
-            state: AtomicU8::new(NOT_ENROLLED),
-        }
+        Self::at_startup(crate::product::is_suite())
     }
 }
 
 impl PresenceAccessController {
+    // The suite may have given the input controller to ArcRelay Input. In
+    // that case there is no local gaze service to confirm the owner.
+    fn at_startup(suite: bool) -> Self {
+        Self {
+            state: AtomicU8::new(if suite {
+                OWNER_UNCONFIRMED
+            } else {
+                NOT_ENROLLED
+            }),
+        }
+    }
+
     pub fn update(&self, enrolled: bool, state: PresenceState) -> bool {
         let next = if !enrolled {
             NOT_ENROLLED
@@ -44,6 +54,9 @@ impl PresenceAccessController {
 }
 
 pub fn clipboard_locked(state: &DesktopState) -> bool {
+    if !state.clipboard.is_active() {
+        return true;
+    }
     let settings = state.settings.snapshot();
     state
         .presence_access
@@ -51,6 +64,9 @@ pub fn clipboard_locked(state: &DesktopState) -> bool {
 }
 
 pub fn require_clipboard_access(state: &DesktopState) -> Result<(), String> {
+    if !state.clipboard.is_active() {
+        return Err("clipboard is not active in this application".into());
+    }
     if clipboard_locked(state) {
         Err("clipboard is locked; confirm the local user and retry".to_string())
     } else {
@@ -66,6 +82,9 @@ pub async fn reconcile_clipboard_runtime(
     app: &DesktopHost,
     state: &DesktopState,
 ) -> Result<(), String> {
+    if !state.clipboard.is_active() {
+        return Ok(());
+    }
     let settings = state.settings.snapshot();
     let locked = state
         .presence_access
@@ -80,7 +99,9 @@ pub async fn reconcile_clipboard_runtime(
     state
         .clipboard
         .update_sync_preferences(ClipboardSyncPreferences {
-            enabled: settings.clipboard_sync_enabled && !locked,
+            enabled: settings.clipboard_sync_enabled
+                && crate::product::network_enabled()
+                && !locked,
             update_system_clipboard: settings.clipboard_sync_update_system_clipboard && !locked,
             sync_edits_and_deletes: settings.clipboard_sync_edits_and_deletes,
             sync_favorites: settings.clipboard_sync_favorites,
@@ -107,7 +128,10 @@ mod tests {
 
     #[test]
     fn lock_is_fail_closed_only_after_enrollment() {
-        let controller = PresenceAccessController::default();
+        let controller = PresenceAccessController::at_startup(true);
+        assert!(controller.clipboard_locked(true));
+        assert!(!controller.clipboard_locked(false));
+        controller.update(false, PresenceState::Uncertain);
         assert!(!controller.clipboard_locked(true));
         controller.update(true, PresenceState::Uncertain);
         assert!(controller.clipboard_locked(true));

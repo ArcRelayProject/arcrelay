@@ -23,6 +23,7 @@ on:
       - src/windowing.rs
       - src/presence_access.rs
       - src/main.rs
+      - src/lib.rs
       - frontend/src/clipboard/**
       - frontend/src/clipboardRenderPolicy*
       - frontend/src/ipc/**
@@ -54,6 +55,7 @@ on:
       - src/windowing.rs
       - src/presence_access.rs
       - src/main.rs
+      - src/lib.rs
       - frontend/src/clipboard/**
       - frontend/src/clipboardRenderPolicy*
       - frontend/src/ipc/**
@@ -115,13 +117,13 @@ jobs:
         run: cargo test --locked -p arcrelay-rune-ui --lib
       - name: Run clipboard drag tests
         if: runner.os != 'Linux'
-        run: cargo test --locked --bin arcrelay-desktop clipboard_drag -- --nocapture
+        run: cargo test --locked --lib clipboard_drag -- --nocapture
       - name: Check Windows clipboard and preview window focus
         if: runner.os == 'Windows'
-        run: cargo test --locked --bin arcrelay-desktop windowing::clipboard_windows -- --nocapture
+        run: cargo test --locked --lib windowing::clipboard_windows -- --nocapture
       - name: Run clipboard drag tests with a Linux display
         if: runner.os == 'Linux'
-        run: dbus-run-session -- xvfb-run -a cargo test --locked --bin arcrelay-desktop clipboard_drag -- --nocapture
+        run: dbus-run-session -- xvfb-run -a cargo test --locked --lib clipboard_drag -- --nocapture
 
   ui:
     name: Clipboard UI

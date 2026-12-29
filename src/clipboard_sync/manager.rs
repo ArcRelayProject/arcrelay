@@ -1,5 +1,60 @@
 use super::*;
 
+fn nearby_endpoint(peer: &PeerAdvertisement) -> String {
+    // A remembered route can still reference a previous listening port.
+    // Prefer the current endpoint, including its IPv6 interface scope.
+    peer.connection_addresses
+        .iter()
+        .find(|address| address.port() == peer.port)
+        .copied()
+        .or_else(|| {
+            peer.addresses
+                .first()
+                .map(|ip| std::net::SocketAddr::new(*ip, peer.port))
+        })
+        .map(|address| address.to_string())
+        .unwrap_or_default()
+}
+
+/// Accept a pasted endpoint as well as the separate host and port fields.
+/// A bare IPv6 literal never implies a port.
+fn manual_endpoint(host: &str, port: Option<u16>) -> Result<(&str, Option<u16>), String> {
+    let host = host.trim();
+    let (host, inline) = match host.strip_prefix('[') {
+        Some(bracketed) => {
+            let (host, suffix) = bracketed.split_once(']').ok_or("invalid IPv6 address")?;
+            if !host.contains(':') {
+                return Err("invalid IPv6 address".into());
+            }
+            let inline = if suffix.is_empty() {
+                None
+            } else {
+                Some(suffix.strip_prefix(':').ok_or("invalid endpoint port")?)
+            };
+            (host, inline)
+        }
+        None => match host.split_once(':') {
+            Some((host, inline)) if !inline.contains(':') => (host, Some(inline)),
+            _ => (host, None),
+        },
+    };
+    if host.is_empty() || port == Some(0) {
+        return Err("invalid endpoint address".into());
+    }
+    let Some(inline) = inline else {
+        return Ok((host, port));
+    };
+    let inline = inline
+        .parse::<u16>()
+        .ok()
+        .filter(|value| *value > 0)
+        .ok_or("invalid endpoint port")?;
+    if port.is_some_and(|value| value != inline) {
+        return Err("endpoint port conflicts with the port field".into());
+    }
+    Ok((host, Some(inline)))
+}
+
 impl ClipboardSyncManager {
     pub fn new(
         clipboard: Arc<ClipboardApplicationService>,
@@ -9,6 +64,11 @@ impl ClipboardSyncManager {
         event_tx: mpsc::Sender<ServerEvent>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            scope: ControlProductScope::new(
+                crate::product::is_suite(),
+                crate::product::clipboard_active() && clipboard.is_active(),
+                crate::product::input_active(),
+            ),
             remote_transfer_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             remote_transfer_waiters: Arc::new(tokio::sync::Semaphore::new(16)),
             clipboard,
@@ -34,13 +94,21 @@ impl ClipboardSyncManager {
     }
 
     pub fn start(self: &Arc<Self>) {
+        if !crate::product::network_enabled() {
+            return;
+        }
         let manager = self.clone();
         tokio::spawn(async move { manager.discovery_loop().await });
-        let manager = self.clone();
-        tokio::spawn(async move { manager.replication_loop().await });
+        if self.scope.allows(CapabilityId::ClipboardSync) {
+            let manager = self.clone();
+            tokio::spawn(async move { manager.replication_loop().await });
+        }
     }
 
     async fn network(&self) -> Result<Arc<arcrelay_network::NetworkRuntime>, String> {
+        if !crate::product::network_enabled() {
+            return Err("device networking is disabled".into());
+        }
         wait_for_available(NETWORK_START_TIMEOUT, NETWORK_START_POLL_INTERVAL, || {
             self.network.get().cloned()
         })
@@ -54,6 +122,9 @@ impl ClipboardSyncManager {
     }
 
     pub async fn remote_file_devices(&self) -> Vec<RemoteFileDeviceView> {
+        if !self.scope.allows(CapabilityId::RemoteFilesRead) {
+            return vec![];
+        }
         let mut connected = self.remote_file_peers.lock().await.clone();
         if let Some(registry) = self.incoming_connections.get() {
             connected.extend(
@@ -438,6 +509,9 @@ impl ClipboardSyncManager {
     }
 
     async fn remote_file_route(&self, peer_id: &str) -> Result<RemoteFileRoute, String> {
+        if !self.scope.allows(CapabilityId::RemoteFilesRead) {
+            return Err("remote files are unavailable in this product".into());
+        }
         if self.remote_file_peers.lock().await.contains(peer_id) {
             if let Some(sender) = self.commands.lock().await.get(peer_id).cloned() {
                 return Ok(RemoteFileRoute::Managed(sender));
@@ -474,12 +548,8 @@ impl ClipboardSyncManager {
                 paired: paired.contains(peer.device_id.as_str()),
                 connecting: connecting.contains(peer.device_id.as_str()),
                 device_id: peer.device_id.to_string(),
+                host: nearby_endpoint(&peer),
                 device_name: peer.metadata.name,
-                host: peer
-                    .addresses
-                    .first()
-                    .map(ToString::to_string)
-                    .unwrap_or_default(),
             })
             .collect::<Vec<_>>();
         views.sort_by(|left, right| {
@@ -495,7 +565,9 @@ impl ClipboardSyncManager {
         if peer_id == network.device_id().as_str() {
             return Err("cannot connect to the local device".into());
         }
-        let peer = if let Some(peer) = self.discovered.lock().await.get(peer_id).cloned() {
+        // Release the cache guard before refreshing, which also writes to it.
+        let cached = self.discovered.lock().await.get(peer_id).cloned();
+        let peer = if let Some(peer) = cached {
             peer
         } else {
             self.discover_desktops().await?;
@@ -523,6 +595,7 @@ impl ClipboardSyncManager {
         host: &str,
         port: Option<u16>,
     ) -> Result<String, String> {
+        let (host, port) = manual_endpoint(host, port)?;
         let network = self.network().await?;
         let peer = network
             .discover_at(host, port)
@@ -735,7 +808,7 @@ impl ClipboardSyncManager {
         );
         if pair_first {
             let pending = network
-                .begin_pairing(&peer, desktop_pairing_grants())
+                .begin_pairing(&peer, desktop_pairing_grants(self.scope))
                 .await
                 .map_err(|error| error.to_string())?;
             let _ = self
@@ -799,33 +872,47 @@ impl ClipboardSyncManager {
         let mut recv = stream.receive;
         let connection = session.transport_handle();
         let _connection_guard = CloseConnectionOnDrop(connection.clone());
-        send_client_frame(&mut send, control_hello()).await?;
+        send_client_frame(&mut send, control_hello(self.scope)).await?;
         let welcome = recv_server_frame(&mut recv, CONTROL_STREAM_OPEN_TIMEOUT).await?;
         let welcome = match welcome.body {
             Some(proto::server_control_frame::Body::Welcome(welcome)) => welcome,
             _ => return Err("remote peer returned no control protocol negotiation result".into()),
         };
-        let clipboard_version = negotiated_clipboard_version(&welcome.features)?;
+        let clipboard_version = selected_clipboard_version(self.scope, &welcome.features)?;
         let replica_supported =
-            clipboard_version == arcrelay_protocol::clipboard_replication::VERSION;
-        let remote_files_supported = welcome.features.iter().any(|feature| {
-            feature.feature == proto::Feature::RemoteFiles as i32
-                && feature.min_version
-                    == arcrelay_protocol::remote_files::REMOTE_FILE_PROTOCOL_VERSION
-                && feature.max_version
-                    == arcrelay_protocol::remote_files::REMOTE_FILE_PROTOCOL_VERSION
-        });
+            clipboard_version == Some(arcrelay_protocol::clipboard_replication::VERSION);
+        let remote_files_supported = self.scope.allows(CapabilityId::RemoteFilesRead)
+            && welcome.features.iter().any(|feature| {
+                feature.feature == proto::Feature::RemoteFiles as i32
+                    && feature.min_version
+                        == arcrelay_protocol::remote_files::REMOTE_FILE_PROTOCOL_VERSION
+                    && feature.max_version
+                        == arcrelay_protocol::remote_files::REMOTE_FILE_PROTOCOL_VERSION
+            });
         let grants = network
             .grants(&peer.device_id)
             .await
             .map_err(|error| error.to_string())?;
+        let granted_outbound = |capability: CapabilityId| {
+            grants.iter().any(|grant| {
+                grant.direction == GrantDirection::Outbound && grant.capability == capability
+            }) && welcome.grants.iter().any(|grant| {
+                grant.direction == proto::CapabilityDirection::Inbound as i32
+                    && grant.capability == capability.token()
+            })
+        };
+        let use_clipboard =
+            clipboard_version.is_some() && granted_outbound(CapabilityId::ClipboardSync);
+        let use_remote_files = remote_files_supported
+            && (granted_outbound(CapabilityId::RemoteFilesRead)
+                || granted_outbound(CapabilityId::RemoteFilesWrite));
         let _reverse_file_server = if remote_files_supported || replica_supported {
             let reverse_file_access =
                 RemoteFileAccess::from_grants(&grants, GrantDirection::Inbound);
             Some(AbortTaskOnDrop(tokio::spawn(
                 serve_reverse_remote_file_streams(
                     connection.clone(),
-                    self.remote_file_provider.clone(),
+                    remote_files_supported.then(|| self.remote_file_provider.clone()),
                     reverse_file_access,
                     (replica_supported
                         && grants.iter().any(|grant| {
@@ -838,13 +925,14 @@ impl ClipboardSyncManager {
         } else {
             None
         };
-        if replica_supported {
+        if replica_supported && use_clipboard {
             self.replica_connections
                 .lock()
                 .await
                 .insert(peer.device_id.to_string(), connection.clone());
         }
-        let sync_enabled = self.clipboard.sync_preferences().enabled && !replica_supported;
+        let sync_enabled =
+            use_clipboard && !replica_supported && self.clipboard.sync_preferences().enabled;
         let mut next_request_id = 1_u64;
         if sync_enabled {
             let subscription_request_id = take_request_id(&mut next_request_id);
@@ -900,7 +988,7 @@ impl ClipboardSyncManager {
             .lock()
             .await
             .insert(peer.device_id.to_string(), command_tx);
-        if remote_files_supported {
+        if use_remote_files {
             self.remote_file_peers
                 .lock()
                 .await
@@ -908,10 +996,9 @@ impl ClipboardSyncManager {
         }
         self.retries.lock().await.remove(peer.device_id.as_str());
         self.connecting.lock().await.remove(peer.device_id.as_str());
-        let mut local_changes = self
-            .clipboard
-            .subscribe_sync_changes()
-            .ok_or_else(|| "local clipboard synchronization events are unavailable".to_string())?;
+        let mut local_changes = sync_enabled
+            .then(|| self.clipboard.subscribe_sync_changes())
+            .flatten();
         let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
         let mut pending = VecDeque::new();
         let mut responses = HashMap::new();
@@ -968,6 +1055,9 @@ impl ClipboardSyncManager {
             .await;
         let result = loop {
             if let Some(record) = pending.pop_front() {
+                if !sync_enabled {
+                    continue;
+                }
                 let mut download = ClipboardDownloadSession {
                     connection: &connection,
                     send: &mut send,
@@ -1100,10 +1190,15 @@ impl ClipboardSyncManager {
                         }
                     }
                 }
-                change = local_changes.recv() => {
+                change = async {
+                    match &mut local_changes {
+                        Some(changes) => changes.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
                     match change {
                         Ok(record) => {
-                            if !replica_supported && self.clipboard.should_send_sync_record(&record) {
+                            if self.clipboard.should_send_sync_record(&record) {
                                 let mut sync = ClipboardDownloadSession {
                                     connection: &connection,
                                     send: &mut send,
@@ -1116,7 +1211,7 @@ impl ClipboardSyncManager {
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break Err("local clipboard synchronization event stream closed".into()),
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => local_changes = None,
                     }
                 }
                 frame = incoming_rx.recv() => {
@@ -1125,7 +1220,7 @@ impl ClipboardSyncManager {
                 }
             }
         };
-        session.close("clipboard sync connection ended");
+        session.close("desktop control connection ended");
         let _ = self
             .event_tx
             .send(ServerEvent::DeviceDisconnected {
@@ -1335,7 +1430,7 @@ impl ClipboardSyncManager {
 
 pub(super) async fn serve_reverse_remote_file_streams(
     connection: quinn::Connection,
-    provider: Arc<dyn RemoteFileProvider>,
+    provider: Option<Arc<dyn RemoteFileProvider>>,
     access: RemoteFileAccess,
     clipboard: Option<Arc<ClipboardApplicationService>>,
 ) {
@@ -1368,7 +1463,7 @@ pub(super) async fn serve_reverse_remote_file_streams(
                 }
                 Ok(Ok(STREAM_KIND_REMOTE_FILES)) => {
                     if let Err(error) =
-                        serve_remote_file_stream(&mut send, &mut recv, Some(provider), access).await
+                        serve_remote_file_stream(&mut send, &mut recv, provider, access).await
                     {
                         tracing::warn!(%error, "reverse remote file stream ended");
                     }
@@ -1392,5 +1487,52 @@ struct CloseConnectionOnDrop(quinn::Connection);
 impl Drop for CloseConnectionOnDrop {
     fn drop(&mut self) {
         self.0.close(0_u32.into(), b"desktop control session ended");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nearby_desktops_show_the_current_port_without_changing_discovery_routes() {
+        let directory = tempfile::tempdir().unwrap();
+        let identity = arcrelay_network::DeviceIdentity::load_or_create(directory.path()).unwrap();
+        let mut peer = PeerAdvertisement {
+            device_id: identity.device_id(),
+            public_key: identity.public_key_value(),
+            metadata: arcrelay_network::DeviceMetadata {
+                name: "Peer".into(),
+                platform: "test".into(),
+                model: "test".into(),
+            },
+            addresses: vec!["192.168.1.2".parse().unwrap()],
+            connection_addresses: vec!["192.168.1.2:8765".parse().unwrap()],
+            port: 8766,
+            certificate_sha256: identity.certificate_sha256(),
+            last_seen_at_ms: 1,
+        };
+        assert_eq!(nearby_endpoint(&peer), "192.168.1.2:8766");
+        peer.connection_addresses
+            .push("[fe80::1%4]:8766".parse().unwrap());
+        assert_eq!(nearby_endpoint(&peer), "[fe80::1%4]:8766");
+    }
+
+    #[test]
+    fn manual_connections_accept_pasted_endpoints_and_separate_fields() {
+        for (address, port, expected) in [
+            ("192.168.1.2:8766", None, ("192.168.1.2", Some(8766))),
+            ("host.local:8767", Some(8767), ("host.local", Some(8767))),
+            ("host.local", None, ("host.local", None)),
+            ("[fe80::1%4]:8766", None, ("fe80::1%4", Some(8766))),
+            ("[2001:db8::2]", Some(8765), ("2001:db8::2", Some(8765))),
+            ("2001:db8::8765", None, ("2001:db8::8765", None)),
+        ] {
+            assert_eq!(manual_endpoint(address, port), Ok(expected));
+        }
+        assert!(manual_endpoint("host.local:8766", Some(8765)).is_err());
+        for invalid in ["host:0", "host:65536", "host:", ":8766", "[::1:8766"] {
+            assert!(manual_endpoint(invalid, None).is_err());
+        }
     }
 }

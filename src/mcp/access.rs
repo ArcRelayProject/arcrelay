@@ -83,6 +83,14 @@ pub fn new_token() -> String {
 }
 
 impl McpAccess {
+    /// No listener, credentials or disk registry in focused products.
+    pub fn disabled() -> Self {
+        Self {
+            path: PathBuf::new(),
+            clients: Mutex::default(),
+        }
+    }
+
     pub fn new(directory: &Path, legacy_token: &str) -> Result<Self, String> {
         let directory = directory.join("mcp");
         std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;

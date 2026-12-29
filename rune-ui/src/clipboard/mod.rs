@@ -241,7 +241,9 @@ impl State {
         self.request(Request::Settings, "get_app_settings", json!({}));
         self.query_labels();
         self.request(Request::Pinned, "get_clipboard_window_pinned", json!({}));
-        self.request(Request::Peers, "get_transfer_state", json!({}));
+        if self.host.product == crate::Product::Suite {
+            self.request(Request::Peers, "get_transfer_state", json!({}));
+        }
         self.query_target();
         self.load(false, false);
     }
@@ -397,7 +399,7 @@ impl State {
                 self.keyboard_search = false;
                 self.close_menu();
             }
-            "transfer-state" => {
+            "transfer-state" if self.host.product == crate::Product::Suite => {
                 self.transfer_state(payload);
                 return self.menu.is_some();
             }
@@ -2143,7 +2145,9 @@ impl State {
         self.query_labels();
         self.query_target();
         self.query_menu_pins(id);
-        if self.record(id).is_some_and(|item| item.kind == Kind::Files) {
+        if self.host.product == crate::Product::Suite
+            && self.record(id).is_some_and(|item| item.kind == Kind::Files)
+        {
             self.request(Request::Peers, "get_transfer_state", json!({}));
         }
     }
@@ -2394,7 +2398,7 @@ impl State {
                     "label",
                     Action::Submenu(MenuPage::Labels),
                 ));
-                if item.kind == Kind::Files {
+                if item.kind == Kind::Files && self.host.product == crate::Product::Suite {
                     entries.push(action(
                         self.tr("发送到", "Send To"),
                         "",

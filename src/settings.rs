@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
+use crate::product::{self, Product};
 use arcrelay_web_gateway::WebGatewaySettings;
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +13,17 @@ const DEFAULT_SCREENSHOT_SHORTCUT: &str = "CmdOrCtrl+Shift+A";
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     pub revision: u64,
+    // Only populated for the UI. Neither a settings patch nor a restored
+    // settings file may transfer ownership or change the running listener.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub clipboard_active: Option<bool>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub input_active: Option<bool>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub clipboard_network_enabled: Option<bool>,
     pub device_name: String,
     pub theme: ThemePreference,
     pub language: LanguagePreference,
@@ -74,6 +86,19 @@ pub struct AppSettingsPatch {
 }
 
 impl AppSettingsPatch {
+    pub(crate) fn changes_clipboard(&self) -> bool {
+        self.clipboard_enabled.is_some()
+            || self.clipboard_receive_files.is_some()
+            || self.clipboard_shortcut.is_some()
+            || self.clipboard_auto_focus_search.is_some()
+            || self.clipboard_sort_by.is_some()
+            || self.clipboard_sync_enabled.is_some()
+            || self.clipboard_sync_update_system_clipboard.is_some()
+            || self.clipboard_sync_edits_and_deletes.is_some()
+            || self.clipboard_sync_favorites.is_some()
+            || self.clipboard_lock_when_owner_unconfirmed.is_some()
+    }
+
     pub fn apply(self, mut current: AppSettings) -> AppSettings {
         if let Some(value) = self.device_name {
             current.device_name = value;
@@ -153,14 +178,24 @@ impl AppSettingsPatch {
         if let Some(value) = self.web_files {
             current.web_files = value.apply(current.web_files);
         }
-        current
+        current.for_storage(product::current())
     }
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
+        Self::defaults_for(product::current())
+    }
+}
+
+impl AppSettings {
+    fn defaults_for(product: Product) -> Self {
+        let has_clipboard = product != Product::Input;
         Self {
             revision: 0,
+            clipboard_active: None,
+            input_active: None,
+            clipboard_network_enabled: None,
             device_name: String::new(),
             theme: ThemePreference::System,
             language: LanguagePreference::System,
@@ -170,17 +205,17 @@ impl Default for AppSettings {
             update_channel: UpdateChannel::Stable,
             notifications: NotificationPreferences::default(),
             sounds: crate::sound::SoundPreferences::default(),
-            clipboard_enabled: true,
+            clipboard_enabled: has_clipboard,
             clipboard_receive_files: false,
             clipboard_shortcut: DEFAULT_CLIPBOARD_SHORTCUT.into(),
             clipboard_auto_focus_search: true,
             clipboard_sort_by: ClipboardSortPreference::UpdatedAt,
-            clipboard_sync_enabled: true,
-            clipboard_sync_update_system_clipboard: true,
-            clipboard_sync_edits_and_deletes: true,
-            clipboard_sync_favorites: true,
+            clipboard_sync_enabled: product == Product::Suite,
+            clipboard_sync_update_system_clipboard: has_clipboard,
+            clipboard_sync_edits_and_deletes: has_clipboard,
+            clipboard_sync_favorites: has_clipboard,
             clipboard_lock_when_owner_unconfirmed: false,
-            nearby_discoverable: true,
+            nearby_discoverable: product == Product::Suite,
             enhanced_screenshot_enabled: false,
             screenshot_shortcut: DEFAULT_SCREENSHOT_SHORTCUT.into(),
             screenshot_include_cursor: false,
@@ -188,6 +223,51 @@ impl Default for AppSettings {
             screenshot_file_name_template: "Screenshot_{date}_{time}".into(),
             web_files: WebGatewaySettings::default(),
         }
+    }
+
+    pub(crate) fn for_ui(mut self) -> Self {
+        self.clipboard_active = Some(product::clipboard_active());
+        self.input_active = Some(product::input_active());
+        self.clipboard_network_enabled = Some(product::network_enabled());
+        self
+    }
+
+    // Apply the same profile before running setting adapters, on initial
+    // load (including backups) and on direct saves. A transient loss of a
+    // feature lock must never persist as a change of the user's preferences.
+    fn for_storage(self, product: Product) -> Self {
+        if product == Product::Suite {
+            return Self {
+                clipboard_active: None,
+                input_active: None,
+                clipboard_network_enabled: None,
+                ..self
+            };
+        }
+        let mut scoped = Self {
+            revision: self.revision,
+            device_name: self.device_name,
+            theme: self.theme,
+            language: self.language,
+            launch_at_startup: self.launch_at_startup,
+            launch_silently: self.launch_silently,
+            auto_update_enabled: self.auto_update_enabled,
+            notifications: self.notifications,
+            sounds: self.sounds,
+            ..Self::defaults_for(product)
+        };
+        if product == Product::Clipboard {
+            scoped.clipboard_enabled = self.clipboard_enabled;
+            scoped.clipboard_shortcut = self.clipboard_shortcut;
+            scoped.clipboard_auto_focus_search = self.clipboard_auto_focus_search;
+            scoped.clipboard_sort_by = self.clipboard_sort_by;
+            scoped.clipboard_sync_enabled = self.clipboard_sync_enabled;
+            scoped.clipboard_sync_update_system_clipboard =
+                self.clipboard_sync_update_system_clipboard;
+            scoped.clipboard_sync_edits_and_deletes = self.clipboard_sync_edits_and_deletes;
+            scoped.clipboard_sync_favorites = self.clipboard_sync_favorites;
+        }
+        scoped
     }
 }
 
@@ -354,7 +434,7 @@ impl SettingsManager {
         };
         Ok(Self {
             path: Arc::new(path),
-            settings: Arc::new(RwLock::new(settings)),
+            settings: Arc::new(RwLock::new(settings.for_storage(product::current()))),
         })
     }
 
@@ -365,7 +445,8 @@ impl SettingsManager {
             .clone()
     }
 
-    pub fn save(&self, mut settings: AppSettings) -> Result<AppSettings, String> {
+    pub fn save(&self, settings: AppSettings) -> Result<AppSettings, String> {
+        let mut settings = settings.for_storage(product::current());
         validate(&settings)?;
         let mut current = self
             .settings
@@ -446,6 +527,67 @@ pub fn validate_device_name(value: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_defaults_and_saved_preferences_follow_product_scope_without_runtime() {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let mut clipboard = AppSettings::defaults_for(Product::Clipboard);
+        assert!(clipboard.clipboard_enabled);
+        assert!(!clipboard.clipboard_sync_enabled);
+        assert!(!clipboard.nearby_discoverable);
+        let input = AppSettings::defaults_for(Product::Input);
+        assert!(!input.clipboard_enabled);
+        assert!(!input.clipboard_sync_enabled);
+        assert!(!input.nearby_discoverable);
+
+        clipboard.theme = ThemePreference::Dark;
+        clipboard.clipboard_sync_enabled = true;
+        clipboard.clipboard_shortcut = "CmdOrCtrl+Alt+V".into();
+        clipboard.clipboard_receive_files = true;
+        clipboard.clipboard_lock_when_owner_unconfirmed = true;
+        clipboard.enhanced_screenshot_enabled = true;
+        clipboard.nearby_discoverable = true;
+        clipboard.web_files.enabled = true;
+        clipboard.update_channel = UpdateChannel::Test;
+        let clipboard = clipboard.for_storage(Product::Clipboard);
+        assert_eq!(clipboard.theme, ThemePreference::Dark);
+        assert_eq!(clipboard.clipboard_shortcut, "CmdOrCtrl+Alt+V");
+        assert!(clipboard.clipboard_sync_enabled);
+        assert!(!clipboard.clipboard_receive_files);
+        assert!(!clipboard.clipboard_lock_when_owner_unconfirmed);
+        assert!(!clipboard.enhanced_screenshot_enabled);
+        assert!(!clipboard.nearby_discoverable);
+        assert!(!clipboard.web_files.enabled);
+        assert_eq!(clipboard.update_channel, UpdateChannel::Stable);
+
+        let input = clipboard.for_storage(Product::Input);
+        assert_eq!(input.theme, ThemePreference::Dark);
+        assert_eq!(input.clipboard_shortcut, DEFAULT_CLIPBOARD_SHORTCUT);
+        assert!(!input.clipboard_enabled);
+        assert!(!input.clipboard_sync_enabled);
+    }
+
+    #[test]
+    fn ownership_is_read_only_and_never_persisted() {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let directory = tempfile::tempdir().unwrap();
+        let manager = SettingsManager::new(directory.path()).unwrap();
+        let settings = manager.snapshot().for_ui();
+        let view = serde_json::to_value(&settings).unwrap();
+        manager.save(settings).unwrap();
+        let bytes = std::fs::read(directory.path().join("settings.json")).unwrap();
+        let stored: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        for key in ["clipboardActive", "clipboardNetworkEnabled", "inputActive"] {
+            assert!(view[key].is_boolean());
+            assert!(stored.get(key).is_none());
+            let patch = serde_json::json!({ (key): true });
+            assert!(serde_json::from_value::<AppSettingsPatch>(patch).is_err());
+        }
+        let restored: AppSettings = serde_json::from_value(view).unwrap();
+        assert!(restored.clipboard_active.is_none());
+        assert!(restored.clipboard_network_enabled.is_none());
+        assert!(restored.input_active.is_none());
+    }
 
     #[test]
     fn received_file_clipboard_setting_defaults_off_and_persists() {

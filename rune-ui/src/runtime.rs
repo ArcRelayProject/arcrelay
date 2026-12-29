@@ -1,7 +1,7 @@
 //! Rune owns the UI thread. The host owns global shortcuts, system services and
 //! durable data. All windows share one event loop and one private pair of pipes.
 use super::{
-    Host, Paint, Preview, auxiliary, clipboard, main_window, preview,
+    Host, Paint, Preview, Product, auxiliary, clipboard, main_window, preview,
     protocol::{self, Message, Request},
 };
 use rune::{
@@ -54,7 +54,7 @@ macro_rules! surface {
 }
 surface!(
     main_window,
-    |s: &mut main_window::State, host| s.host = host,
+    |s: &mut main_window::State, host| s.bind_host(host),
     const POLL: Option<fn(&mut Self, f64, &mut Tx) -> bool> = Some(main_window::State::poll);
 );
 surface!(
@@ -145,9 +145,17 @@ fn window<S: Surface>(app: App<S>, host: Host, options: WindowOptions) -> Window
 }
 
 fn clipboard_window(
+    product: Product,
     requests: Sender<Request>,
 ) -> (WindowSpec<clipboard::State>, AppHandle<clipboard::State>) {
-    let picker = app::<clipboard::State>("ArcRelay 剪贴板", (540., 820.));
+    let picker = app::<clipboard::State>(
+        if product == Product::Suite {
+            "ArcRelay 剪贴板"
+        } else {
+            product.name()
+        },
+        (540., 820.),
+    );
     // Windowless implies keep_running, which would prevent closing a hidden
     // panel. On macOS open an independent window lazily and retire it on idle.
     #[cfg(not(target_os = "macos"))]
@@ -156,6 +164,7 @@ fn clipboard_window(
     let picker = picker.on_placement(|s, _, _| s.follow_side());
     let handle = picker.handle();
     let host = Host {
+        product,
         label: "clipboard".into(),
         requests: Some(requests),
         previews: Some(painter(handle.clone(), clipboard::State::rendered)),
@@ -177,15 +186,18 @@ fn clipboard_window(
     (window(picker, host, options), handle)
 }
 
-fn auxiliary_window(label: &str) -> (App<auxiliary::State>, WindowOptions) {
+fn auxiliary_window(product: Product, label: &str) -> (App<auxiliary::State>, WindowOptions) {
     let simple = WindowOptions::default();
     match label {
         "permission-guide" => (
-            app("ArcRelay 权限引导", (430., 800.)),
+            app(&format!("{} · 权限引导", product.name()), (430., 800.)),
             simple.resizable(false).always_on_top(true).borderless(true),
         ),
         "continuous-paste-hud" => (
-            app("ArcRelay Continuous Paste", (320., 92.)),
+            app(
+                &format!("{} · Continuous Paste", product.name()),
+                (320., 92.),
+            ),
             WindowOptions::launcher_panel()
                 .visible(true)
                 .resizable(false)
@@ -200,7 +212,10 @@ fn auxiliary_window(label: &str) -> (App<auxiliary::State>, WindowOptions) {
                 .always_on_top(true),
         ),
         _ if label.starts_with("clipboard-editor-") => {
-            let editor = app("ArcRelay · Clipboard editor", (1100., 760.));
+            let editor = app(
+                &format!("{} · Clipboard editor", product.name()),
+                (1100., 760.),
+            );
             #[cfg(target_os = "macos")]
             let editor = editor.titlebar(rune::Titlebar::new(auxiliary::EDITOR_BAR_HEIGHT));
             (editor, simple.min_size((720., 560.)))
@@ -532,6 +547,7 @@ fn broadcast(windows: &HashMap<String, Endpoint>, name: String, payload: Value) 
 }
 
 fn dispatch(
+    product: Product,
     main: AppHandle<main_window::State>,
     picker: Option<AppHandle<clipboard::State>>,
     requests: Sender<Request>,
@@ -632,6 +648,9 @@ fn dispatch(
             | Message::Hide { window: ref label }
             | Message::Destroy { window: ref label } => label.clone(),
         };
+        if !product.allows_window(&target) {
+            continue;
+        }
         if matches!(input, Message::Show { .. }) && !windows.contains_key(&target) {
             let (send, receive) = mpsc::sync_channel(1);
             let label = target.clone();
@@ -646,7 +665,7 @@ fn dispatch(
             };
             main.update(move |_, _| {
                 if label == "clipboard" {
-                    let (mut spec, handle) = clipboard_window(sender);
+                    let (mut spec, handle) = clipboard_window(product, sender);
                     // The previous panel may still be closing on this UI turn.
                     // The host protocol always uses the stable "clipboard" label.
                     spec.key = format!("clipboard-{}", uuid::Uuid::new_v4());
@@ -655,11 +674,12 @@ fn dispatch(
                     return;
                 }
                 let mut host = Host {
+                    product,
                     label,
                     requests: Some(sender),
                     ..Default::default()
                 };
-                let (app, mut options) = auxiliary_window(&host.label);
+                let (app, mut options) = auxiliary_window(product, &host.label);
                 if let Some((position, size)) = geometry {
                     options.position = position;
                     options.physical_size = size;
@@ -703,7 +723,7 @@ fn dispatch(
 
 /// Runs only in the private UI child. No second application runtime or device
 /// service is created, and the command channel disconnects when the host exits.
-pub fn run() {
+pub(super) fn run(product: Product, version: String) {
     let (requests, outgoing) = mpsc::channel::<Request>();
     let (incoming, inbox) = mpsc::channel();
     let recovery = incoming.clone();
@@ -739,7 +759,7 @@ pub fn run() {
         rune::RunOptions { accessory: true },
         Vec::<String>::new(),
         move |_| {
-            let primary = app::<main_window::State>("ArcRelay", (1180., 760.))
+            let primary = app::<main_window::State>(product.name(), (1180., 760.))
                 .on_quit_request(|s, _| {
                     s.host.send(Request::Quit);
                     rune::QuitResponse::Defer
@@ -777,6 +797,8 @@ pub fn run() {
                 }
             });
             let main_host = Host {
+                product,
+                version,
                 label: "main".into(),
                 timer: Some(timer),
                 requests: Some(requests.clone()),
@@ -790,14 +812,14 @@ pub fn run() {
                     .min_size((920., 620.))
                     .borderless(!cfg!(target_os = "macos")),
             ))];
-            let picker = if cfg!(target_os = "macos") {
+            let picker = if cfg!(target_os = "macos") || !product.allows_window("clipboard") {
                 None
             } else {
-                let (spec, handle) = clipboard_window(requests.clone());
+                let (spec, handle) = clipboard_window(product, requests.clone());
                 windows.push(spec.into());
                 Some(handle)
             };
-            thread::spawn(move || dispatch(main_handle, picker, requests, inbox));
+            thread::spawn(move || dispatch(product, main_handle, picker, requests, inbox));
             windows
         },
     );

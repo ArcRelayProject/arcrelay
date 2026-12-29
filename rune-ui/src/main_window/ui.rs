@@ -283,7 +283,7 @@ pub(super) fn icon(name: &str, size: f32, color: Color, filled: bool) -> El {
 pub(super) fn logo(size: f32) -> El {
     thread_local! {
         static LOGO: rune::Pixels = {
-            let image = image::load_from_memory(include_bytes!("../../../icons/128x128.png"))
+            let image = image::load_from_memory(crate::product_icon(include_bytes!("../../../icons/128x128.png")))
                 .expect("desktop icon is valid PNG").into_rgba8();
             rune::Pixels::from_rgba(image.width(),image.height(),image.into_raw())
         };

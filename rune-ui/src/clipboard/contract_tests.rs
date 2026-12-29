@@ -336,3 +336,22 @@ fn empty_search_space_previews_and_navigation_ignores_late_results() {
     assert!(press(&mut s, " "));
     assert!(s.preview.is_none());
 }
+
+#[test]
+fn standalone_file_history_skips_nearby_transfer_on_open_and_menu() {
+    let (mut state, requests) = picker();
+    state.host.product = crate::Product::Clipboard;
+    state.shown(json!({}));
+    let mut file: Item = decode_reply(item(1)).unwrap();
+    file.kind = Kind::Files;
+    state.items = vec![file];
+    state.open_menu(1, 30., 40.);
+    assert!(
+        !state
+            .menu_entries(MenuPage::Root, &state.items[0])
+            .iter()
+            .any(|entry| matches!(entry.action, Some(Action::Submenu(MenuPage::Send))))
+    );
+    assert!(!requests.try_iter().any(|request| matches!(request,
+        HostRequest::Call { command, .. } if command == "get_transfer_state")));
+}

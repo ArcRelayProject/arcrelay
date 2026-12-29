@@ -127,7 +127,19 @@ impl Permission {
 
 pub(super) fn view(s: &State, dark: bool) -> El {
     let state = &s.permission;
-    let tr = |source: &str| s.settings.tr(source);
+    let product = s.host.product;
+    let tr = |source: &str| {
+        if source == INTRO && product != crate::Product::Suite {
+            let zh = s.settings.tr("设置") == "设置";
+            return match (product,zh) {
+                (crate::Product::Clipboard,true) => "允许 ArcRelay Clipboard 将剪贴板内容粘贴到当前应用。".into(),
+                (crate::Product::Clipboard,false) => "Allow ArcRelay Clipboard to paste into the current app.".into(),
+                (_,true) => "允许 ArcRelay Input 在已授权设备之间共享键盘和鼠标。".into(),
+                (_,false) => "Allow ArcRelay Input to share your keyboard and mouse between authorized devices.".into(),
+            };
+        }
+        s.settings.tr(source).replace("ArcRelay", product.name())
+    };
     let p = Palette::new(dark);
     let choose = |light, dark_color| c(if dark { dark_color } else { light });
     let ink = choose("#151b26", "#f5f6fa");
@@ -175,7 +187,7 @@ pub(super) fn view(s: &State, dark: bool) -> El {
                 .min_w(0.0)
                 .gap(4.0)
                 .child(
-                    label("ARCRELAY", 10.0, 750.0, muted)
+                    label(product.name().to_uppercase(), 10.0, 750.0, muted)
                         .font(TextStyle::new(10.0, 750.0).tracking(1.4).lh(13.0)),
                 )
                 .child(

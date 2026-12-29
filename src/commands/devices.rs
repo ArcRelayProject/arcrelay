@@ -22,7 +22,17 @@ pub async fn respond_pairing(
 pub async fn discover_desktop_devices(
     state: State<'_, DesktopState>,
 ) -> Result<Vec<NearbyDesktopView>, String> {
+    if !crate::product::network_enabled() {
+        return Ok(Vec::new());
+    }
     state.clipboard_sync.discover_desktops().await
+}
+
+fn require_network() -> Result<(), String> {
+    if !crate::product::network_enabled() {
+        return Err("device connections are disabled in this session".into());
+    }
+    Ok(())
 }
 
 #[arcrelay_desktop_ipc::command]
@@ -30,6 +40,7 @@ pub async fn connect_desktop_device(
     state: State<'_, DesktopState>,
     device_id: String,
 ) -> Result<String, String> {
+    require_network()?;
     state.clipboard_sync.connect_desktop(&device_id).await
 }
 
@@ -39,6 +50,7 @@ pub async fn connect_desktop_address(
     host: String,
     port: Option<u16>,
 ) -> Result<String, String> {
+    require_network()?;
     state
         .clipboard_sync
         .connect_desktop_address(&host, port)
@@ -50,6 +62,7 @@ pub async fn forget_paired_device(
     state: State<'_, DesktopState>,
     device_id: String,
 ) -> Result<(), String> {
+    require_network()?;
     state
         .command_tx
         .send(BackendCommand::ForgetPairedDevice(device_id))
@@ -62,6 +75,7 @@ pub async fn disconnect_device(
     state: State<'_, DesktopState>,
     device_id: String,
 ) -> Result<(), String> {
+    require_network()?;
     state
         .command_tx
         .send(BackendCommand::DisconnectDevice(device_id))
@@ -75,6 +89,7 @@ pub async fn set_device_auto_connect(
     device_id: String,
     enabled: bool,
 ) -> Result<(), String> {
+    require_network()?;
     let (response_tx, response_rx) = tokio::sync::oneshot::channel();
     state
         .command_tx

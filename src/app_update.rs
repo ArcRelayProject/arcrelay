@@ -8,6 +8,7 @@ use crate::host::{DesktopHost, State};
 use semver::Version;
 use serde::Serialize;
 mod native;
+pub use native::verify_release_assets;
 use native::Update;
 
 use crate::settings::UpdateChannel;
@@ -43,6 +44,16 @@ pub struct AppUpdateMetadata {
     published_at: Option<String>,
 }
 
+impl From<&Update> for AppUpdateMetadata {
+    fn from(update: &Update) -> Self {
+        Self {
+            version: update.version.clone(),
+            notes: update.body.clone(),
+            published_at: update.date.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub struct AppUpdateCheckResult {
@@ -61,19 +72,32 @@ pub fn get_app_update_status(
 }
 
 fn app_update_status(
-    _app: &DesktopHost,
+    app: &DesktopHost,
     desktop_state: &crate::backend::DesktopState,
 ) -> Result<AppUpdateCheckResult, String> {
+    let channel = desktop_state.settings.snapshot().update_channel.effective();
+    let source = AppUpdateSource::current()?;
+    let update_state = app.state::<AppUpdateState>();
+    let update = update_state
+        .pending
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .as_ref()
+        .filter(|pending| pending.channel == channel && source == AppUpdateSource::Github)
+        .map(|pending| AppUpdateMetadata::from(&pending.update));
     Ok(AppUpdateCheckResult {
-        current_version: crate::host::VERSION.to_owned(),
-        channel: desktop_state.settings.snapshot().update_channel,
-        source: AppUpdateSource::current()?,
-        update: None,
+        current_version: crate::product::version().to_owned(),
+        channel,
+        source,
+        update,
     })
 }
 
 #[arcrelay_desktop_ipc::command]
 pub fn open_microsoft_store() -> Result<(), String> {
+    if !crate::product::is_suite() {
+        return Err("this product is distributed through GitHub Releases".to_string());
+    }
     #[cfg(target_os = "windows")]
     {
         use windows::core::w;
@@ -118,13 +142,30 @@ impl AppUpdateState {
 }
 
 impl UpdateChannel {
-    fn endpoint(self) -> &'static str {
+    fn effective(self) -> Self {
+        if crate::product::is_suite() {
+            self
+        } else {
+            Self::Stable
+        }
+    }
+
+    fn endpoint(self) -> String {
+        // The integration build may override the suite's stable channel. Independent
+        // products always follow their own public repository, even in that build.
+        if !crate::product::is_suite() {
+            return format!(
+                "https://github.com/{}/releases/latest/download/latest.json",
+                crate::product::repo()
+            );
+        }
         match self {
             Self::Stable => {
                 option_env!("ARCRELAY_UPDATER_ENDPOINT").unwrap_or(STABLE_UPDATE_ENDPOINT)
             }
             Self::Test => TEST_UPDATE_ENDPOINT,
         }
+        .to_owned()
     }
 }
 
@@ -173,11 +214,7 @@ pub async fn check_for_app_update(
         ..
     } = status;
     let update = native::check(channel, &current_version).await?;
-    let metadata = update.as_ref().map(|update| AppUpdateMetadata {
-        version: update.version.clone(),
-        notes: update.body.clone(),
-        published_at: update.date.clone(),
-    });
+    let metadata = update.as_ref().map(AppUpdateMetadata::from);
     *update_state
         .pending
         .lock()
@@ -195,12 +232,13 @@ pub async fn check_for_app_update(
             == Some(metadata.version.as_str());
         if !already_notified {
             let language = desktop_state.settings.snapshot().language;
+            let name = crate::product::name();
             let notification = crate::desktop_notification::DesktopNotification::new(
                 crate::desktop_notification::DesktopNotificationCategory::UpdateAvailable,
                 crate::desktop_notification::localized(
                     language,
-                    &format!("ArcRelay {} 可以更新", metadata.version),
-                    &format!("ArcRelay {} is available", metadata.version),
+                    &format!("{name} {} 可以更新", metadata.version),
+                    &format!("{name} {} is available", metadata.version),
                 ),
                 crate::desktop_notification::localized(
                     language,
@@ -237,7 +275,7 @@ pub async fn check_for_app_update(
 fn update_notification_version_path() -> std::path::PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("ArcRelay")
+        .join(crate::product::config_name())
         .join(UPDATE_NOTIFICATION_VERSION_FILE)
 }
 
@@ -271,7 +309,7 @@ pub async fn install_app_update(
         .unwrap_or_else(|error| error.into_inner())
         .take()
         .ok_or_else(|| "no update is pending installation; check for updates first".to_string())?;
-    let selected_channel = desktop_state.settings.snapshot().update_channel;
+    let selected_channel = desktop_state.settings.snapshot().update_channel.effective();
     if pending.channel != selected_channel {
         return Err("the update channel changed; check for updates again".to_string());
     }
