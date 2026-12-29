@@ -382,35 +382,6 @@ impl ClipboardSyncManager {
         }
     }
 
-    #[cfg(target_os = "windows")]
-    pub async fn stream_remote_file(
-        &self,
-        peer_id: &str,
-        share_id: String,
-        relative_path: String,
-    ) -> Result<RemoteFileStreamReceiver, String> {
-        let permits = self.transfer_permits().await?;
-        let (chunks, receiver) = mpsc::channel(8);
-        match self.remote_file_route(peer_id).await? {
-            RemoteFileRoute::Managed(sender) => sender
-                .send(ConnectionCommand::DownloadStream {
-                    share_id,
-                    relative_path,
-                    chunks,
-                    permits,
-                })
-                .await
-                .map_err(|_| "remote device connection closed".to_string())?,
-            RemoteFileRoute::Incoming(connection) => {
-                tokio::spawn(async move {
-                    let _permits = permits;
-                    stream_remote_file(&connection, &share_id, &relative_path, chunks).await;
-                });
-            }
-        }
-        Ok(receiver)
-    }
-
     pub async fn upload_remote_files(
         &self,
         peer_id: &str,
@@ -1132,24 +1103,6 @@ impl ClipboardSyncManager {
                                     &destination,
                                     progress,
                                 ) => { let _ = response.send(result); } }
-                            });
-                        }
-                        #[cfg(target_os = "windows")]
-                        ConnectionCommand::DownloadStream {
-                            share_id,
-                            relative_path,
-                            chunks,
-                            permits,
-                        } => {
-                            let connection = connection.clone();
-                            tokio::spawn(async move {
-                                let _permits = permits;
-                                stream_remote_file(
-                                    &connection,
-                                    &share_id,
-                                    &relative_path,
-                                    chunks,
-                                ).await;
                             });
                         }
                         ConnectionCommand::Upload {

@@ -109,6 +109,7 @@ impl NativeWindow {
     pub fn is_visible(&self) -> io::Result<bool> {
         Ok(visible(&self.app, &self.label))
     }
+    #[cfg(target_os = "macos")]
     pub fn is_focused(&self) -> io::Result<bool> {
         Ok(self
             .app

@@ -72,8 +72,6 @@ pub struct NearbyDesktopView {
     pub connecting: bool,
 }
 
-#[cfg(target_os = "windows")]
-pub use crate::application::remote_file_session::RemoteFileStreamReceiver;
 pub use crate::application::remote_file_session::{
     RemoteFileDeviceView, RemoteFileProgressCallback, RemoteFileTransferProgress,
 };
@@ -106,16 +104,6 @@ enum ConnectionCommand {
         destination: PathBuf,
         progress: Option<RemoteFileProgressCallback>,
         response: oneshot::Sender<Result<PathBuf, String>>,
-    },
-    #[cfg(target_os = "windows")]
-    DownloadStream {
-        share_id: String,
-        relative_path: String,
-        chunks: mpsc::Sender<Result<Vec<u8>, String>>,
-        permits: (
-            tokio::sync::OwnedSemaphorePermit,
-            tokio::sync::OwnedSemaphorePermit,
-        ),
     },
     Upload {
         share_id: String,
