@@ -340,7 +340,7 @@ fn folder_list(s: &State, t: Theme, shares: &[Value]) -> El {
             .center_y()
             .child(
                 button(t, s.tr("管理访问"), Button::Secondary, move |s| {
-                    open_share(s, &edit, false)
+                    open_share(s, &edit, ShareDialog::Access)
                 })
                 .disabled(busy(s)),
             )
@@ -433,7 +433,7 @@ fn folder_menu(s: &State, t: Theme, share: &Value) -> El {
                         json!({"url":url}),
                     );
                 }
-                Some("password") => open_share(s, &item, true),
+                Some("password") => open_share(s, &item, ShareDialog::ChangePassword),
                 Some("revoke") => revoke(s, Some(item.clone())),
                 Some("remove") => {
                     s.dialog_value = item.clone();
@@ -477,13 +477,17 @@ fn open_gateway(s: &mut State) {
     s.modal = "sharing-gateway";
 }
 
-fn open_share(s: &mut State, share: &Value, password: bool) {
+enum ShareDialog {
+    Access,
+    ChangePassword,
+}
+
+fn open_share(s: &mut State, share: &Value, dialog: ShareDialog) {
     s.dialog_value = share.clone();
     s.dialog_value["originalWritable"] = share["writable"].clone();
-    if password {
-        show_password(s);
-    } else {
-        s.modal = "sharing-access";
+    match dialog {
+        ShareDialog::Access => s.modal = "sharing-access",
+        ShareDialog::ChangePassword => show_password(s),
     }
 }
 
@@ -1422,7 +1426,11 @@ mod tests {
                 if name == "sharing-gateway" {
                     open_gateway(&mut state);
                 } else {
-                    open_share(&mut state, &data["get_local_file_shares"][0], false);
+                    open_share(
+                        &mut state,
+                        &data["get_local_file_shares"][0],
+                        ShareDialog::Access,
+                    );
                 }
                 vec![
                     rune::WindowSpec::from_app(
@@ -1516,13 +1524,32 @@ mod tests {
     }
 
     #[test]
+    fn editing_access_preserves_an_existing_browser_password() {
+        let (mut s, rx) = window();
+        let share = json!({
+            "id": "test-share", "writable": false,
+            "web": {"mode": "password", "hasPassword": true, "listed": true,
+                    "allowPreview": false, "allowDownload": true}
+        });
+        open_share(&mut s, &share, ShareDialog::Access);
+        assert_eq!(s.modal, "sharing-access");
+        s.dialog_value["web"]["listed"] = json!(false);
+        submit_share(&mut s);
+        let params = request(&rx, "set_remote_file_share_web_policy");
+        assert_eq!(params["policy"]["mode"], "password");
+        assert_eq!(params["policy"]["listed"], false);
+        assert_eq!(params.get("newPassword"), Some(&Value::Null));
+    }
+
+    #[test]
     fn retries_browser_policy_without_repeating_successful_write_change() {
         let (mut s, rx) = window();
         open_share(
             &mut s,
             &json!({"id":"test-share","name":"Docs","writable":false,"web":{"mode":"password","listed":true,"allowPreview":false,"allowDownload":true}}),
-            true,
+            ShareDialog::ChangePassword,
         );
+        assert_eq!(s.modal, "sharing-password");
         s.dialog_value["writable"] = json!(true);
         s.field("web-password", "example password");
         s.field("web-password-confirm", "example password");
